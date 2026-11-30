@@ -5,6 +5,7 @@
 
 #[cfg(target_os = "macos")]
 use crate::apple::cf::*;
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 use crate::error::{MediaError, Result};
 use crate::pool::SlotRef;
 use pm_protocol::color::{ColorDescription, Range, SampleAlignment, Subsampling, normalization};

@@ -2,7 +2,7 @@
 //! project with embedded media render to verified files; projects the engine
 //! cannot render exit 3 without writing anything; existing files are kept
 //! unless `--force`.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", windows))]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
