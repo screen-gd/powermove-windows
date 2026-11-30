@@ -1,2 +1,5 @@
+# LF everywhere, so Windows checkouts match macOS byte for byte (embedded
+# shaders, source hashes, golden files and shell scripts).
+* text=auto eol=lf
 *.bgra binary
 *.rgba binary
