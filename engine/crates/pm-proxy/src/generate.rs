@@ -633,10 +633,7 @@ fn transcode(
             last_reason = reason;
         }
         if pause != stopped {
-            signal(
-                &mut child.child,
-                if pause { libc::SIGSTOP } else { libc::SIGCONT },
-            )?;
+            crate::pause::set(&child.child, pause)?;
             stopped = pause;
         }
         thread::sleep(Duration::from_millis(200));
@@ -650,14 +647,6 @@ fn disk_guard_pair(
 ) -> Result<bool> {
     let (free, capacity) = disk_space(root)?;
     Ok(disk_guard_for_job(free, capacity, output_bytes))
-}
-
-fn signal(child: &mut Child, sig: i32) -> Result<()> {
-    // SAFETY: pid belongs to this child, and sig is SIGSTOP or SIGCONT.
-    if unsafe { libc::kill(child.id() as i32, sig) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
 }
 
 struct ChildGuard {
@@ -678,7 +667,7 @@ impl Drop for ChildGuard {
     fn drop(&mut self) {
         if !self.finished {
             // A stopped child must be continued before termination on macOS.
-            let _ = signal(&mut self.child, libc::SIGCONT);
+            let _ = crate::pause::set(&self.child, false);
             let _ = self.child.kill();
             let _ = self.child.wait();
         }

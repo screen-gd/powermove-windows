@@ -45,3 +45,72 @@ pub mod openexr {
 pub mod turbojpeg {
     include!(concat!(env!("OUT_DIR"), "/turbojpeg.rs"));
 }
+
+/// `read_exact_at` on Windows, as unix's `FileExt` has it: positional reads
+/// that leave the file's cursor alone for callers sharing the handle.
+#[cfg(windows)]
+pub trait FileExt {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()>;
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()>;
+}
+
+#[cfg(windows)]
+impl FileExt for std::fs::File {
+    fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+        use std::os::windows::fs::FileExt as _;
+        while !buf.is_empty() {
+            match self.seek_read(buf, offset) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_all_at(&self, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+        use std::os::windows::fs::FileExt as _;
+        while !buf.is_empty() {
+            match self.seek_write(buf, offset) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ));
+                }
+                Ok(n) => {
+                    buf = &buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The calling thread's scheduling class: the counterpart of macOS's QoS
+/// classes (user-interactive for playback decode, utility for hashing).
+#[cfg(windows)]
+pub fn thread_priority(interactive: bool) {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST,
+    };
+    let priority = if interactive {
+        THREAD_PRIORITY_HIGHEST
+    } else {
+        THREAD_PRIORITY_BELOW_NORMAL
+    };
+    // SAFETY: the pseudo-handle of the calling thread.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+}

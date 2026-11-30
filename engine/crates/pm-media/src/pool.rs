@@ -50,7 +50,15 @@ impl Drop for Slot {
     fn drop(&mut self) {
         // The GPU wrapper (an MTLBuffer over this memory) is released first.
         self.gpu.get_mut().unwrap().take();
-        unsafe { libc::free(self.ptr as *mut libc::c_void) }
+        #[cfg(unix)]
+        unsafe {
+            libc::free(self.ptr as *mut libc::c_void)
+        }
+        // SAFETY: allocated by `aligned_malloc` in `acquire`.
+        #[cfg(windows)]
+        unsafe {
+            libc::aligned_free(self.ptr as *mut libc::c_void)
+        }
     }
 }
 
@@ -223,8 +231,17 @@ impl FramePool {
                 g.free.swap_remove(i)
             }
             None => {
+                #[cfg(unix)]
                 let mut p: *mut libc::c_void = std::ptr::null_mut();
+                #[cfg(unix)]
                 if unsafe { libc::posix_memalign(&mut p, PAGE, len) } != 0 || p.is_null() {
+                    return Err(MediaError::OutOfMemory(len));
+                }
+                // The CRT's page-aligned allocation (freed with `aligned_free`).
+                #[cfg(windows)]
+                let p = unsafe { libc::aligned_malloc(len, PAGE) };
+                #[cfg(windows)]
+                if p.is_null() {
                     return Err(MediaError::OutOfMemory(len));
                 }
                 if self.0.zero_new {

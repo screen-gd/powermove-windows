@@ -34,6 +34,9 @@ test-admission = []
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
 [[example]]
 name = "inventory"
 required-features = ["macos-inventory"]
@@ -45,5 +48,15 @@ pm-gpu = { path = "../pm-gpu", default-features = false, features = ["glsl"] }
 [dev-dependencies]
 pm-color = { path = "../pm-color" }
 naga = { version = "30.0.1", features = ["wgsl-in"] }
-wgpu = { version = "30", default-features = false, features = ["metal", "naga-ir"] }
+wgpu = { version = "30", default-features = false, features = ["naga-ir"] }
 pollster = "0.4"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies.wgpu]
+version = "30"
+default-features = false
+features = ["metal"]
+
+[target.'cfg(windows)'.dev-dependencies.wgpu]
+version = "30"
+default-features = false
+features = ["dx12"]

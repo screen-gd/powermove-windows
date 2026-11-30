@@ -1,7 +1,7 @@
 //! The engine's wgpu device (plan section 8, "Device").
 //!
-//! One [`Gpu`] per engine process: a Metal device on the high-performance
-//! adapter with the features the render graph needs. `rgba32float`
+//! One [`Gpu`] per engine process: a Metal device (Direct3D 12 on Windows)
+//! on the high-performance adapter with the features the render graph needs. `rgba32float`
 //! filtering and blending (32-bit precision) are requested when the adapter
 //! has them (S2: every reference machine reports both); without them
 //! 32-bit precision is unavailable and [`Gpu::supports_precision`] says so.
@@ -9,9 +9,17 @@
 use pm_protocol::color::Precision;
 use pm_protocol::interop::AdapterIdentity;
 
+/// The engine's GPU API: Metal on macOS, Direct3D 12 on Windows.
+#[cfg(target_os = "macos")]
+pub const BACKENDS: wgpu::Backends = wgpu::Backends::METAL;
+#[cfg(windows)]
+pub const BACKENDS: wgpu::Backends = wgpu::Backends::DX12;
+#[cfg(not(any(target_os = "macos", windows)))]
+pub const BACKENDS: wgpu::Backends = wgpu::Backends::PRIMARY;
+
 #[derive(Debug, thiserror::Error)]
 pub enum DeviceError {
-    #[error("no Metal adapter: {0}")]
+    #[error("no GPU adapter: {0}")]
     Adapter(String),
     #[error("device request failed: {0}")]
     Device(String),
@@ -24,7 +32,8 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub info: wgpu::AdapterInfo,
-    /// The Metal `registryID`, used to match Chromium's GPU process.
+    /// The Metal `registryID`, used to match Chromium's GPU process; on
+    /// Windows the DXGI adapter LUID (high part in the upper 32 bits).
     pub registry_id: Option<u64>,
     pub limits: wgpu::Limits,
 }
@@ -47,10 +56,11 @@ pub fn optional_features() -> wgpu::Features {
 }
 
 impl Gpu {
-    /// A device on the high-performance Metal adapter.
+    /// A device on the high-performance Metal adapter (Direct3D 12 on
+    /// Windows).
     pub fn new(label: &str) -> Result<Gpu, DeviceError> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::METAL;
+        desc.backends = BACKENDS;
         let instance = wgpu::Instance::new(desc);
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -99,6 +109,8 @@ impl Gpu {
         }))
         .map_err(|e| DeviceError::Device(e.to_string()))?;
         let registry_id = metal_registry_id(&device);
+        #[cfg(not(target_os = "macos"))]
+        register_queue(&device, &queue);
         Ok(Gpu {
             device,
             queue,
@@ -122,6 +134,13 @@ impl Gpu {
 
     /// The adapter identity of contract 3.
     pub fn adapter_identity(&self) -> AdapterIdentity {
+        #[cfg(windows)]
+        if let Some(id) = self.registry_id {
+            return AdapterIdentity::Dxgi {
+                luid: format!("{:08x}:{:08x}", id >> 32, id as u32),
+                name: self.info.name.clone(),
+            };
+        }
         match self.registry_id {
             Some(id) => AdapterIdentity::Metal {
                 registry_id: id.to_string(),
@@ -148,9 +167,44 @@ fn metal_registry_id(device: &wgpu::Device) -> Option<u64> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// The DXGI adapter LUID of the Direct3D 12 device, packed high:low.
+#[cfg(windows)]
+fn metal_registry_id(device: &wgpu::Device) -> Option<u64> {
+    // SAFETY: the raw device is only read for its adapter LUID.
+    unsafe {
+        device.as_hal::<wgpu_hal::api::Dx12>().map(|hal| {
+            let luid = hal.raw_device().GetAdapterLuid();
+            (u64::from(luid.HighPart as u32) << 32) | u64::from(luid.LowPart)
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn metal_registry_id(_device: &wgpu::Device) -> Option<u64> {
     None
+}
+
+/// Queues of the devices pm-gpu made, for code that holds only a device and
+/// must upload (Windows decode import, which cannot alias decoder memory).
+#[cfg(not(target_os = "macos"))]
+static QUEUES: std::sync::Mutex<Vec<(wgpu::Device, wgpu::Queue)>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers `queue` as `device`'s, for [`queue_for`]. [`Gpu`] registers
+/// its own; other code that makes a device and imports decoded frames calls
+/// this.
+#[cfg(not(target_os = "macos"))]
+pub fn register_queue(device: &wgpu::Device, queue: &wgpu::Queue) {
+    let mut queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    if !queues.iter().any(|(d, _)| d == device) {
+        queues.push((device.clone(), queue.clone()));
+    }
+}
+
+/// The queue registered for `device`.
+#[cfg(not(target_os = "macos"))]
+pub fn queue_for(device: &wgpu::Device) -> Option<wgpu::Queue> {
+    let queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    queues.iter().find(|(d, _)| d == device).map(|(_, q)| q.clone())
 }
 
 /// The bytes the Metal device has allocated for this process's buffers,

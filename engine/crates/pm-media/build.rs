@@ -13,25 +13,48 @@
 //!   downloads are cached).
 //! * **Apple frameworks**: VideoToolbox, CoreMedia, CoreVideo, CoreFoundation,
 //!   ImageIO, CoreGraphics.
+//!
+//! On Windows the same libraries come from `build-windows.sh` beside each
+//! script: FFmpeg as DLLs with MSVC import libraries, the native libraries as
+//! MSVC static libraries, under `%LOCALAPPDATA%\powermove-engine`.
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").expect("HOME"))
+/// Whether the build targets Windows (the build script runs on the host).
+fn windows() -> bool {
+    std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows")
+}
+
+/// Powermove's engine cache: `~/Library/Caches/powermove-engine` on macOS,
+/// `PM_ENGINE_CACHE` or `%LOCALAPPDATA%\powermove-engine` on Windows.
+fn cache_root() -> PathBuf {
+    if windows() {
+        println!("cargo:rerun-if-env-changed=PM_ENGINE_CACHE");
+        return std::env::var_os("PM_ENGINE_CACHE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var("LOCALAPPDATA").expect("LOCALAPPDATA"))
+                    .join("powermove-engine")
+            });
+    }
+    PathBuf::from(std::env::var("HOME").expect("HOME")).join("Library/Caches/powermove-engine")
 }
 
 fn ffmpeg_dir() -> PathBuf {
     let dir = std::env::var_os("PM_FFMPEG_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| home().join("Library/Caches/powermove-engine/ffmpeg/out"));
-    if !dir.join("include/libavcodec/avcodec.h").is_file()
-        || !dir.join("lib/libavcodec.dylib").exists()
-    {
+        .unwrap_or_else(|| cache_root().join("ffmpeg/out"));
+    let lib = if windows() { "lib/avcodec.lib" } else { "lib/libavcodec.dylib" };
+    if !dir.join("include/libavcodec/avcodec.h").is_file() || !dir.join(lib).exists() {
+        let how = if windows() {
+            "engine/third_party/ffmpeg/build-windows.ps1 and `. engine/env.ps1`"
+        } else {
+            "engine/third_party/ffmpeg/build.sh and `source engine/env.sh`"
+        };
         panic!(
-            "pm-media needs Powermove's FFmpeg build at {} (PM_FFMPEG_DIR). Build it with \
-             engine/third_party/ffmpeg/build.sh and `source engine/env.sh`.",
+            "pm-media needs Powermove's FFmpeg build at {} (PM_FFMPEG_DIR). Build it with {how}.",
             dir.display()
         );
     }
@@ -41,7 +64,7 @@ fn ffmpeg_dir() -> PathBuf {
 fn native_dir(manifest: &Path) -> PathBuf {
     let native = manifest.join("native");
     let lock = native.join("sources.lock");
-    let script = native.join("build.sh");
+    let script = native.join(if windows() { "build-windows.sh" } else { "build.sh" });
     println!("cargo:rerun-if-changed={}", lock.display());
     println!("cargo:rerun-if-changed={}", script.display());
     let mut h = Sha256::new();
@@ -55,7 +78,7 @@ fn native_dir(manifest: &Path) -> PathBuf {
     };
     h.update(arch.as_bytes());
     let stamp: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    let cache = home().join("Library/Caches/powermove-engine/media-native");
+    let cache = cache_root().join("media-native");
     let dir = std::env::var_os("PM_MEDIA_NATIVE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| cache.join(format!("out-{}", &stamp[..16])));
@@ -67,8 +90,20 @@ fn native_dir(manifest: &Path) -> PathBuf {
             "cargo:warning=building pm-media native libraries (dav1d, OpenEXRCore, JPEG) into {}",
             dir.display()
         );
-        let status = Command::new("bash")
-            .arg(&script)
+        let mut command = if windows() {
+            // MSVC's environment and MSYS2's shell (build-windows.ps1 sets both up).
+            let mut c = Command::new("powershell");
+            c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(manifest.join("../../third_party/ffmpeg/build-windows.ps1"))
+                .arg(&script)
+                .env("PM_MEDIA_NATIVE_STAMP", &stamp);
+            c
+        } else {
+            let mut c = Command::new("bash");
+            c.arg(&script);
+            c
+        };
+        let status = command
             .env("PM_MEDIA_NATIVE_DIR", &dir)
             .env("PM_MEDIA_NATIVE_ARCH", arch)
             .env(
@@ -89,6 +124,17 @@ fn native_dir(manifest: &Path) -> PathBuf {
         );
     }
     dir
+}
+
+/// Links `to` to `from` (copies on hosts without symlinks).
+#[cfg(unix)]
+fn symlink(from: &Path, to: &Path) {
+    std::os::unix::fs::symlink(from, to).unwrap();
+}
+
+#[cfg(not(unix))]
+fn symlink(from: &Path, to: &Path) {
+    std::fs::copy(from, to).unwrap();
 }
 
 fn bindings(name: &str, header: &str, include: &[&Path], allow: &[&str], out: &Path) {
@@ -125,27 +171,47 @@ fn main() {
     // FFmpeg dylibs. Symlinked into OUT_DIR so `cargo test` and `cargo run`
     // put them on the dynamic library path for this crate and its dependents
     // (cargo only does that for search paths inside the target directory).
+    // On Windows the DLLs are copied there and beside the profile's binaries
+    // (Windows loads DLLs from the executable's folder), and the MSVC import
+    // libraries in lib/ are linked.
     let ff = ffmpeg_dir();
     let ff_lib = out.join("ffmpeg-lib");
     let _ = std::fs::remove_dir_all(&ff_lib);
     std::fs::create_dir_all(&ff_lib).unwrap();
-    for entry in std::fs::read_dir(ff.join("lib")).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name();
-        if name.to_string_lossy().ends_with(".dylib") {
-            std::os::unix::fs::symlink(entry.path(), ff_lib.join(&name)).unwrap();
+    if windows() {
+        // OUT_DIR is <profile>/build/<package>-<hash>/out.
+        let profile = out.ancestors().nth(3).unwrap().to_path_buf();
+        for entry in std::fs::read_dir(ff.join("bin")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy().ends_with(".dll") {
+                for dir in [ff_lib.clone(), profile.clone(), profile.join("deps"), profile.join("examples")] {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::fs::copy(entry.path(), dir.join(entry.file_name()));
+                }
+            }
         }
+        println!("cargo:rustc-link-search=native={}", ff.join("lib").display());
+    } else {
+        for entry in std::fs::read_dir(ff.join("lib")).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name.to_string_lossy().ends_with(".dylib") {
+                symlink(&entry.path(), &ff_lib.join(&name));
+            }
+        }
+        println!("cargo:rustc-link-search=native={}", ff_lib.display());
     }
-    println!("cargo:rustc-link-search=native={}", ff_lib.display());
     for lib in ["avformat", "avcodec", "avutil", "swscale"] {
         println!("cargo:rustc-link-lib=dylib={lib}");
     }
     // Test and example binaries of this package find the dylibs without the
     // environment too.
-    println!(
-        "cargo:rustc-link-arg=-Wl,-rpath,{}",
-        ff.join("lib").display()
-    );
+    if !windows() {
+        println!(
+            "cargo:rustc-link-arg=-Wl,-rpath,{}",
+            ff.join("lib").display()
+        );
+    }
     println!("cargo:ffmpeg_lib={}", ff.join("lib").display());
     let ff_inc = ff.join("include");
     bindings(
@@ -181,7 +247,9 @@ fn main() {
     println!("cargo:rustc-link-lib=static=dav1d");
     println!("cargo:rustc-link-lib=static=OpenEXRCore-3_5");
     println!("cargo:rustc-link-lib=static=turbojpeg");
-    println!("cargo:rustc-link-lib=dylib=c++");
+    if !windows() {
+        println!("cargo:rustc-link-lib=dylib=c++");
+    }
     if std::env::var("TARGET").is_ok_and(|target| target.starts_with("x86_64-apple-darwin")) {
         // OpenEXR's Intel target clones use clang's CPU dispatch helpers.
         // Rust's final link suppresses default C libraries; retain the runtime
@@ -228,6 +296,9 @@ fn main() {
         &out,
     );
 
+    if windows() {
+        return;
+    }
     for fw in [
         "CoreFoundation",
         "CoreMedia",

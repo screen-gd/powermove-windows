@@ -3,6 +3,7 @@
 //! never reads pixels on the CPU), a framemd5-compatible hash, and a CPU
 //! reference of the normalization.
 
+#[cfg(target_os = "macos")]
 use crate::apple::cf::*;
 use crate::error::{MediaError, Result};
 use crate::pool::SlotRef;
@@ -249,11 +250,13 @@ impl PoolPlane {
 /// [`PoolStats`](crate::pool::PoolStats) while any clone lives. It
 /// dereferences to the buffer.
 #[derive(Clone)]
+#[cfg(target_os = "macos")]
 pub struct CvBuffer {
     buf: Cf,
     hold: Option<Arc<crate::pool::ExternalHold>>,
 }
 
+#[cfg(target_os = "macos")]
 impl CvBuffer {
     /// A buffer no pool accounts for.
     pub fn untracked(buf: Cf) -> CvBuffer {
@@ -274,6 +277,7 @@ impl CvBuffer {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl std::ops::Deref for CvBuffer {
     type Target = Cf;
     fn deref(&self) -> &Cf {
@@ -285,6 +289,7 @@ impl std::ops::Deref for CvBuffer {
 #[derive(Clone)]
 pub enum Pixels {
     /// An IOSurface-backed CVPixelBuffer from VideoToolbox (or ImageIO).
+    #[cfg(target_os = "macos")]
     CoreVideo(CvBuffer),
     /// Planes in pool memory (FFmpeg, dav1d, image readers).
     Pool(Arc<PoolFrame>),
@@ -331,6 +336,7 @@ impl DecodedFrame {
     /// size, or the pool slots it references.
     pub fn bytes(&self) -> usize {
         match &self.pixels {
+            #[cfg(target_os = "macos")]
             Pixels::CoreVideo(pb) => unsafe { CVPixelBufferGetDataSize(pb.as_mut_ptr()) },
             Pixels::Pool(p) => {
                 let mut seen: Vec<usize> = p.planes.iter().map(|pl| pl.slot.id()).collect();
@@ -356,6 +362,7 @@ impl DecodedFrame {
     pub fn with_planes<R>(&self, f: impl FnOnce(&[PlaneView<'_>]) -> R) -> Result<R> {
         let d = &self.format;
         match &self.pixels {
+            #[cfg(target_os = "macos")]
             Pixels::CoreVideo(pb) => unsafe {
                 let p = pb.as_mut_ptr();
                 let st = CVPixelBufferLockBaseAddress(p, kCVPixelBufferLock_ReadOnly);
@@ -536,6 +543,7 @@ pub mod fourcc {
 }
 
 /// The pixel format of a VideoToolbox (or other CoreVideo) buffer.
+#[cfg(target_os = "macos")]
 pub fn corevideo_format(pb: &Cf) -> Result<PixelFormat> {
     use fourcc::*;
     unsafe {

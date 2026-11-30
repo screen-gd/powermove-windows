@@ -29,8 +29,12 @@ use crate::ff::{CodecInfo, Input, Packet};
 use crate::frame::DecodedFrame;
 use crate::index::FrameIndex;
 use crate::pool::FramePool;
-use crate::vt::{DecodePurpose, VtConfig, VtDecoder};
-use arbiter::{HardwareArbiter, HwCodec, HwPermit};
+use crate::vt::DecodePurpose;
+#[cfg(target_os = "macos")]
+use crate::vt::{VtConfig, VtDecoder};
+use arbiter::HardwareArbiter;
+#[cfg(target_os = "macos")]
+use arbiter::{HwCodec, HwPermit};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -58,6 +62,7 @@ pub struct DecoderInfo {
 
 /// One open decoder.
 pub enum Decoder {
+    #[cfg(target_os = "macos")]
     Vt {
         dec: VtDecoder,
         cfg: VtConfig,
@@ -73,6 +78,7 @@ pub enum Decoder {
 impl Decoder {
     pub fn info(&self) -> DecoderInfo {
         match self {
+            #[cfg(target_os = "macos")]
             Decoder::Vt { dec, cfg, .. } => DecoderInfo {
                 backend: Backend::VideoToolbox,
                 name: format!("VideoToolbox {}", cfg.codec_type),
@@ -107,6 +113,7 @@ impl Decoder {
     /// Sends one sample; appends any frames that are ready.
     pub fn send(&mut self, p: &Packet, out: &mut Vec<DecodedFrame>) -> Result<()> {
         match self {
+            #[cfg(target_os = "macos")]
             Decoder::Vt { dec, pool, .. } => {
                 let from = out.len();
                 let r = dec.send(p, out);
@@ -124,7 +131,12 @@ impl Decoder {
     ///
     /// [`sync`]: Decoder::sync
     pub fn syncs(&self) -> bool {
-        matches!(self, Decoder::Vt { .. } | Decoder::Dav1d(_))
+        match self {
+            #[cfg(target_os = "macos")]
+            Decoder::Vt { .. } => true,
+            Decoder::Dav1d(_) => true,
+            _ => false,
+        }
     }
 
     /// Outputs every frame the decoder can produce from the samples sent so
@@ -132,6 +144,7 @@ impl Decoder {
     /// frames; dav1d drains its frame threads).
     pub fn sync(&mut self, out: &mut Vec<DecodedFrame>) -> Result<()> {
         match self {
+            #[cfg(target_os = "macos")]
             Decoder::Vt { dec, pool, .. } => {
                 let from = out.len();
                 let r = dec.sync(out);
@@ -147,6 +160,7 @@ impl Decoder {
     /// [`reset`](Decoder::reset) before more input.
     pub fn drain(&mut self, out: &mut Vec<DecodedFrame>) -> Result<()> {
         match self {
+            #[cfg(target_os = "macos")]
             Decoder::Vt { .. } => self.sync(out),
             Decoder::Ff(d) => d.send(None, out),
             Decoder::Dav1d(d) => d.send(None, out),
@@ -158,6 +172,7 @@ impl Decoder {
     /// end-of-sequence sample for VideoToolbox, a flush for software decoders.
     pub fn reset(&mut self) -> Result<()> {
         match self {
+            #[cfg(target_os = "macos")]
             Decoder::Vt { dec, .. } => dec.start_sequence(),
             Decoder::Ff(d) => {
                 d.flush();
@@ -177,6 +192,7 @@ impl Decoder {
     /// Samples whose decode failed (VideoToolbox reports per frame).
     pub fn failures(&mut self) -> Vec<(i64, i32)> {
         match self {
+            #[cfg(target_os = "macos")]
             Decoder::Vt { dec, .. } => std::mem::take(&mut dec.failures),
             _ => vec![],
         }
@@ -187,6 +203,7 @@ impl Decoder {
     #[doc(hidden)]
     pub fn invalidate_hardware(&mut self) -> bool {
         match self {
+            #[cfg(target_os = "macos")]
             Decoder::Vt { dec, .. } => {
                 dec.invalidate();
                 true
@@ -198,6 +215,7 @@ impl Decoder {
     /// Gives back a VideoToolbox decoder's hardware session permit (one
     /// that failed: its replacement may need it).
     pub fn release_hardware(&mut self) {
+        #[cfg(target_os = "macos")]
         if let Decoder::Vt { permit, .. } = self {
             *permit = None;
         }
@@ -214,6 +232,7 @@ impl Decoder {
 }
 
 /// Counts VideoToolbox's output buffers in the frame pool's report.
+#[cfg(target_os = "macos")]
 fn track(pool: &FramePool, frames: &mut [DecodedFrame]) {
     for f in frames {
         if let crate::frame::Pixels::CoreVideo(b) = &mut f.pixels {
@@ -223,6 +242,7 @@ fn track(pool: &FramePool, frames: &mut [DecodedFrame]) {
 }
 
 /// Backend preferences for a stream, most preferred first.
+#[cfg(target_os = "macos")]
 pub fn backends(info: &CodecInfo, idx: &FrameIndex) -> Vec<Backend> {
     let prores = idx
         .config
@@ -245,6 +265,18 @@ pub fn backends(info: &CodecInfo, idx: &FrameIndex) -> Vec<Backend> {
                 vec![Backend::Dav1d]
             }
         }
+        "vp8" | "vp9" if info.alpha_mode => vec![Backend::FfmpegAlphaPair],
+        _ => vec![Backend::Ffmpeg],
+    }
+}
+
+/// Backend preferences off macOS: Windows decodes in software, through
+/// FFmpeg's ProRes, H.264 and HEVC decoders and dav1d.
+#[cfg(not(target_os = "macos"))]
+pub fn backends(info: &CodecInfo, idx: &FrameIndex) -> Vec<Backend> {
+    let _ = idx;
+    match info.codec.as_str() {
+        "av1" => vec![Backend::Dav1d],
         "vp8" | "vp9" if info.alpha_mode => vec![Backend::FfmpegAlphaPair],
         _ => vec![Backend::Ffmpeg],
     }
@@ -316,7 +348,13 @@ pub(crate) fn open_lazily<'i>(
     let mut skipped = Vec::new();
     for b in order {
         let r = match b {
+            #[cfg(target_os = "macos")]
             Backend::VideoToolbox => open_vt(spec, purpose, arbiter, pool),
+            #[cfg(not(target_os = "macos"))]
+            Backend::VideoToolbox => {
+                let _ = arbiter;
+                Err(MediaError::unsupported("VideoToolbox is macOS only"))
+            }
             Backend::Ffmpeg => input().and_then(|input| {
                 FfDecoder::new_for_purpose(input, spec.stream, None, pool.clone(), threads, purpose)
                     .map(Decoder::Ff)
@@ -339,6 +377,7 @@ pub(crate) fn open_lazily<'i>(
     )))
 }
 
+#[cfg(target_os = "macos")]
 fn open_vt(
     spec: &Stream<'_>,
     purpose: DecodePurpose,

@@ -100,9 +100,42 @@ pub fn changed() {
         .retain(|listener| listener());
 }
 
+/// Font files this process registered for itself (Windows: the DirectWrite
+/// registry adds them to the system collection).
+#[cfg(windows)]
+static PRIVATE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The font files this process registered ([`register_for_process`]).
+#[cfg(windows)]
+pub fn private_files() -> Vec<PathBuf> {
+    PRIVATE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The folders Windows installs fonts into: the system's and the user's.
+#[cfg(windows)]
+fn font_folders() -> Vec<PathBuf> {
+    let windir = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
+    let mut folders = vec![windir.join("Fonts")];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        folders.push(PathBuf::from(local).join("Microsoft\\Windows\\Fonts"));
+    }
+    folders
+}
+
 /// Subscribes to CoreText's registered-fonts-changed notification, once
-/// per process. Its deliveries need the main run loop.
+/// per process. Its deliveries need the main run loop. On Windows a thread
+/// watches the font folders and counts every change there.
 pub fn watch() {
+    #[cfg(all(windows, feature = "system"))]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let folders = font_folders();
+            let _ = std::thread::Builder::new()
+                .name("pm-font-watch".into())
+                .spawn(move || watch_folders(&folders));
+        });
+    }
     #[cfg(all(target_os = "macos", feature = "system"))]
     {
         use objc2_core_foundation::{CFNotificationCenter, CFNotificationSuspensionBehavior};
@@ -135,6 +168,49 @@ pub fn watch() {
     }
 }
 
+/// Waits on change notifications for `folders` and calls [`changed`] after
+/// each burst of changes (an install writes several files).
+#[cfg(all(windows, feature = "system"))]
+fn watch_folders(folders: &[PathBuf]) {
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindFirstChangeNotificationW,
+        FindNextChangeNotification,
+    };
+    use windows::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+    let handles: Vec<HANDLE> = folders
+        .iter()
+        .filter_map(|folder| {
+            // SAFETY: a valid wide path; the handle lives for the process.
+            unsafe {
+                FindFirstChangeNotificationW(
+                    &windows::core::HSTRING::from(folder.as_os_str()),
+                    false,
+                    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                )
+            }
+            .ok()
+        })
+        .collect();
+    if handles.is_empty() {
+        return;
+    }
+    loop {
+        // SAFETY: change-notification handles owned by this thread.
+        let woke = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+        let i = woke.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+        if i >= handles.len() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        changed();
+        // SAFETY: as above.
+        if unsafe { FindNextChangeNotification(handles[i]) }.is_err() {
+            return;
+        }
+    }
+}
+
 /// Every font file CoreText resolves from now, sorted: system, user and
 /// session fonts, fonts activated from anywhere else, and those the process
 /// registered. Current at once after a change (the notification follows).
@@ -156,7 +232,27 @@ pub fn available_files() -> Vec<PathBuf> {
             files
         })
     }
-    #[cfg(not(all(target_os = "macos", feature = "system")))]
+    #[cfg(windows)]
+    {
+        let mut files: Vec<PathBuf> = font_folders()
+            .iter()
+            .filter_map(|folder| std::fs::read_dir(folder).ok())
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "otc"))
+            })
+            .chain(private_files())
+            .map(one_spelling)
+            .collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+    #[cfg(not(any(all(target_os = "macos", feature = "system"), windows)))]
     Vec::new()
 }
 
@@ -305,8 +401,15 @@ impl Fence {
 
 /// Whether `path` is one of the operating system's own font files, on its
 /// sealed, read-only volume: no font manager or user puts a file there.
+#[cfg(not(windows))]
 fn sealed(path: &std::path::Path) -> bool {
     path.starts_with("/System/Library")
+}
+
+/// On Windows, the system font folder (only administrators write it).
+#[cfg(windows)]
+fn sealed(path: &std::path::Path) -> bool {
+    font_folders().first().is_some_and(|fonts| path.starts_with(fonts))
 }
 
 /// Makes the fonts of the file at `path` available to this process only
@@ -358,9 +461,41 @@ fn scope_process(path: &std::path::Path, register: bool) -> Result<(), String> {
             }
         })
     }
-    #[cfg(not(all(target_os = "macos", feature = "system")))]
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Gdi::{AddFontResourceExW, FR_PRIVATE, RemoveFontResourceExW};
+        let path = one_spelling(path.to_path_buf());
+        let wide = windows::core::HSTRING::from(path.as_os_str());
+        // GDI's private registration, for GDI users in this process; the
+        // DirectWrite registry reads `PRIVATE`.
+        // SAFETY: a valid wide path.
+        let added = unsafe {
+            if register {
+                AddFontResourceExW(&wide, FR_PRIVATE, None) > 0
+            } else {
+                RemoveFontResourceExW(&wide, FR_PRIVATE.0, None).as_bool()
+            }
+        };
+        if !added {
+            return Err(format!(
+                "Windows refused to {} {}",
+                if register { "register" } else { "unregister" },
+                path.display()
+            ));
+        }
+        {
+            let mut private = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
+            private.retain(|p| *p != path);
+            if register {
+                private.push(path);
+            }
+        }
+        changed();
+        Ok(())
+    }
+    #[cfg(not(any(all(target_os = "macos", feature = "system"), windows)))]
     {
         let _ = (path, register);
-        Err("the native font registry is macOS only".into())
+        Err("the native font registry is macOS and Windows only".into())
     }
 }

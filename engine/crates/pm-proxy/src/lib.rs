@@ -5,6 +5,7 @@
 //! never enter the store. Analysis and normal exports resolve the original.
 
 #[cfg(feature = "generation")]
+mod pause;
 mod generate;
 mod manifest;
 mod policy;
