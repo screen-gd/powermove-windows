@@ -17,6 +17,12 @@
 mod coretext;
 #[cfg(all(target_os = "macos", feature = "system"))]
 pub use coretext::{CoreTextRegistry, FontMemoryUsage, installed_family_axes};
+/// DirectWrite on Windows, with the CoreText registry's API (and name, so
+/// every caller builds unchanged).
+#[cfg(all(windows, feature = "system"))]
+mod dwrite;
+#[cfg(all(windows, feature = "system"))]
+pub use dwrite::{CoreTextRegistry, FontMemoryUsage, installed_family_axes};
 
 use crate::font::{FontDesc, WebDescriptors};
 use serde::{Deserialize, Serialize};

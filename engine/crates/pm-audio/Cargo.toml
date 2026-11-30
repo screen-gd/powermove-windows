@@ -27,6 +27,9 @@ symphonia = { version = "=0.6.0", default-features = false, features = ["mp3"] }
 symphonia-core = "=0.6.0"
 symphonia-bundle-mp3 = "=0.6.0"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader", "Win32_System_Performance"] }
+
 [features]
 # Test hooks on production types (an artificial decode delay); off in the
 # app. The crate's own tests turn it on through the dev-dependency below.

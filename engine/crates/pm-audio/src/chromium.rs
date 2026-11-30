@@ -116,11 +116,23 @@ unsafe impl Send for Lib {}
 unsafe impl Sync for Lib {}
 
 /// `libffmpeg.dylib` of the Electron running this process, or the file
-/// `POWERMOVE_CHROMIUM_FFMPEG` names.
+/// `POWERMOVE_CHROMIUM_FFMPEG` names (on Windows, Electron's `ffmpeg.dll`
+/// is only found that way).
 fn locate() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("POWERMOVE_CHROMIUM_FFMPEG") {
         return Some(PathBuf::from(p));
     }
+    #[cfg(target_os = "macos")]
+    {
+        return locate_loaded();
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// The `libffmpeg.dylib` among this process's loaded images.
+#[cfg(target_os = "macos")]
+fn locate_loaded() -> Option<PathBuf> {
     unsafe extern "C" {
         fn _dyld_image_count() -> u32;
         fn _dyld_get_image_name(index: u32) -> *const c_char;
@@ -141,18 +153,47 @@ fn locate() -> Option<PathBuf> {
     None
 }
 
+/// Opens the library at `path` privately (`RTLD_LOCAL`), never closed.
+#[cfg(unix)]
+unsafe fn open_library(path: &Path) -> Option<*mut c_void> {
+    let c = CString::new(path.to_string_lossy().as_bytes()).ok()?;
+    // SAFETY: a valid NUL-terminated path.
+    let handle = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    (!handle.is_null()).then_some(handle)
+}
+
+/// The address of `name` (NUL-terminated) in the library.
+#[cfg(unix)]
+unsafe fn symbol(handle: *mut c_void, name: &str) -> *mut c_void {
+    // SAFETY: a live handle and a NUL-terminated name.
+    unsafe { libc::dlsym(handle, name.as_ptr().cast()) }
+}
+
+#[cfg(windows)]
+unsafe fn open_library(path: &Path) -> Option<*mut c_void> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: a NUL-terminated wide path.
+    let handle = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr()) };
+    (!handle.is_null()).then_some(handle)
+}
+
+#[cfg(windows)]
+unsafe fn symbol(handle: *mut c_void, name: &str) -> *mut c_void {
+    // SAFETY: a live module handle and a NUL-terminated name.
+    unsafe { windows_sys::Win32::System::LibraryLoader::GetProcAddress(handle, name.as_ptr()) }
+        .map_or(std::ptr::null_mut(), |f| f as *mut c_void)
+}
+
 fn load() -> Option<Lib> {
     let path = locate()?;
-    let c = CString::new(path.to_string_lossy().as_bytes()).ok()?;
-    // SAFETY: dlopen/dlsym with a valid path; the handle is never closed.
+    // SAFETY: dlopen/dlsym (LoadLibrary/GetProcAddress on Windows) with a
+    // valid path; the handle is never closed.
     unsafe {
-        let handle = libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
-        if handle.is_null() {
-            return None;
-        }
+        let handle = open_library(&path)?;
         macro_rules! sym {
             ($name:literal) => {{
-                let p = libc::dlsym(handle, concat!($name, "\0").as_ptr().cast());
+                let p = symbol(handle, concat!($name, "\0"));
                 if p.is_null() {
                     return None;
                 }
@@ -755,7 +796,10 @@ impl Whole {
 
 impl Decoded {
     fn append(&mut self, frame: &[Vec<f32>]) -> Result<()> {
+        #[cfg(unix)]
         use std::os::unix::fs::FileExt;
+        #[cfg(windows)]
+        use pm_media::sys::FileExt;
         let n = frame.first().map_or(0, Vec::len);
         let mut at = 0;
         while at < n {
@@ -781,7 +825,10 @@ impl Decoded {
     }
 
     fn copy(&self, from: u64, frames: usize, out: &mut [Vec<f32>]) -> Result<usize> {
+        #[cfg(unix)]
         use std::os::unix::fs::FileExt;
+        #[cfg(windows)]
+        use pm_media::sys::FileExt;
         let end = (from + frames as u64).min(self.frames);
         let mut at = from;
         while at < end {

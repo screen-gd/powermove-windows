@@ -9,7 +9,7 @@ publish.workspace = true
 
 [features]
 default = ["system", "level2"]
-# The native font registry (CoreText on macOS). Off for `pm-wasm`, which
+# The native font registry (CoreText on macOS, DirectWrite on Windows). Off for `pm-wasm`, which
 # answers registry queries from answers and subsets main serves.
 system = []
 # Level 2 layout on Parley.
@@ -55,6 +55,12 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 objc2-core-foundation = "0.3.2"
 objc2-core-text = "0.3.2"
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGFont", "CGPath"] }
+
+# The DirectWrite registry (Windows).
+[target.'cfg(windows)'.dependencies]
+memmap2 = "0.9"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_DirectWrite", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+windows-core = "0.62"
 
 [dev-dependencies]
 flate2 = "1.1"

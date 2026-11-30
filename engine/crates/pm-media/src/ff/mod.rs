@@ -729,7 +729,10 @@ impl PacketReader {
     /// Reads the given samples (ascending decode-order indices).
     pub fn read(&mut self, idx: &crate::index::FrameIndex, which: &[usize]) -> Result<Vec<Packet>> {
         use crate::index::Loc;
+        #[cfg(unix)]
         use std::os::unix::fs::FileExt;
+        #[cfg(windows)]
+        use crate::sys::FileExt;
         if !which.windows(2).all(|w| w[0] < w[1]) {
             return Err(MediaError::invalid("sample list not ascending"));
         }

@@ -726,9 +726,12 @@ impl Shared {
     }
 
     fn run(self: Arc<Self>) {
+        #[cfg(target_os = "macos")]
         unsafe {
             libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
         }
+        #[cfg(windows)]
+        crate::sys::thread_priority(true);
         while let Some(job) = self.next_job() {
             let n = job.frame();
             let mut passed_over = false;

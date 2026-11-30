@@ -16,7 +16,13 @@ pub mod animation;
 pub mod avif;
 pub mod exr;
 pub mod icc;
+#[cfg(target_os = "macos")]
 pub mod imageio;
+/// WIC, with ImageIO's functions (Windows).
+#[cfg(windows)]
+#[path = "wic.rs"]
+pub mod imageio;
+mod unit;
 pub mod jpeg;
 pub mod png_color;
 pub mod raster;
@@ -516,8 +522,8 @@ pub fn ffmpeg_still(path: &Path, pool: &FramePool) -> Result<StillImage> {
         v => u8::try_from(v).unwrap_or(255),
     };
     let cicp = [
-        tagged(info.color_primaries, 1),
-        tagged(info.color_trc, 13),
+        tagged(info.color_primaries as u32, 1),
+        tagged(info.color_trc as u32, 13),
         0,
         1,
     ];

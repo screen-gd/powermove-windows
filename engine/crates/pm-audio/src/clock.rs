@@ -32,7 +32,20 @@ pub fn host_now_us() -> u64 {
         // SAFETY: no preconditions; returns 0 on error.
         unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) / 1_000 }
     }
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Performance::{
+            QueryPerformanceCounter, QueryPerformanceFrequency,
+        };
+        let (mut count, mut frequency) = (0i64, 1i64);
+        // SAFETY: valid out pointers; both calls succeed on every supported Windows.
+        unsafe {
+            QueryPerformanceFrequency(&mut frequency);
+            QueryPerformanceCounter(&mut count);
+        }
+        (count as i128 * 1_000_000 / frequency.max(1) as i128) as u64
+    }
+    #[cfg(not(any(target_vendor = "apple", windows)))]
     {
         let mut ts = libc::timespec {
             tv_sec: 0,

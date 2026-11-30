@@ -9,7 +9,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use crate::sys::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -268,9 +271,12 @@ impl BackgroundHasher {
         let worker = std::thread::Builder::new()
             .name("pm-media-hash".into())
             .spawn(move || {
+                #[cfg(target_os = "macos")]
                 unsafe {
                     libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0)
                 };
+                #[cfg(windows)]
+                crate::sys::thread_priority(false);
                 loop {
                     let job = {
                         let mut g = q.0.lock().unwrap();

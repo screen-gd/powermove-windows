@@ -3,6 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -708,7 +709,7 @@ impl Drop for ChildGuard {
             return;
         }
         // SIGCONT lets a stopped VideoToolbox process exit on macOS.
-        unsafe { libc::kill(self.child.id() as i32, libc::SIGCONT) };
+        let _ = crate::pause::set(&self.child, false);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -921,14 +922,7 @@ fn transcode(
             last_reason = reason;
         }
         if stopped != reason.is_some() {
-            let signal = if reason.is_some() {
-                libc::SIGSTOP
-            } else {
-                libc::SIGCONT
-            };
-            if unsafe { libc::kill(child.child.id() as i32, signal) } != 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
+            crate::pause::set(&child.child, reason.is_some())?;
             stopped = reason.is_some();
         }
         thread::sleep(Duration::from_millis(200));
@@ -1131,4 +1125,12 @@ mod color_tests {
         assert!(pq_code(4.0) > pq_code(1.0));
         assert!((source_linear(Transfer::Pq, pq_code(4.0)) - 4.0).abs() < 1e-9);
     }
+}
+
+/// The staged frame names the source frame: a hard link on Windows (a
+/// symbolic link needs Developer Mode or elevation there), a copy across
+/// volumes.
+#[cfg(windows)]
+fn symlink(from: &Path, to: std::path::PathBuf) -> std::io::Result<()> {
+    std::fs::hard_link(from, &to).or_else(|_| std::fs::copy(from, &to).map(|_| ()))
 }

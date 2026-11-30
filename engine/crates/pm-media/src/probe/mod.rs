@@ -671,6 +671,7 @@ fn video_probe(path: &Path, input: &Input, v: usize) -> Result<(VideoProbe, Fram
 
 /// HEVC with alpha: VideoToolbox's `AlphaChannelMode` format extension
 /// (derived from the bitstream's alpha channel information SEI).
+#[cfg(target_os = "macos")]
 fn hevc_alpha_mode(info: &CodecInfo, idx: &FrameIndex) -> Option<AlphaMode> {
     use crate::apple::cf::*;
     if info.codec != "hevc" {
@@ -796,7 +797,11 @@ fn decode_cost(info: &CodecInfo, idx: &FrameIndex, intra_only: bool) -> DecodeCo
                 "av1" => crate::apple::cf::fcc(b"av01"),
                 _ => 0,
             });
-        f != 0 && unsafe { crate::apple::cf::VTIsHardwareDecodeSupported(f) } != 0
+        #[cfg(target_os = "macos")]
+        let supported = f != 0 && unsafe { crate::apple::cf::VTIsHardwareDecodeSupported(f) } != 0;
+        #[cfg(not(target_os = "macos"))]
+        let supported = f != 0 && false;
+        supported
     };
     let syncs: Vec<usize> = (0..idx.samples.len())
         .filter(|&k| idx.samples[k].key)
@@ -928,4 +933,11 @@ mod tests {
         );
         assert_eq!(field_info(&info(0), None).order, FieldOrder::Unknown);
     }
+}
+
+/// HEVC alpha is VideoToolbox's to decode; FFmpeg's software HEVC decoder
+/// outputs the base layer only.
+#[cfg(not(target_os = "macos"))]
+fn hevc_alpha_mode(_info: &CodecInfo, _idx: &FrameIndex) -> Option<AlphaMode> {
+    None
 }

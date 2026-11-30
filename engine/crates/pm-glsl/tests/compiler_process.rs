@@ -98,6 +98,8 @@ fn helper_finishes_cached_spirv_and_preserves_msl_exactly() {
     assert_eq!(pool.active(), 0);
 }
 #[test]
+// The stand-in helpers are shell scripts.
+#[cfg(unix)]
 fn timeouts_reap_workers_and_admission_never_queues() {
     // A deliberately non-reading process makes saturation deterministic,
     // independent of compiler optimization. /bin/sleep rejects the worker
@@ -139,6 +141,8 @@ fn timeouts_reap_workers_and_admission_never_queues() {
     std::fs::remove_file(file).unwrap();
 }
 #[test]
+// The stand-in helpers are shell scripts.
+#[cfg(unix)]
 fn test_admission_waits_for_a_slot_within_the_deadline() {
     use std::os::unix::fs::PermissionsExt;
     let file = std::env::temp_dir().join(format!("pm-glsl-wait-{}", std::process::id()));
@@ -231,6 +235,8 @@ fn adversarial_compilation_is_killable_and_next_request_recovers() {
 /// A helper killed by a signal mid-request frees its slot: the next
 /// request is admitted (it fails by name again), never refused as busy.
 #[test]
+// The stand-in helpers are shell scripts.
+#[cfg(unix)]
 fn a_crashed_helper_frees_its_slot() {
     use std::os::unix::fs::PermissionsExt;
     let file = std::env::temp_dir().join(format!("pm-glsl-crash-{}", std::process::id()));
@@ -466,6 +472,8 @@ fn malformed_cached_spirv_fails_in_the_worker_and_next_finish_succeeds() {
 }
 
 #[test]
+// The stand-in helpers are shell scripts.
+#[cfg(unix)]
 fn malformed_and_oversized_ipc_responses_are_reaped() {
     use std::os::unix::fs::PermissionsExt;
     let file = std::env::temp_dir().join(format!("pm-glsl-protocol-{}", std::process::id()));

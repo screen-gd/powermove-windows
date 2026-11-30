@@ -35,7 +35,7 @@ fn pixel(pixels: &[f32], w: usize, x: usize, y: usize) -> [f32; 4] {
 #[test]
 fn missing_float_blending_selects_fallback_before_pipeline_creation() {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = wgpu::Backends::METAL;
+    descriptor.backends = pm_gpu::device::BACKENDS;
     let instance = wgpu::Instance::new(descriptor);
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
     // Deliberately omit the optional float features even when the adapter

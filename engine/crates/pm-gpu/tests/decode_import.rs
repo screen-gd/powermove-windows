@@ -20,7 +20,7 @@ struct Gpu {
 
 fn gpu() -> Gpu {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::METAL;
+    desc.backends = pm_gpu::device::BACKENDS;
     let instance = wgpu::Instance::new(desc);
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,

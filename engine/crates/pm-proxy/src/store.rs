@@ -376,6 +376,21 @@ fn hash_reader_cancel(reader: &mut impl Read, cancelled: &impl Fn() -> bool) -> 
 }
 
 /// (available, capacity) on the volume containing `path`.
+#[cfg(windows)]
+pub fn free_bytes(path: &Path) -> Result<(u64, u64)> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let (mut available, mut capacity) = (0u64, 0u64);
+    // SAFETY: a NUL-terminated path and valid out pointers.
+    if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut capacity, std::ptr::null_mut()) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok((available, capacity))
+}
+
+/// (available, capacity) on the volume containing `path`.
+#[cfg(unix)]
 #[allow(clippy::useless_conversion)] // fsblkcnt_t differs between Darwin and Linux.
 pub fn free_bytes(path: &Path) -> Result<(u64, u64)> {
     use std::ffi::CString;
