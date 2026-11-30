@@ -25,3 +25,23 @@ Keep corners concentric on closely nested surfaces using
 `Outer R = Inner R + Padding`. Use `Radii::nested` or the corresponding
 `pm-design` tokens so the inner radius follows
 `Inner R = max(Outer R - Padding, min_radius)`.
+
+## Windows port (in progress, branch `feat/windows-port`)
+
+Toolchain: VS 2022 Build Tools (C++), rustup 1.96.1 MSVC, LLVM (libclang for
+bindgen), NASM, CMake, Ninja, Python 3.12, MSYS2 at `C:\msys64`, gitleaks.
+In PowerShell, `. engine/env.ps1` sets PATH, `LIBCLANG_PATH`, `PM_ENGINE_CACHE`
+(`%LOCALAPPDATA%\powermove-engine`) and `PM_FFMPEG_DIR`.
+
+- FFmpeg (once): `powershell -File engine/third_party/ffmpeg/build-windows.ps1`
+  (MSYS2 UCRT64 + GCC, same pinned sources and LGPL flags; MSVC import libs).
+  `PM_FFMPEG_RESUME=1` rebuilds only FFmpeg over a finished dependency prefix.
+- pm-media's dav1d/OpenEXR/libjpeg-turbo build automatically from `build.rs`
+  through `native/build-windows.sh` (MSVC).
+- Engine checks: `cd engine; cargo check --workspace`; tests per crate, e.g.
+  `cargo test -p pm-glsl`, `cargo test -p pm-text --lib`.
+
+Port rules: macOS code paths stay unchanged; Apple code is gated with
+`#[cfg(target_os = "macos")]` and Windows gets an equivalent under
+`#[cfg(windows)]` (DirectWrite for CoreText, WIC + Little CMS for ImageIO and
+ColorSync, Direct3D 12 for Metal, FFmpeg software decode for VideoToolbox).
