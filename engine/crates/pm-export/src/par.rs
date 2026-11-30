@@ -152,6 +152,12 @@ impl Drop for WorkerPool {
             slot.shutdown = true;
             work_cv.notify_all();
         }
+        // Windows runs thread-local destructors under the loader lock, which
+        // an exiting worker also takes: joining here (the pool is dropped
+        // with its thread) would deadlock. The workers see `shutdown` and
+        // exit on their own.
+        #[cfg(windows)]
+        self.workers.clear();
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }

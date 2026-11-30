@@ -14,3 +14,5 @@ if (-not $env:PM_ENGINE_CACHE) { $env:PM_ENGINE_CACHE = "$env:LOCALAPPDATA\power
 if (-not $env:PM_FFMPEG_DIR) { $env:PM_FFMPEG_DIR = "$env:PM_ENGINE_CACHE\ffmpeg\out" }
 # The FFmpeg DLLs load from its bin folder at run time.
 $env:Path = "$env:PM_FFMPEG_DIR\bin;$env:Path"
+# The DirectX Shader Compiler wgpu's Direct3D 12 backend loads (engine/third_party/dxc/fetch-windows.ps1).
+$env:Path = "$env:PM_ENGINE_CACHE\dxc;$env:Path"
