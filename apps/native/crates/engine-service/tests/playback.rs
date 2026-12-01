@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 //! The viewer's playback path: what a frame asks of the renderer, and what the
 //! worker does when a layer, a decode or a deadline fails.
 use pm_engine_service::*;

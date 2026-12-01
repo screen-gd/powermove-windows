@@ -90,6 +90,7 @@ fn allocator_usage() -> Option<serde_json::Value> {
     ))
 }
 
+#[cfg(target_os = "macos")]
 fn cpu_time_ms() -> u64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
@@ -98,6 +99,30 @@ fn cpu_time_ms() -> u64 {
     let usage = unsafe { usage.assume_init() };
     let ms = |t: libc::timeval| t.tv_sec as u64 * 1000 + t.tv_usec as u64 / 1000;
     ms(usage.ru_utime) + ms(usage.ru_stime)
+}
+#[cfg(windows)]
+fn cpu_time_ms() -> u64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let (mut creation, mut exit, mut kernel, mut user) =
+        (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    // SAFETY: out-pointers to live locals for the calling process.
+    if unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .is_err()
+    {
+        return 0;
+    }
+    // FILETIME counts 100ns ticks since 1601.
+    let ms = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) / 10_000;
+    ms(kernel) + ms(user)
 }
 
 struct AudioProbe {
@@ -193,14 +218,14 @@ pub fn run() -> anyhow::Result<()> {
     };
     let seconds: u32 = arg("seconds", "20").parse()?;
     anyhow::ensure!((1..=300).contains(&seconds), "seconds must be 1..300");
-    let mut font_service = objc2::rc::autoreleasepool(|_| pm_text::host::FontService::new())
+    let mut font_service = pm_engine_service::autoreleasepool(|_| pm_text::host::FontService::new())
         .map_err(anyhow::Error::msg)?;
     let fonts = pm_text::host::FontBroker::new();
     fonts.set_wake(Arc::new(|| {}));
     fonts.set_generation(font_service.generation());
     let mut h = Headless::with_fonts(pm_render::text::host::RenderFonts::new(fonts.clone()))?;
     let mut pump = || {
-        objc2::rc::autoreleasepool(|_| {
+        pm_engine_service::autoreleasepool(|_| {
             pm_text::host::serve(&mut font_service, fonts.take_asks());
         })
     };

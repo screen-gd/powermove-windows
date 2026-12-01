@@ -2,6 +2,7 @@
 //! Claude Desktop changes require a host consent decision before any write.
 use crate::{Error, Result};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::os::{
     fd::AsRawFd,
     unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -126,6 +127,25 @@ const SPECS: &[Spec] = &[
         restart: "Start a new OpenCode session to use it.",
     },
 ];
+/// The client's settings file, relative to the user's home. Clients whose
+/// settings live under application data on Windows (rather than
+/// `~/Library/Application Support`) get their location here; dotfile and
+/// home-relative entries keep `spec.config` unchanged.
+fn config_path(spec: &Spec) -> &'static str {
+    #[cfg(windows)]
+    if let Some(path) = windows_config(spec.id) {
+        return path;
+    }
+    spec.config
+}
+#[cfg(windows)]
+fn windows_config(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "claude-desktop" => "AppData/Roaming/Claude/claude_desktop_config.json",
+        "vscode" => "AppData/Roaming/Code/User/mcp.json",
+        _ => return None,
+    })
+}
 /// A safe review record contains no existing configuration or credentials.
 #[derive(Clone, Debug)]
 pub struct Review {
@@ -210,7 +230,7 @@ impl Registration {
             .ok_or_else(|| Error::invalid("Unknown agent app."))
     }
     fn file(&self, spec: &Spec) -> PathBuf {
-        self.home.join(spec.config)
+        self.home.join(config_path(spec))
     }
     pub fn inspect(&self) -> Value {
         json!({"clients":SPECS.iter().map(|s|{
@@ -302,13 +322,25 @@ impl Registration {
                 "Client settings changed. Review registration again before changing them.",
             ));
         }
-        let lock_parent = directory(&self.profile.join("mcp"), true)?;
-        let lock = open_at(
-            &lock_parent,
-            "client-registration.lock",
-            libc::O_CREAT | libc::O_RDWR,
-            0o600,
-        )?;
+        #[cfg(unix)]
+        let lock = {
+            let lock_parent = directory(&self.profile.join("mcp"), true)?;
+            open_at(
+                &lock_parent,
+                "client-registration.lock",
+                libc::O_CREAT | libc::O_RDWR,
+                0o600,
+            )?
+        };
+        #[cfg(windows)]
+        let lock = {
+            let lock_dir = self.profile.join("mcp");
+            fs::create_dir_all(&lock_dir)?;
+            let mut options = fs::OpenOptions::new();
+            options.read(true).write(true).create(true);
+            crate::platform::private_file(&mut options);
+            options.open(lock_dir.join("client-registration.lock"))?
+        };
         lock.lock()?;
         if read(&plan.review.path)? != plan.before {
             return Err(conflict(
@@ -569,15 +601,15 @@ fn archive_copy(profile: &Path, before: &Option<Vec<u8>>) -> Result<Option<PathB
     let path = profile
         .join("mcp")
         .join(format!("client-archive-{}", pm_kernel::new_id("config")));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    crate::platform::private_file(&mut options);
+    let mut file = options.open(&path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(Some(path))
 }
+#[cfg(unix)]
 fn directory(path: &Path, create: bool) -> Result<fs::File> {
     use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
     let mut parent = fs::File::open("/")?;
@@ -607,6 +639,7 @@ fn directory(path: &Path, create: bool) -> Result<fs::File> {
     }
     Ok(parent)
 }
+#[cfg(unix)]
 fn open_at(parent: &fs::File, name: &str, flags: i32, mode: u32) -> Result<fs::File> {
     use std::os::fd::FromRawFd;
     let name =
@@ -626,6 +659,8 @@ fn open_at(parent: &fs::File, name: &str, flags: i32, mode: u32) -> Result<fs::F
     Ok(unsafe { fs::File::from_raw_fd(fd) })
 }
 fn publish(path: &Path, before: Option<&[u8]>, after: &[u8]) -> Result<Option<PathBuf>> {
+    #[cfg(unix)]
+    {
     let parent_path = path
         .parent()
         .ok_or_else(|| Error::invalid("Invalid settings path"))?;
@@ -700,6 +735,73 @@ fn publish(path: &Path, before: Option<&[u8]>, after: &[u8]) -> Result<Option<Pa
     };
     parent.sync_all()?;
     Ok(archive)
+    }
+    // Windows has no descriptor-anchored swap: the new settings are staged in a
+    // sibling file, the previous file moves aside to the archive name, and the
+    // staged file moves onto the target. The displaced file is re-read and
+    // compared exactly as on Unix, so a concurrent write still conflicts with
+    // both configurations retained.
+    #[cfg(windows)]
+    {
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| Error::invalid("Invalid settings path"))?;
+    if path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_none()
+    {
+        return Err(Error::invalid("Invalid settings filename"));
+    }
+    fs::create_dir_all(parent_path)?;
+    let temp = format!(".powermove-archive-{}", pm_kernel::new_id("registration"));
+    let temp_path = parent_path.join(&temp);
+    let archive = if before.is_some() {
+        // Move the current settings aside first; the staged file then lands on
+        // a vacant target name. If the target vanished since the review read,
+        // the move fails and nothing is published.
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        crate::platform::private_file(&mut options);
+        let mut file = options.open(parent_path.join(format!("{temp}-new")))?;
+        file.write_all(after)?;
+        file.sync_all()?;
+        let archive_path = parent_path.join(&temp);
+        fs::rename(path, &archive_path)?;
+        if let Err(error) = fs::rename(parent_path.join(format!("{temp}-new")), path) {
+            // Restore the displaced file so the client keeps its settings.
+            let _ = fs::rename(&archive_path, path);
+            let _ = fs::remove_file(parent_path.join(format!("{temp}-new")));
+            return Err(error.into());
+        }
+        let actual = read(&archive_path)?;
+        if actual.as_deref() != before {
+            return Err(conflict(
+                "Client settings changed during publication. Both configurations were retained; inspect settings before retrying.",
+            ));
+        }
+        crate::platform::set_private(&archive_path)?;
+        Some(archive_path)
+    } else {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        crate::platform::private_file(&mut options);
+        let mut file = options.open(&temp_path)?;
+        file.write_all(after)?;
+        file.sync_all()?;
+        // hard_link atomically refuses an existing target (RENAME_EXCL), so a
+        // foreign file appearing since the review is never replaced.
+        if let Err(error) = fs::hard_link(&temp_path, path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error.into());
+        }
+        let _ = fs::remove_file(&temp_path);
+        None
+    };
+    // A directory sync does not exist on Windows; both renames are metadata-
+    // durable on NTFS, matching the descriptor publication's durability.
+    Ok(archive)
+    }
 }
 
 fn conflict(message: &str) -> Error {

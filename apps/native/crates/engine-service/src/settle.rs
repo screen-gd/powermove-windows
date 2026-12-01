@@ -94,7 +94,7 @@ pub(crate) fn gate(
 }
 
 /// A scene of this content makes the settler panic (tests).
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) const PANICS: u64 = u64::MAX - 7;
 
 pub(crate) struct Job {
@@ -377,6 +377,7 @@ fn run(
 ) {
     // Below the worker's frames, which a person watches land; above jobs.
     // SAFETY: affects only the calling thread.
+    #[cfg(target_os = "macos")]
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
     }
@@ -398,7 +399,7 @@ fn run(
             Ok(message) => message,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if !std::mem::replace(&mut idle, true) {
-                    objc2::rc::autoreleasepool(|_| {
+                    crate::autoreleasepool(|_| {
                         renderer.release_idle_targets();
                         renderer.release_idle_media();
                         renderer.trim(0);
@@ -418,7 +419,7 @@ fn run(
         idle = false;
         match message {
             Message::Forget => {
-                objc2::rc::autoreleasepool(|_| renderer.release_project_memory());
+                crate::autoreleasepool(|_| renderer.release_project_memory());
                 configure(&mut renderer, budget);
                 (document, fonts) = (None, None);
             }
@@ -427,7 +428,7 @@ fn run(
                 configure(&mut renderer, budget);
             }
             Message::Release => {
-                objc2::rc::autoreleasepool(|_| {
+                crate::autoreleasepool(|_| {
                     renderer.release_idle_targets();
                     renderer.release_idle_media();
                     renderer.trim(0);
@@ -437,7 +438,7 @@ fn run(
                 // A release asked before this picture is not about it.
                 shared.abort.store(false, Ordering::Release);
                 let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    objc2::rc::autoreleasepool(|_| {
+                    crate::autoreleasepool(|_| {
                         draw(
                             &mut renderer,
                             &mut document,
@@ -517,7 +518,7 @@ fn draw(
         ..Default::default()
     };
     let mut reads = Vec::new();
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     if job.scene.content == PANICS {
         panic!("a test's settled picture");
     }
@@ -640,7 +641,7 @@ fn draw(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

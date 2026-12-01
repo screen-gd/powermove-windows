@@ -1,7 +1,7 @@
 //! Worker-polled completions for real page inspection and WebKit snapshots.
 //! Creating a ticket never establishes paint or a successful capture.
 use crate::{Error, Result};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -17,7 +17,7 @@ impl<T> CaptureTicket<T> {
         }
     }
 }
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) fn ticket<T>() -> (SyncSender<Result<T>>, CaptureTicket<T>) {
     let (sender, receiver) = mpsc::sync_channel(1);
     (sender, CaptureTicket(receiver))

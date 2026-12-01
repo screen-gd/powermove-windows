@@ -481,7 +481,7 @@ fn attach_provider(
     );
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod plane_camera_tests {
     use super::*;
 
@@ -523,7 +523,7 @@ mod plane_camera_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod preview_tests {
     use super::Preview;
     #[test]

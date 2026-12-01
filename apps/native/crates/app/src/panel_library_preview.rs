@@ -133,7 +133,7 @@ fn capture_covers(
     // Phase 2: share ONE Builtins runtime, ONE cached ParleyTextSystem, and
     // ONE HeadlessAppContext across all cold panels instead of recreating
     // fonts, Metal, and JS for every card.
-    objc2::rc::autoreleasepool(|_| {
+    crate::autoreleasepool(|_| {
         let mut runtime = match project.as_deref() {
             Some(project) => Builtins::new(kernel.clone(), project, || {}).ok(),
             None => Builtins::application(kernel.clone(), || {}, None).ok(),
@@ -175,9 +175,16 @@ fn capture_covers(
             cover_text_system(),
             Arc::new(()),
             || {
-                Some(Box::new(
-                    gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                ))
+                #[cfg(target_os = "macos")]
+                {
+                    Some(Box::new(
+                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+                    ))
+                }
+                #[cfg(windows)]
+                {
+                    None
+                }
             },
         );
 
@@ -185,7 +192,7 @@ fn capture_covers(
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            let png = objc2::rc::autoreleasepool(|_| -> Option<Vec<u8>> {
+            let png = crate::autoreleasepool(|_| -> Option<Vec<u8>> {
                 let first = publication
                     .clone()
                     .or_else(|| initial_pubs.remove(&card.id))

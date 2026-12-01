@@ -86,7 +86,7 @@ fn delta_lab(a: [f64; 3], b: [f64; 3]) -> f64 {
         .max(0.)
         .sqrt()
 }
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     #[test]

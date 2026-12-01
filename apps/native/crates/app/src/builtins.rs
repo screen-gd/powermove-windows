@@ -1,5 +1,7 @@
 //! Window-owned v4 runtime lifecycle and shell integration. The main thread
 //! only publishes immutable trees and enqueues input; JavaScript runs on owners.
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use crate::{session::Controller, v4_view::SurfaceView};
 use gpui::{prelude::*, *};
 use pm_builtins::{BUILTIN_PANELS, Builtins, PlatformRequest, Publication};
@@ -1590,7 +1592,7 @@ impl Controller {
     /// The Agent popover's own window, while the panel is shown there (not
     /// docked): what its menus and questions stand on, so answering them
     /// leaves the popover open (a sheet on the editor took key from it).
-    fn agent_popover_window(&self, cx: &mut App) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    fn agent_popover_window(&self, cx: &mut App) -> Option<crate::platform::Native> {
         (!self.builtins.agent_docked)
             .then(|| self.builtins.windows.get("agent").copied())
             .flatten()
@@ -2850,7 +2852,10 @@ impl Controller {
         let _ = handle.update(cx, |_, w, _| w.remove_window());
         self.sync_agent_launcher(cx);
         self.update_builtins(cx);
+        #[cfg(target_os = "macos")]
         gpui_macos::child_window::raise_if_active(&self.host.borrow().window);
+        #[cfg(windows)]
+        pm_shell::pending("raise_if_active");
         cx.notify();
     }
     pub(crate) fn open_agent_from_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3070,7 +3075,10 @@ impl Controller {
                 options.is_movable = false;
                 options.window_min_size = agent_minimum.map(|height| size(px(m.min_panel), px(height)));
                 // Clear GPUI content over the native material (language §12).
-                options = options.macos_window_background(gpui::MacosWindowBackground::Transparent);
+                #[cfg(target_os = "macos")]
+                {
+                    options = options.macos_window_background(gpui::MacosWindowBackground::Transparent);
+                }
             }
             if dialog {
                 options.is_resizable = false;
@@ -3771,10 +3779,15 @@ impl Controller {
                     let editor = self.host.borrow().window.clone();
                     let current = window.window_handle();
                     let native = crate::platform::ns_window(window);
+                    #[cfg(target_os = "macos")]
+                    let same = |native: &crate::platform::Native| {
+                        objc2::rc::Retained::as_ptr(native)
+                            == objc2::rc::Retained::as_ptr(&editor)
+                    };
+                    #[cfg(windows)]
+                    let same = |native: &crate::platform::Native| native.0 == editor.0;
                     let editor_handle = native.as_ref()
-                        .filter(|native| {
-                            objc2::rc::Retained::as_ptr(native) == objc2::rc::Retained::as_ptr(&editor)
-                        })
+                        .filter(|native| same(native))
                         .map(|_| current)
                         .or(self.close_window);
                     let Some(editor_handle) = editor_handle else {
@@ -3802,6 +3815,7 @@ impl Controller {
                         }
                         // AppKit sends delegate callbacks synchronously. Leave
                         // both GPUI's app and entity updates before ordering windows.
+                        #[cfg(target_os = "macos")]
                         if let Some(popover) = &popover {
                             if let Some(parent) = popover.parentWindow() {
                                 parent.removeChildWindow(popover);
@@ -3811,7 +3825,14 @@ impl Controller {
                                 editor.makeKeyWindow();
                             }
                         }
+                        #[cfg(target_os = "macos")]
                         let picked = pm_shell::region_pick::pick(&editor).recv().await.ok().flatten();
+                        #[cfg(windows)]
+                        let picked = {
+                            let _ = (&editor, &popover);
+                            pm_shell::pending("region pick");
+                            None
+                        };
                         if let Some(rect) = picked {
                             let _ = editor_handle.update(cx, |_, window, cx| {
                                 let _ = this.update(cx, |v, cx| {
@@ -3830,6 +3851,7 @@ impl Controller {
                             popover_handle.is_some()
                                 && v.builtins.windows.get("agent").copied() == popover_handle
                         }).unwrap_or(false);
+                        #[cfg(target_os = "macos")]
                         if restore && editor.isVisible() && let Some(popover) = popover {
                             let key = editor.isKeyWindow();
                             gpui_macos::child_window::attach(&popover, &editor);
@@ -3976,16 +3998,24 @@ impl Controller {
                     );
                     let parent = crate::platform::ns_window(window)
                         .unwrap_or_else(|| self.host.borrow().window.clone());
-                    let viewer = pm_compat_host::visual::show(
-                        Some(&parent),
-                        input["id"].as_str().unwrap_or_default(),
-                        input["title"].as_str().unwrap_or("Visualization"),
-                        &document,
-                        input["height"].as_f64().unwrap_or(360.),
-                    );
-                    // An ordinary window: forward only while Powermove is
-                    // active, otherwise behind the other apps (P-CHILD).
-                    gpui_macos::child_window::present(&viewer, true);
+                    #[cfg(target_os = "macos")]
+                    {
+                        let viewer = pm_compat_host::visual::show(
+                            Some(&parent),
+                            input["id"].as_str().unwrap_or_default(),
+                            input["title"].as_str().unwrap_or("Visualization"),
+                            &document,
+                            input["height"].as_f64().unwrap_or(360.),
+                        );
+                        // An ordinary window: forward only while Powermove is
+                        // active, otherwise behind the other apps (P-CHILD).
+                        gpui_macos::child_window::present(&viewer, true);
+                    }
+                    #[cfg(windows)]
+                    {
+                        let _ = (&parent, &document);
+                        pm_shell::pending("agent visual");
+                    }
                     Ok(Value::Null)
                 }
                 "agent.media" => {
@@ -4117,7 +4147,7 @@ impl Controller {
                     use crate::alert::{Alert, Button};
                     // The request comes through the editor's window, never
                     // the popover's: the sheet's window is looked up.
-                    let on: objc2::rc::Retained<objc2_app_kit::NSWindow> = consent_window(
+                    let on: crate::platform::Native = consent_window(
                         self.agent_popover_window(cx),
                         crate::platform::ns_window(window),
                         self.host.borrow().window.clone(),
@@ -4659,6 +4689,7 @@ impl Controller {
                 cx.background_executor().timer(after).await;
             }
             let Ok(pending) = this.update(cx, |v, cx| {
+                #[cfg(target_os = "macos")]
                 if after.is_some() {
                     let layer = metal::MetalLayer::new();
                     let old = v.host.borrow().viewer_layer();
@@ -5251,6 +5282,7 @@ impl crate::gizmo::Host for ControllerDelegate {
                 host.viewer_transform(v.dimensions, Some(v.view.scale.get()), v.view.shown_pan());
                 host.place_cached_viewer()
             };
+            #[cfg(target_os = "macos")]
             if needs_refresh
                 && let Some(viewer) = &v.viewer
             {

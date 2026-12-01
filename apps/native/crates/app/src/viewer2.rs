@@ -4,15 +4,19 @@
 //! overlays and output transforms are drawn by engine-service in its final
 //! display pass, never by GPUI.
 use crate::session::Controller;
+#[cfg(target_os = "macos")]
 use foreign_types::ForeignType;
 use gpui::{App, Context, WeakEntity};
+#[cfg(target_os = "macos")]
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
     runtime::AnyObject, sel,
 };
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSBackingStoreType, NSMenu, NSMenuDelegate, NSMenuItem, NSView, NSWindow, NSWindowStyleMask,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use pm_engine_service::{Channels, MediaMode, OverlayGeometry, OverlayLine, color::Mastering};
 use std::{cell::RefCell, rc::Rc};
@@ -256,6 +260,9 @@ impl Action {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod menu {
+    use super::*;
 struct MenuIvars {
     actions: async_channel::Sender<Action>,
 }
@@ -539,7 +546,7 @@ fn focused(cx: &mut App) -> Option<gpui::Entity<Controller>> {
         .find(|c| {
             let v = c.read(cx);
             v.host.borrow().window.isKeyWindow()
-                || v.popout.as_ref().is_some_and(|p| p.window.isKeyWindow())
+                || v.popout.as_ref().is_some_and(|p| p.is_key())
         })
         .or(live.first())
         .cloned()
@@ -603,6 +610,8 @@ pub fn update_skim_checks(skimming: bool, audio: bool) {
     });
 }
 
+}
+#[cfg(target_os = "macos")]
 struct ViewIvars {
     layer: metal::MetalLayer,
     closed: async_channel::Sender<()>,
@@ -610,6 +619,30 @@ struct ViewIvars {
     /// (top-left origin) and scroll deltas.
     input: std::cell::RefCell<Option<async_channel::Sender<PaneInput>>>,
 }
+#[cfg(windows)]
+mod menu {
+    use super::*;
+    /// Adds a "Viewer" section to the shell's View menu (AppKit-only for now).
+    pub fn install(_entity: &gpui::Entity<Controller>, _cx: &mut App) {
+        pm_shell::pending("viewer menu");
+    }
+    /// Checkmarks under View, mirrored from the viewer's state.
+    pub fn update_checks(
+        _output: OutputMode,
+        _media: MediaMode,
+        _channels: Channels,
+        _overlay: [bool; 2],
+        _safe: bool,
+        _guides: bool,
+        _popout: bool,
+    ) {
+    }
+    /// The Skimming menu items' checkmarks.
+    pub fn update_skim_checks(_skimming: bool, _audio: bool) {}
+}
+#[cfg(any(target_os = "macos", windows))]
+pub use menu::*;
+
 /// Pointer input on an embedded pane (Studio 3D views).
 #[derive(Clone, Copy, Debug)]
 pub enum PaneInput {
@@ -618,6 +651,9 @@ pub enum PaneInput {
     Up([f64; 2]),
     Scroll(f64),
 }
+#[cfg(target_os = "macos")]
+mod popout {
+    use super::*;
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
@@ -1040,6 +1076,83 @@ pub fn screens() -> Vec<serde_json::Value> {
         .collect()
 }
 
+}
+#[cfg(windows)]
+mod popout {
+    use super::*;
+
+    /// A second viewer on the same engine device. Never exists on Windows yet.
+    pub struct Popout {
+        /// The popout's window (never a real one on Windows yet).
+        pub window: crate::platform::Native,
+        /// The presentation target the popout's frames go to.
+        pub layer: pm_engine_service::Layer,
+        pub viewer: Rc<RefCell<Option<pm_engine_service::Viewer>>>,
+        pub output: Rc<std::cell::Cell<Option<pm_engine_service::Output>>>,
+        /// Last transport state mirrored from the editor: (playing, ticks).
+        pub mirrored: Option<(bool, i64)>,
+    }
+    impl Popout {
+        /// A separate window; pending (the popout reports unsupported).
+        pub fn open<D>(
+            _device: &D,
+            _title: &str,
+        ) -> anyhow::Result<(Self, async_channel::Receiver<()>)> {
+            pm_shell::pending("popout viewer");
+            anyhow::bail!("a popout viewer is macOS-only for now")
+        }
+        /// Attach the popout's viewer to its layer.
+        pub fn bind(&mut self, _viewer: pm_engine_service::Viewer, _hz: f64) {}
+        /// Whether the popout's window is key; never true on Windows.
+        pub fn is_key(&self) -> bool {
+            false
+        }
+        /// Detach and release the viewer.
+        pub fn shutdown(self) {}
+        /// The engine output the popout's layer presents.
+        pub fn initial_output(&self) -> pm_engine_service::Output {
+            pm_engine_service::Output {
+                width: 640,
+                height: 360,
+                display: 0,
+                headroom: 1.,
+                crop: None,
+            }
+        }
+        /// Pause/resume the display link mirror.
+        pub fn set_link_paused(&self, _paused: bool) {}
+        /// Attach the popout's viewer to a window's layer; pending.
+        pub fn embed(&mut self, _window: &crate::platform::Native) {
+            pm_shell::pending("popout embed");
+        }
+        /// Route pane pointer/scroll input to the viewer.
+        pub fn listen(&self, _input: async_channel::Sender<PaneInput>) {}
+        /// Place the popout's layer within its window.
+        pub fn place(&self, _rect: [f64; 4], _tile: [f64; 4]) {}
+        /// Hide the popout without tearing down.
+        pub fn hide(&self) {}
+    }
+    /// Move a window to screen `index`; pending.
+    pub fn move_to_screen(_window: &crate::platform::Native, _index: usize) -> anyhow::Result<()> {
+        pm_shell::pending("move to screen");
+        anyhow::bail!("screens are macOS-only for now")
+    }
+    /// The displays the popout can live on; none reported yet.
+    pub fn screens() -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+}
+#[cfg(any(target_os = "macos", windows))]
+pub use popout::*;
+
+#[cfg(target_os = "macos")]
+impl Popout {
+    /// Whether the popout's window is key (the editor front check).
+    pub fn is_key(&self) -> bool {
+        self.window.isKeyWindow()
+    }
+}
+
 /// Development builds: a View-menu render action by its menu title, for
 /// on-screen reviews that must not press a menu item.
 #[cfg(debug_assertions)]
@@ -1182,7 +1295,7 @@ impl Controller {
         let Some(parent) = crate::gizmo_layer::layer_of(&host.viewer_view()) else {
             return;
         };
-        let scale = host.window.backingScaleFactor();
+        let scale = crate::platform::backing_scale(&host.window) as f64;
         drop(host);
         if self.gizmo_layer.as_ref().is_none_or(|l| !l.on(&parent)) {
             self.gizmo_layer = Some(crate::gizmo_layer::GizmoLayer::new(parent));
@@ -1207,6 +1320,7 @@ impl Controller {
     /// every viewer of this editor (after any viewer is created or an option
     /// changes).
     pub fn apply_viewer_options(&mut self) {
+        #[cfg(target_os = "macos")]
         let mtm = MainThreadMarker::new().unwrap();
         let popout = self.popout.as_ref().and_then(|p| p.viewer.borrow().clone());
         // Selection gizmos belong to the editing viewer alone.
@@ -1220,8 +1334,11 @@ impl Controller {
         ];
         for (viewer, geometry) in geometries {
             let Some(viewer) = viewer else { continue };
-            if let Err(e) = viewer
-                .mastering(mtm, self.output_mode.mastering())
+            #[cfg(target_os = "macos")]
+            let mastering = viewer.mastering(mtm, self.output_mode.mastering());
+            #[cfg(windows)]
+            let mastering = viewer.mastering(self.output_mode.mastering());
+            if let Err(e) = mastering
                 .and_then(|_| viewer.media_mode(self.media_mode))
                 .and_then(|_| viewer.quality(self.quality))
                 .and_then(|_| viewer.focus_group(self.focus_group.clone()))
@@ -1247,8 +1364,12 @@ impl Controller {
             cx.notify();
             return;
         }
-        let title = format!("{} — Viewer", self.host.borrow().window.title());
-        match Popout::open(&self.engine.metal_device(), &title) {
+        let title = format!("{} — Viewer", self.host.borrow().title());
+        #[cfg(target_os = "macos")]
+        let opened = Popout::open(&self.engine.metal_device(), &title);
+        #[cfg(windows)]
+        let opened = Popout::open(&self.engine.device(), &title);
+        match opened {
             Ok((popout, closed)) => {
                 self.popout = Some(popout);
                 self.rebuild_popout_viewer();

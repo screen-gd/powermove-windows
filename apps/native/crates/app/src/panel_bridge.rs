@@ -3,6 +3,8 @@
 //! computer_use_panel, set_panel_layout, get_workspace_state) run here on the
 //! main thread against the live shell and panels; the worker waits for the
 //! reply, the main thread never waits for the worker.
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use crate::session::Controller;
 use gpui::*;
 use pm_mcp::{Error, Result, SurfaceHook};
@@ -787,7 +789,7 @@ struct MenuWatch {
 }
 impl MenuWatch {
     fn new(c: &Entity<Controller>, want: Option<String>, cx: &App) -> Self {
-        let key = &*c.read(cx).host.borrow().window as *const _ as usize;
+        let key = crate::platform::window_id(&c.read(cx).host.borrow().window);
         let late = pm_shell::agent_menu::take_late(key);
         let named = want.as_deref().is_some_and(|w| !w.trim().is_empty());
         let wake: Rc<RefCell<Option<async_channel::Sender<()>>>> = Rc::default();

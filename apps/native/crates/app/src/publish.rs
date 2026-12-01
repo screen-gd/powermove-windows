@@ -15,7 +15,9 @@ use pm_services::surfaces::{
     publishing::{Draft, Finding, Plan, SandboxState},
 };
 use serde_json::{Value, json};
-use std::{ffi::CString, fs::File, io::Read, os::fd::AsRawFd, path::Path};
+use std::{ffi::CString, fs::File, io::Read, path::Path};
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd;
 
 /// What a publish needs after `prepare`, held on the worker side.
 pub struct Prepared {
@@ -67,10 +69,49 @@ fn size_text(bytes: usize) -> String {
 }
 
 const UNREADABLE: &str = "Powermove couldn’t read this extension’s folder.";
+#[cfg(windows)]
+mod windows_posix {
+    pub const O_RDONLY: i32 = 0;
+    pub const O_DIRECTORY: i32 = 0x1_0000;
+    pub const O_NONBLOCK: i32 = 0x2_0000;
+    pub const DT_UNKNOWN: u8 = 0;
+    pub const DT_DIR: u8 = 4;
+    pub const DT_REG: u8 = 8;
+    pub const DT_LNK: u8 = 10;
+}
+#[cfg(windows)]
+use windows_posix as libc;
+
+/// An open directory's path (GetFinalPathNameByHandle). Windows `File`
+/// objects don't keep relative lookup, so `open_at` re-anchors by path:
+/// a rename mid-walk is reread, never pinned like the descriptor was.
+#[cfg(windows)]
+fn dir_path(dir: &File) -> std::io::Result<std::path::PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW};
+    let mut wide = vec![0u16; 32768];
+    // SAFETY: `wide` is writable for its whole length.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(
+            HANDLE(dir.as_raw_handle() as _),
+            &mut wide,
+            FILE_NAME_NORMALIZED,
+        )
+    };
+    if n == 0 || n as usize >= wide.len() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let text = String::from_utf16_lossy(&wide[..n as usize]);
+    Ok(std::path::PathBuf::from(
+        text.strip_prefix(r"\\?\").unwrap_or(&text),
+    ))
+}
 fn name(text: &str) -> std::io::Result<CString> {
     CString::new(text).map_err(|_| std::io::ErrorKind::InvalidInput.into())
 }
 /// `name` in the directory `dir`, never through a link.
+#[cfg(target_os = "macos")]
 fn open_at(dir: &File, name: &CString, flags: i32) -> std::io::Result<File> {
     use std::os::fd::FromRawFd;
     // SAFETY: `name` is NUL-terminated; a returned descriptor is owned here.
@@ -86,6 +127,20 @@ fn open_at(dir: &File, name: &CString, flags: i32) -> std::io::Result<File> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+/// `name` in the directory `dir`, never through a link.
+#[cfg(windows)]
+fn open_at(dir: &File, name: &CString, flags: i32) -> std::io::Result<File> {
+    let entry = dir_path(dir)?.join(name.to_string_lossy().as_ref());
+    let meta = std::fs::symlink_metadata(&entry)?;
+    // O_NOFOLLOW.
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    }
+    if flags & libc::O_DIRECTORY != 0 && !meta.is_dir() {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory));
+    }
+    File::open(&entry)
 }
 /// `<profile>/extensions/<id>`, held open. A link in its place is refused.
 fn open_folder(profile: &Path, id: &str) -> Result<File, String> {
@@ -108,6 +163,20 @@ fn open_folder(profile: &Path, id: &str) -> Result<File, String> {
     }
 }
 /// An entry's type without following it, when the directory didn't say.
+#[cfg(windows)]
+fn kind_at(dir: &File, entry: &CString) -> u8 {
+    let Ok(path) = dir_path(dir) else {
+        return libc::DT_UNKNOWN;
+    };
+    match std::fs::symlink_metadata(path.join(entry.to_string_lossy().as_ref())) {
+        Ok(m) if m.file_type().is_symlink() => libc::DT_LNK,
+        Ok(m) if m.is_dir() => libc::DT_DIR,
+        Ok(m) if m.is_file() => libc::DT_REG,
+        _ => libc::DT_UNKNOWN,
+    }
+}
+/// An entry's type without following it, when the directory didn't say.
+#[cfg(target_os = "macos")]
 fn kind_at(dir: &File, entry: &CString) -> u8 {
     // SAFETY: `stat` is plain data filled by the call.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
@@ -127,6 +196,23 @@ fn kind_at(dir: &File, entry: &CString) -> u8 {
     }
 }
 /// The names in an open directory.
+#[cfg(windows)]
+fn names(dir: &File) -> std::io::Result<Vec<(String, u8)>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir_path(dir)?)? {
+        let entry = entry?;
+        let kind = match entry.file_type() {
+            Ok(t) if t.is_symlink() => libc::DT_LNK,
+            Ok(t) if t.is_dir() => libc::DT_DIR,
+            Ok(t) if t.is_file() => libc::DT_REG,
+            _ => libc::DT_UNKNOWN,
+        };
+        out.push((entry.file_name().to_string_lossy().into_owned(), kind));
+    }
+    Ok(out)
+}
+/// The names in an open directory.
+#[cfg(target_os = "macos")]
 fn names(dir: &File) -> std::io::Result<Vec<(String, u8)>> {
     // SAFETY: fdopendir owns the duplicate and closedir releases it.
     let fd = unsafe { libc::dup(dir.as_raw_fd()) };
@@ -460,13 +546,18 @@ pub(crate) fn local_tree_changed(profile: &Path, id: &str, published_tree: &str)
 
 /// Admit a folder through the same bounded snapshot rules as publishing.
 pub(crate) fn import_folder(profile: &Path, selected: &Path) -> Result<String, String> {
-    use std::os::unix::ffi::OsStrExt;
+    #[cfg(target_os = "macos")]
+    use std::os::unix::ffi::OsStrExt as _;
     let parent = selected.parent().ok_or(UNREADABLE)?;
     let folder = selected.file_name().ok_or(UNREADABLE)?;
+    #[cfg(target_os = "macos")]
+    let folder_bytes = folder.as_bytes().to_vec();
+    #[cfg(windows)]
+    let folder_bytes = folder.to_string_lossy().into_owned().into_bytes();
     let parent = File::open(parent).map_err(|_| UNREADABLE)?;
     let root = open_at(
         &parent,
-        &CString::new(folder.as_bytes()).map_err(|_| UNREADABLE)?,
+        &CString::new(folder_bytes).map_err(|_| UNREADABLE)?,
         libc::O_RDONLY | libc::O_DIRECTORY,
     )
     .map_err(|_| UNREADABLE)?;
@@ -733,6 +824,45 @@ pub(crate) fn upload_with_progress(
 }
 /// manifest.json in the held folder becomes `after` when it still reads
 /// `before`, through a temporary file renamed in that same folder.
+#[cfg(windows)]
+fn write_back_manifest(root: &File, before: &[u8], after: &[u8]) -> bool {
+    use std::io::Write;
+    let Ok(dir) = dir_path(root) else {
+        return false;
+    };
+    let target = dir.join("manifest.json");
+    let temporary = dir.join(".manifest.json.publish");
+    let mut current = Vec::new();
+    let unchanged = File::open(&target)
+        .and_then(|mut f| f.read_to_end(&mut current))
+        .is_ok()
+        && current == before;
+    if !unchanged {
+        return false;
+    }
+    let _ = std::fs::remove_file(&temporary);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .and_then(|mut f| f.write_all(after));
+    if written.is_err() {
+        return false;
+    }
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+    use windows::core::HSTRING;
+    // SAFETY: both are NUL-terminated wide strings naming files in `dir`.
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(temporary.as_os_str()),
+            &HSTRING::from(target.as_os_str()),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+    }
+    .is_ok()
+}
+
+#[cfg(target_os = "macos")]
 fn write_back_manifest(root: &File, before: &[u8], after: &[u8]) -> bool {
     use std::io::Write;
     let (Ok(target), Ok(temporary)) = (name("manifest.json"), name(".manifest.json.publish"))

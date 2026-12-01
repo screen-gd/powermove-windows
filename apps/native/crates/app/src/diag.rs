@@ -1,6 +1,8 @@
 //! Opt-in main-thread diagnostics (`PM_NATIVE_MAIN_TRACE=1`). Off by default:
 //! no timer, probe or output in normal runs. Lines go to stderr as
 //! `PM_MAIN {json}` so stdout stays reserved for MCP and the perf gate.
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use std::{
     sync::OnceLock,
     time::{Duration, Instant},
@@ -162,6 +164,7 @@ impl Drop for Span {
 /// person's click reads `mouse`; anything else, e.g. another app quitting
 /// and the system choosing this one, reads its event type or `none`), so an
 /// unattended run can tell a focus steal from a person.
+#[cfg(target_os = "macos")]
 fn report_activation() {
     use objc2_app_kit::{NSApplication, NSApplicationDidBecomeActiveNotification, NSEventType};
     let block = block2::RcBlock::new(|_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
@@ -189,6 +192,10 @@ fn report_activation() {
             )
     };
     std::mem::forget(token);
+}
+#[cfg(windows)]
+fn report_activation() {
+    pm_shell::pending("diag activation");
 }
 
 /// Main-thread responsiveness: a foreground task asks for a 5 ms timer and

@@ -139,7 +139,7 @@ pub fn current_qos() -> &'static str {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

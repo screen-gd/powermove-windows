@@ -239,7 +239,7 @@ fn run(inner: std::sync::Weak<Inner>) {
 
 /// Tracks `manifest` for a test and waits until the global watch has
 /// published the generation its files have now.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn settle(owner: &str, manifest: &Path) {
     let sequence = Manifest::read(manifest).unwrap().unwrap();
     global().track(owner, [manifest.to_path_buf()]);
@@ -255,7 +255,7 @@ pub(crate) fn settle(owner: &str, manifest: &Path) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

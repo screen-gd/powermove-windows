@@ -1,4 +1,6 @@
 //! Consent and installation for the inert packages in a portable project.
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use gpui::{
     AppContext, AsyncApp, Bounds, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
@@ -282,6 +284,21 @@ fn origin(directory: &Path, project: &str) -> std::io::Result<()> {
     fs::write(directory.join(ORIGIN), marker)
 }
 
+#[cfg(windows)]
+pub(crate) fn rename_install(source: &Path, destination: &Path, replace: bool) -> std::io::Result<()> {
+    if destination.exists() {
+        if !replace {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        if destination.is_dir() {
+            std::fs::remove_dir_all(destination)?;
+        } else {
+            std::fs::remove_file(destination)?;
+        }
+    }
+    std::fs::rename(source, destination)
+}
+#[cfg(target_os = "macos")]
 pub(crate) fn rename_install(source: &Path, destination: &Path, replace: bool) -> std::io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let source = CString::new(source.as_os_str().as_bytes())?;

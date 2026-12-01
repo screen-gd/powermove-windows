@@ -821,6 +821,62 @@ pub mod native {
         }
     }
 }
+
+#[cfg(windows)]
+pub mod native {
+    //! The id-addressed control maps the AppKit `Sheet` exposes, holding
+    //! values until the GPUI sheet UI exists (`pending("sheets")`).
+    use super::SheetLayout;
+    use pm_design::Tokens;
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+    /// A text field or editor's current value.
+    pub struct Field {
+        pub text: RefCell<String>,
+    }
+    /// A button's enabled state.
+    pub struct Button {
+        pub enabled: Cell<bool>,
+    }
+    /// A popup, switch or colour well's current value.
+    pub struct Control {
+        /// The popup's selected index; `None` for switches and wells.
+        pub selected: Cell<Option<usize>>,
+        /// Set only on a checkbox: `text(id)` reads it as "true"/"false".
+        pub switch: bool,
+        pub on: Cell<bool>,
+        /// A well's seeded `#RRGGBB` string.
+        pub value: RefCell<String>,
+    }
+    /// The same control ids as the AppKit sheet; `present` sets `window` to
+    /// the owner the sheet was presented on.
+    pub struct Sheet {
+        pub window: crate::platform::Native,
+        pub fields: BTreeMap<String, Field>,
+        /// Multi-line editors, by id.
+        pub editors: BTreeMap<String, Field>,
+        pub buttons: BTreeMap<String, Button>,
+        pub controls: BTreeMap<String, Control>,
+        pub layout: SheetLayout,
+    }
+    impl Sheet {
+        /// An empty sheet; `OpenSheet::present` fills `window` from `owner`.
+        pub fn pending(tokens: &Tokens, wide: bool) -> Self {
+            Self {
+                window: pm_shell::NativeWindow(
+                    windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+                ),
+                fields: BTreeMap::new(),
+                editors: BTreeMap::new(),
+                buttons: BTreeMap::new(),
+                controls: BTreeMap::new(),
+                layout: SheetLayout::resolve(tokens, wide),
+            }
+        }
+        /// The footer's message line; nothing is drawn on Windows yet.
+        pub fn set_footer_message(&self, _message: &str, _rgb: u32) {}
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

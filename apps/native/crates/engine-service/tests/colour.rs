@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 //! The viewer's colour policy on real HDR media, offscreen: an HDR project's
 //! viewer shows its light, its SDR view equals SDR delivery, and the scope tap
 //! delivers counts from the service's own worker.

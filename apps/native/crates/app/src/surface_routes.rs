@@ -330,7 +330,7 @@ impl Controller {
     fn account_window(
         &self,
         cx: &mut Context<Self>,
-    ) -> objc2::rc::Retained<objc2_app_kit::NSWindow> {
+    ) -> crate::platform::Native {
         self.builtins
             .windows
             .get("settings")

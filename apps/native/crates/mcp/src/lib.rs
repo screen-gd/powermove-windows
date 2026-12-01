@@ -20,6 +20,7 @@ pub mod inspection;
 pub mod media;
 pub mod media_tools;
 pub mod memory;
+mod platform;
 pub mod memory_admission;
 pub mod panel_lease;
 pub mod pro_edit;

@@ -9,8 +9,6 @@
 //! exchange, its save and the refresh never interleave.
 use crate::cloud_human::{self, HumanGate};
 use gpui::{App, AsyncApp, Global};
-use objc2::rc::Retained;
-use objc2_app_kit::NSWindow;
 use pm_agents::inference::{Billing, BillingAnswer};
 use pm_compat_runner::store_install;
 use pm_services::{
@@ -104,6 +102,47 @@ impl Keychain {
             items,
         }
     }
+    /// The session in profile files: Windows has no system keychain wired
+    /// yet (Credential Manager is pending), so dev and release alike keep
+    /// the profile-backed items.
+    #[cfg(windows)]
+    pub fn for_app(profile: &Path) -> Self {
+        pm_shell::pending("cloud keychain");
+        Self::with_items(
+            "com.powermove.native.dev Powermove Cloud".into(),
+            "session".into(),
+            None,
+            Box::new(ProfileItems::new(profile)),
+        )
+    }
+    /// See `for_app`.
+    #[cfg(windows)]
+    pub fn named(name: &str, account: &str) -> Self {
+        pm_shell::pending("cloud keychain");
+        Self::with_items(
+            format!("com.powermove.native.dev {name}"),
+            account.into(),
+            None,
+            Box::new(PendingItems),
+        )
+    }
+}
+
+/// A no-secret store for `Keychain::named` on Windows: reads empty, writes
+/// fail loudly.
+#[cfg(windows)]
+struct PendingItems;
+#[cfg(windows)]
+impl Items for PendingItems {
+    fn read(&self, _service: &str, _account: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+    fn write(&mut self, _service: &str, _account: &str, _bytes: &[u8]) -> Result<(), String> {
+        Err("No Windows keychain yet.".into())
+    }
+    fn delete(&mut self, _service: &str, _account: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 impl Keychain {
     /// Where the first launch put the shipped app's Cloud session, newest
@@ -180,22 +219,32 @@ impl Items for ProfileItems {
     }
     fn write(&mut self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
         use std::io::Write as _;
-        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
         let failed = |e: std::io::Error| format!("Couldn’t save the session ({})", e.kind());
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)
-            .map_err(failed)?;
-        std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(failed)?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&self.dir)
+                .map_err(&failed)?;
+            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(&failed)?;
+        }
+        #[cfg(windows)]
+        {
+            std::fs::create_dir_all(&self.dir).map_err(&failed)?;
+        }
         let file = self.file(service, account);
         let temp = file.with_extension(format!("{}.tmp", std::process::id()));
-        let written = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let written = options
             .open(&temp)
             .and_then(|mut f| {
                 f.write_all(bytes)?;
@@ -1463,7 +1512,7 @@ pub(crate) fn sign_in_available(cx: &App) -> bool {
 
 /// Settings › Account › Sign In…, Home's and the Store's: the sign-in sheet
 /// on `window` (`sign_in`, the first run's sign-in in a sheet).
-pub fn open_sign_in(window: Retained<NSWindow>, cx: &mut App) {
+pub fn open_sign_in(window: crate::platform::Native, cx: &mut App) {
     if cx.has_global::<Cloud>() {
         crate::sign_in::open(window, cx);
     }
@@ -1888,6 +1937,7 @@ pub fn billing_returned(cx: &mut App) {
 }
 /// The app became active: while Checkout or the Portal is open, or when
 /// the plan was read a while ago, it is read again.
+#[cfg(target_os = "macos")]
 fn follow_activation(cx: &mut App) {
     use objc2_app_kit::NSApplicationDidBecomeActiveNotification;
     let (tx, rx) = async_channel::unbounded::<()>();
@@ -1924,6 +1974,11 @@ fn follow_activation(cx: &mut App) {
         }
     })
     .detach();
+}
+/// See the macOS variant: no activation notification exists yet.
+#[cfg(windows)]
+fn follow_activation(_cx: &mut App) {
+    pm_shell::pending("cloud follow_activation");
 }
 
 /// Settings › Account › Sign Out, and Home's account menu. Signing out is
@@ -1964,7 +2019,7 @@ pub fn set_remember(remember: bool, cx: &mut App) {
     }
 }
 /// Settings › Account › Delete Account…, after its confirmation.
-pub fn delete_account(owner: Retained<NSWindow>, cx: &mut App) {
+pub fn delete_account(owner: crate::platform::Native, cx: &mut App) {
     use crate::alert::{Alert, Button};
     let confirm = copy::delete_account();
     let rx = Alert::new(
@@ -2135,5 +2190,35 @@ mod profile_session_tests {
         vault.delete().unwrap();
         assert_eq!(vault.read().unwrap(), None);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+}
+
+/// Windows: no Credential Manager wiring yet; the file/`PendingItems` cloud
+/// keychain holds sessions and named-keychain reads answer empty (writes
+/// fail loudly rather than pretending to store a secret).
+#[cfg(windows)]
+pub(crate) mod keychain {
+    pub fn read(_service: &str, _account: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+    pub fn write(_service: &str, _account: &str, _bytes: &[u8]) -> Result<(), String> {
+        pm_shell::pending("keychain write");
+        Err("No Windows keychain yet.".into())
+    }
+    pub fn delete(_service: &str, _account: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// The system keychain's `Items`; Windows answers like `PendingItems`.
+    pub struct Mac;
+    impl super::Items for Mac {
+        fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+            read(service, account)
+        }
+        fn write(&mut self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
+            write(service, account, bytes)
+        }
+        fn delete(&mut self, service: &str, account: &str) -> Result<(), String> {
+            delete(service, account)
+        }
     }
 }

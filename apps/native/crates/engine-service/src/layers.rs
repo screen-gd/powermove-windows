@@ -340,7 +340,7 @@ pub(crate) fn mastering_space(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod layer_action_tests {
     use super::*;
 

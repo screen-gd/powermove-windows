@@ -1183,7 +1183,10 @@ async fn execute_inner(
     let mut queue_foreground = None;
     loop {
         if frozen.queue.is_some() {
+            #[cfg(target_os = "macos")]
             let foreground = objc2_app_kit::NSRunningApplication::currentApplication().isActive();
+            #[cfg(windows)]
+            let foreground = true;
             if queue_foreground != Some(foreground) {
                 if let Some(handle) = job.handle.lock().unwrap().as_ref() { handle.queue_foreground(foreground); }
                 queue_foreground = Some(foreground);

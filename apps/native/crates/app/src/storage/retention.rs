@@ -3,10 +3,53 @@
 use std::{
     fs::{self, Metadata},
     io,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::MetadataExt as _;
+
+#[cfg(target_os = "macos")]
+fn volume(metadata: &Metadata) -> u64 {
+    metadata.dev()
+}
+#[cfg(windows)]
+fn identity(path: &Path) -> Option<(u64, u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::GetFileInformationByHandle;
+    let file = std::fs::File::open(path).ok()?;
+    let mut info: windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION =
+        unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is writable; the handle is open and valid.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+    Some((
+        info.dwVolumeSerialNumber as u64,
+        ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+        info.nNumberOfLinks as u64,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn serial(metadata: &Metadata) -> u64 {
+    metadata.ino()
+}
+#[cfg(target_os = "macos")]
+fn allocated_bytes(metadata: &Metadata) -> u64 {
+    metadata.blocks().saturating_mul(512)
+}
+#[cfg(windows)]
+fn allocated_bytes(metadata: &Metadata) -> u64 {
+    metadata.len()
+}
+#[cfg(target_os = "macos")]
+fn links(metadata: &Metadata) -> u64 {
+    metadata.nlink()
+}
+#[cfg(windows)]
+fn links(path: &Path) -> u64 {
+    identity(path).map_or(1, |i| i.2)
+}
 
 pub(super) const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 pub(super) const BACKUP_LIMIT: u64 = 2_000_000_000;
@@ -30,6 +73,9 @@ pub(super) fn children(root: &Path) -> impl Iterator<Item = fs::DirEntry> {
 pub(super) struct File {
     pub(super) path: PathBuf,
     original: Metadata,
+    /// (volume, index, links) at read time (GetFileInformationByHandle).
+    #[cfg(windows)]
+    original_identity: Option<(u64, u64, u64)>,
     pub(super) modified: SystemTime,
 }
 
@@ -40,15 +86,19 @@ impl File {
             return None;
         }
         let modified = original.modified().ok()?;
+        #[cfg(windows)]
+        let original_identity = identity(&path);
         Some(Self {
             path,
             original,
+            #[cfg(windows)]
+            original_identity,
             modified,
         })
     }
 
     pub(super) fn allocated(&self) -> u64 {
-        self.original.blocks().saturating_mul(512)
+        allocated_bytes(&self.original)
     }
 
     pub(super) fn age(&self, now: SystemTime) -> Duration {
@@ -62,15 +112,30 @@ impl File {
     pub(super) fn remove(&self) -> io::Result<Option<u64>> {
         let now = fs::symlink_metadata(&self.path)?;
         if !now.is_file()
-            || now.dev() != self.original.dev()
-            || now.ino() != self.original.ino()
             || now.len() != self.len()
             || now.modified()? != self.modified
         {
             return Ok(None);
         }
+        #[cfg(target_os = "macos")]
+        if volume(&now) != volume(&self.original) || serial(&now) != serial(&self.original) {
+            return Ok(None);
+        }
+        #[cfg(windows)]
+        {
+            let now_id = identity(&self.path);
+            match (self.original_identity, now_id) {
+                (Some(a), Some(b)) if a.0 != b.0 || a.1 != b.1 => return Ok(None),
+                (Some(_), None) => return Ok(None),
+                _ => {}
+            }
+        }
         fs::remove_file(&self.path)?;
-        Ok(Some(if now.nlink() == 1 {
+        #[cfg(target_os = "macos")]
+        let link_count = links(&now);
+        #[cfg(windows)]
+        let link_count = links(&self.path);
+        Ok(Some(if link_count == 1 {
             self.allocated()
         } else {
             0

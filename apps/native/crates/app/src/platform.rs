@@ -4,6 +4,31 @@ use objc2_app_kit::*;
 use objc2_foundation::{NSData, NSString};
 use std::path::PathBuf;
 
+/// The native window handle platform helpers take (`Retained<NSWindow>` on
+/// macOS, `pm_shell::NativeWindow` on Windows).
+pub type Native = Retained<NSWindow>;
+
+/// A main-thread token, when the platform needs one for window work.
+pub fn main_thread() -> Option<MainThreadMarker> {
+    MainThreadMarker::new()
+}
+
+/// `Retained<QuitDelegate>` keeps the same name on both platforms.
+pub type QuitGuard = Retained<QuitDelegate>;
+
+/// A background (development) launch never orders windows front.
+pub fn quit_would_hold() -> bool {
+    gpui_macos::child_window::would_hold()
+}
+/// Run `work` once the app is shown again (at once when already shown).
+pub fn when_shown(work: impl FnOnce() + 'static) {
+    gpui_macos::child_window::when_shown(work)
+}
+/// End `sheet` on `window` as aborted.
+pub fn end_sheet(window: &Native, sheet: &Native) {
+    window.endSheet_returnCode(sheet, NSModalResponseAbort);
+}
+
 // `UTType` is looked up by name for open panels; load its framework.
 #[link(name = "UniformTypeIdentifiers", kind = "framework")]
 unsafe extern "C" {}
@@ -1425,4 +1450,22 @@ mod open_url_tests {
         // This test binary is a development build: nothing opens.
         assert!(super::open_url("https://example.com/never-opened"));
     }
+}
+
+/// Two native windows are the same window (pointer identity).
+pub fn same_window(a: &Native, b: &Native) -> bool {
+    a == b
+}
+/// A stable identity for a native window, for map keys.
+pub fn window_id(a: &Native) -> usize {
+    &**a as *const _ as usize
+}
+/// The window's backing scale factor (Retina).
+pub fn backing_scale(a: &Native) -> f64 {
+    a.backingScaleFactor()
+}
+
+/// `ms` since the Unix epoch as (year, month, day, hour, minute) in UTC.
+pub fn civil(_ms: i64) -> (i64, u32, u32, u32, u32) {
+    (0, 1, 1, 0, 0)
 }

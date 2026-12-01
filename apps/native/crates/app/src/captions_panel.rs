@@ -4,6 +4,8 @@
 //! first), search, select-and-seek, inline edit, Add at Playhead, Split,
 //! Delete, Import (SRT/WebVTT picker or drop) and Export Captions….
 //! Every edit is one kernel transaction with today's Undo names.
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use crate::session::Controller;
 use gpui::{prelude::*, *};
 use pm_captions::{CaptionCue, CaptionFormat};

@@ -1308,14 +1308,18 @@ fn open_library(editor: Entity<Controller>, cx: &mut App) {
     let t = pm_shell::tokens();
     let (m, tokens) = (t.metrics, t.clone());
     let st = t.settings;
-    let background = if t.translucent() {
-        gpui::MacosWindowBackground::Transparent
-    } else {
-        gpui::MacosWindowBackground::Opaque
-    };
+    let mut options = WindowOptions::new();
+    #[cfg(target_os = "macos")]
+    {
+        let background = if t.translucent() {
+            gpui::MacosWindowBackground::Transparent
+        } else {
+            gpui::MacosWindowBackground::Opaque
+        };
+        options = options.macos_window_background(background);
+    }
     let _ = cx.open_window(
-        WindowOptions::new()
-            .macos_window_background(background)
+        options
             .titlebar(Some(TitlebarOptions {
                 title: Some(TITLE.into()),
                 appears_transparent: true,

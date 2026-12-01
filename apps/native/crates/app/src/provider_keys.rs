@@ -7,8 +7,6 @@
 use crate::cloud::Items as _;
 use crate::sheets::{OpenSheet, from_surface};
 use gpui::{App, AsyncApp, Global};
-use objc2::rc::Retained;
-use objc2_app_kit::NSWindow;
 use pm_agents::edge::{Chunk, Net, NetRequest, Secrets};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -167,7 +165,7 @@ impl Global for KeySheet {}
 /// Opens "Add an API Key" over Settings; Save hands the key to `accounts`.
 pub fn open(
     kind: Kind,
-    window: Retained<NSWindow>,
+    window: crate::platform::Native,
     accounts: Arc<pm_agents::account::Accounts>,
     cx: &mut App,
 ) {

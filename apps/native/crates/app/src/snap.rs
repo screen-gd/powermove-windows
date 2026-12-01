@@ -143,6 +143,12 @@ pub fn snap_with_rulers(
     (offset, guides)
 }
 /// The system's alignment feedback when a move catches a guide.
+#[cfg(windows)]
+pub fn haptic() {
+    pm_shell::pending("snap haptic");
+}
+/// The system's alignment feedback when a move catches a guide.
+#[cfg(target_os = "macos")]
 pub fn haptic() {
     use objc2_app_kit::{
         NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime,

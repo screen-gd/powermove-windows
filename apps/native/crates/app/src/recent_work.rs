@@ -81,18 +81,31 @@ pub fn relaunch_if_requested() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    use std::os::unix::process::CommandExt;
-    let spawned = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg(r#"while /bin/kill -0 "$0" 2>/dev/null; do /bin/sleep 0.2; done; exec "$@""#)
-        .arg(std::process::id().to_string())
-        .arg(exe)
-        .args(std::env::args_os().skip(1))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .process_group(0)
-        .spawn();
+    #[cfg(target_os = "macos")]
+    let spawned = {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"while /bin/kill -0 "$0" 2>/dev/null; do /bin/sleep 0.2; done; exec "$@""#)
+            .arg(std::process::id().to_string())
+            .arg(exe)
+            .args(std::env::args_os().skip(1))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+    };
+    #[cfg(windows)]
+    let spawned = {
+        pm_shell::pending("relaunch watchdog");
+        std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    };
     if let Err(error) = spawned {
         eprintln!("Powermove couldn’t open again after quitting: {error}");
     }
@@ -109,7 +122,7 @@ impl crate::session::Controller {
     /// Bring In Recent Work…, from Home's line or Settings › Storage.
     pub(crate) fn bring_in_recent_work(
         &mut self,
-        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        window: crate::platform::Native,
         cx: &mut gpui::Context<Self>,
     ) {
         let Some(original) = self.electron.clone() else {

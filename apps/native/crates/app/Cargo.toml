@@ -47,14 +47,6 @@ pm-render = { path = "../../../../engine/crates/pm-render" }
 pm-eval = { path = "../../../../engine/crates/pm-eval" }
 pm-text = { path = "../../../../engine/crates/pm-text", default-features = false, features = ["system"] }
 gpui = { package = "gpui-ce", path = "../../vendor/gpui-ce/crates/gpui", default-features = false, features = ["frame-capture", "headless-support"] }
-metal = "0.33"
-foreign-types = "0.5"
-objc2 = "0.6"
-objc2-app-kit = "0.3"
-objc2-foundation = "0.3"
-objc2-quartz-core = "0.3"
-objc2-core-graphics = "0.3"
-block2 = "0.6"
 async-channel = "2"
 libc = "0.2"
 serde_json = "1"
@@ -70,15 +62,14 @@ pm-agents = { path = "../agents" }
 pm-media = { path = "../../../../engine/crates/pm-media" }
 pm-audio = { path = "../../../../engine/crates/pm-audio" }
 png = "0.18"
-pm-compat-runner = { path = "../compat-runner", features = ["macos-sandbox"] }
+pm-compat-runner = { path = "../compat-runner" }
 pm-compat-host = { path = "../compat-host" }
 pm-recorder = { path = "../recorder" }
 pm-surface = { path = "../surface" }
-pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
+pm-runtime-v8 = { path = "../runtime-v8" }
 raw-window-handle = "0.6"
 pm-promedia = { path = "../promedia" }
 pm-proxy = { path = "../../../../engine/crates/pm-proxy" }
-gpui_macos = { package = "gpui_ce_macos", path = "../../vendor/gpui-ce/crates/gpui_macos", features = ["frame-capture"] }
 
 pm-panel-media = { path = "../panel-media" }
 pm-panel-studio3d = { path = "../panel-studio3d" }
@@ -89,7 +80,6 @@ pm-services = { path = "../services" }
 pm-captions = { path = "../../../../engine/crates/pm-captions" }
 pm-transcribe = { path = "../transcribe" }
 pm-panel-agentpanel = { path = "../panel-agentpanel" }
-objc2-user-notifications = "0.3"
 pm-panel-viewerchrome = { path = "../panel-viewerchrome" }
 pm-panel-timeline = { path = "../panel-timeline" }
 
@@ -151,6 +141,36 @@ features = ["fault-injection"]
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_apple = { package = "gpui_ce_apple", path = "../../vendor/gpui-ce/crates/gpui_apple", features = ["headless-support"] }
 gpui_parley = { package = "gpui_ce_parley", path = "../../vendor/gpui-ce/crates/gpui_ce_parley" }
+gpui_macos = { package = "gpui_ce_macos", path = "../../vendor/gpui-ce/crates/gpui_macos", features = ["frame-capture"] }
+metal = "0.33"
+foreign-types = "0.5"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+objc2-quartz-core = "0.3"
+objc2-core-graphics = "0.3"
+block2 = "0.6"
+objc2-user-notifications = "0.3"
+pm-compat-runner = { path = "../compat-runner", features = ["macos-sandbox"] }
+pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
+
+[target.'cfg(windows)'.dependencies]
+gpui_windows = { package = "gpui_ce_windows", path = "../../vendor/gpui-ce/crates/gpui_windows" }
+gpui_parley = { package = "gpui_ce_parley", path = "../../vendor/gpui-ce/crates/gpui_ce_parley" }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_System_Threading",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+] }
+windows-registry = "0.6.1"
 
 # The exact pure composer-focus test also runs from the app workspace.
 [[test]]

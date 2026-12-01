@@ -594,7 +594,7 @@ fn paint_label(
     score: Option<&str>,
 ) -> Result<(Vec<u8>, String)> {
     let mut pixels = [26, 26, 26, 255].repeat((width * height) as usize);
-    let title = objc2::rc::autoreleasepool(|_| {
+    let title = crate::autoreleasepool(|_| {
         let space = CGColorSpace::new_device_rgb()
             .ok_or_else(|| anyhow!("Could not create the contact sheet label color space."))?;
         // The tightly packed RGBA buffer outlives both graphics contexts.

@@ -25,4 +25,10 @@ fn main() {
             );
         }
     }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // Match the macOS main thread's 8 MB stack: link.exe reserves 1 MB
+        // by default, and the deeper recursive paths (document open, view
+        // trees) overflowed it.
+        println!("cargo:rustc-link-arg=/STACK:8388608");
+    }
 }

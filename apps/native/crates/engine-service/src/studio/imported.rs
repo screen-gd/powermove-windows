@@ -154,7 +154,7 @@ pub(super) fn pack(
     gpu.validate()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     #[test]

@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 //! Batched coverage scenes (`VectorCache::prepare_scenes_in`) are the
 //! textures each scene renders alone: animated shapes in nested
 //! compositions draw the same pixels with batching on and off, with fewer

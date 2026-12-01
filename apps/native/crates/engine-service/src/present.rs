@@ -79,7 +79,7 @@ pub(crate) fn plan(target: f64, interval: f64, lag: &PresentLag, now: f64) -> Pl
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

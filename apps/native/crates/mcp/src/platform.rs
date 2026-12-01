@@ -1,0 +1,97 @@
+//! The few file-system and process calls that differ between macOS/Linux and
+//! Windows (mirrors `pm_agents::platform`). Unix keeps descriptor-anchored
+//! opens (`openat`/`O_NOFOLLOW`); Windows has no descriptor-relative open, so
+//! link checks walk names with `symlink_metadata` and leaves open with
+//! `FILE_FLAG_OPEN_REPARSE_POINT` — a swap between the check and the open can
+//! still race, but no stored link is ever followed.
+use std::fs::{DirBuilder, OpenOptions};
+use std::io;
+use std::path::Path;
+
+/// `FILE_FLAG_OPEN_REPARSE_POINT`: opens the link itself, never its target.
+#[cfg(windows)]
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Makes `options` refuse to follow a link at the opened component.
+pub(crate) fn no_follow(options: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(OPEN_REPARSE_POINT)
+    }
+}
+
+/// Makes `options` create owner-only files (0600 on Unix).
+pub(crate) fn private_file(options: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600)
+    }
+    #[cfg(windows)]
+    options
+}
+
+/// Makes `builder` create owner-only directories (0700 on Unix).
+pub(crate) fn private_dir(builder: &mut DirBuilder) -> &mut DirBuilder {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700)
+    }
+    #[cfg(windows)]
+    builder
+}
+
+/// Makes `path` readable by its owner only (0600 on Unix). Profile data on
+/// Windows is already private to the user's account.
+pub(crate) fn set_private(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Whether `pid` names no live process: `kill(pid, 0)` on Unix, a query-limited
+/// `OpenProcess` probe on Windows (only `ERROR_INVALID_PARAMETER` proves the
+/// pid is gone; access-denied and other errors mean live-or-unknown).
+pub(crate) fn pid_is_dead(pid: i32) -> bool {
+    #[cfg(unix)]
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    #[cfg(unix)]
+    // SAFETY: a positive pid and signal zero only probe existence. ESRCH is 3
+    // on both supported hosts (Darwin and Linux). EPERM/unknown errors are live.
+    unsafe {
+        kill(pid, 0) == -1 && io::Error::last_os_error().raw_os_error() == Some(3)
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        };
+        // SAFETY: probing existence only; the handle is closed at once.
+        match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32) } {
+            Ok(handle) => {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                false
+            }
+            Err(error) => error.code() == windows::core::HRESULT::from_win32(87),
+        }
+    }
+}

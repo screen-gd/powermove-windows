@@ -19,6 +19,7 @@ const LZFSE: i32 = 0x801;
 /// Stripes coded or decoded at once.
 const THREADS: usize = 4;
 
+#[cfg(target_os = "macos")]
 #[link(name = "compression")]
 unsafe extern "C" {
     fn compression_encode_buffer(
@@ -37,6 +38,33 @@ unsafe extern "C" {
         scratch: *mut std::ffi::c_void,
         algorithm: i32,
     ) -> usize;
+}
+/// Windows: an LZFSE codec is pending, so a stripe always stores its planes
+/// raw (a `0` result is the format's "uncompressed" mark) and a packed
+/// stripe decodes as a miss (the cache was written by a build that had the
+/// codec).
+#[cfg(windows)]
+unsafe fn compression_encode_buffer(
+    _dst: *mut u8,
+    _dst_size: usize,
+    _src: *const u8,
+    _src_size: usize,
+    _scratch: *mut std::ffi::c_void,
+    _algorithm: i32,
+) -> usize {
+    0
+}
+/// See `compression_encode_buffer`.
+#[cfg(windows)]
+unsafe fn compression_decode_buffer(
+    _dst: *mut u8,
+    _dst_size: usize,
+    _src: *const u8,
+    _src_size: usize,
+    _scratch: *mut std::ffi::c_void,
+    _algorithm: i32,
+) -> usize {
+    0
 }
 
 /// Bytes of one value (a half float).
@@ -231,7 +259,7 @@ fn join(planes: &[u8], row: usize, dst: &mut [u8]) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

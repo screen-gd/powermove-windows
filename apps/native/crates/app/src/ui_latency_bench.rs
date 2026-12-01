@@ -35,6 +35,8 @@
 //! over 4 ms ≤ `PM_UI_LATENCY_MAX_MAIN_OVER_4MS` (0)) into assertions.
 //! Without it the run only records (the `.20` baseline). A case that cannot
 //! run headlessly is recorded as skipped with its reason, never a panic.
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use crate::gizmo::{GizmoSurface, Host, Navigate, Tool, ViewFrame};
 use crate::v4_view::{Natives, SurfaceView};
 use crate::v4_view_tests::{PROJECT, Rig, publication, rig_project, tokens, window};

@@ -188,6 +188,7 @@ impl Sync {
 }
 
 /// An open directory descriptor follows Finder renames and moves on its volume.
+#[cfg(target_os = "macos")]
 fn directory_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
     use std::os::fd::AsRawFd;
     let mut bytes = [0u8; 1024];
@@ -198,6 +199,31 @@ fn directory_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
     let end = bytes.iter().position(|b| *b == 0)?;
     use std::os::unix::ffi::OsStringExt;
     Some(std::ffi::OsString::from_vec(bytes[..end].to_vec()).into())
+}
+/// The open directory's path (GetFinalPathNameByHandle; moves while open are
+/// not tracked yet).
+#[cfg(windows)]
+fn directory_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW};
+    let mut wide = vec![0u16; 1024];
+    // SAFETY: the buffer is writable for `wide.len()` elements.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(
+            HANDLE(file.as_raw_handle() as _),
+            &mut wide,
+            FILE_NAME_NORMALIZED,
+        )
+    };
+    if n == 0 || n as usize >= wide.len() {
+        return None;
+    }
+    let text = String::from_utf16_lossy(&wide[..n as usize]);
+    // The API returns a `\\?\`-prefixed path.
+    Some(std::path::PathBuf::from(
+        text.strip_prefix(r"\\?\").unwrap_or(&text),
+    ))
 }
 
 #[cfg(test)]

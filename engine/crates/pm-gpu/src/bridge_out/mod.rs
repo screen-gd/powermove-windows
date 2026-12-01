@@ -11,10 +11,17 @@
 //! half lives in `decode_in` (media lane), and the trait impl delegates to
 //! both once they share one device type.
 
+#[cfg(target_os = "macos")]
 pub mod display;
+#[cfg(target_os = "macos")]
 mod noise;
+#[cfg(target_os = "macos")]
+pub mod surface;
+#[cfg(windows)]
+#[path = "surface_windows.rs"]
 pub mod surface;
 
+#[cfg(target_os = "macos")]
 pub use noise::void_and_cluster;
 
 use pm_protocol::common::Size;
@@ -34,6 +41,7 @@ pub enum BridgeOutError {
 
 /// A Metal device and queue on the high-performance adapter, for the
 /// interactive engine's viewer frames and for tests.
+#[cfg(target_os = "macos")]
 pub fn metal_device(
     label: &str,
 ) -> Result<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo), BridgeOutError> {

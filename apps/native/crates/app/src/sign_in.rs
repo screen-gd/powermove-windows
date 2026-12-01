@@ -5,10 +5,15 @@
 //! the Store) run this flow and draw it with the Welcome view's sign-in
 //! block; the registry calls are `cloud`'s (`send_code`, `verify_code`,
 //! Google's return link, the handle).
-use gpui::{AnyWindowHandle, App, AppContext as _, Bounds, Entity, WindowBounds, WindowKind};
+use gpui::{App, AppContext as _};
+#[cfg(target_os = "macos")]
+use gpui::{AnyWindowHandle, Bounds, Entity, WindowBounds, WindowKind};
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSWindow;
 use pm_shell::welcome::{Button, Frame, SignIn as SignInFrame, SignInStage};
+#[cfg(target_os = "macos")]
 use pm_shell::welcome_view::{OnAction, WelcomeView, sheet_size};
 use std::{
     cell::RefCell,
@@ -268,16 +273,19 @@ impl SignInFlow {
 // ---- The sheet ----
 
 /// The open sign-in sheet: its flow, its view and window.
+#[cfg(target_os = "macos")]
 struct Sheet {
     flow: SignInFlow,
     view: Option<Entity<WelcomeView>>,
     window: Option<AnyWindowHandle>,
 }
+#[cfg(target_os = "macos")]
 thread_local! {
     static OPEN: RefCell<Option<Rc<RefCell<Sheet>>>> = const { RefCell::new(None) };
 }
 
 /// The sheet's words and actions for the flow as it stands.
+#[cfg(target_os = "macos")]
 fn sheet_frame(flow: &SignInFlow) -> Frame {
     // The registry's browser check is open: a quiet wait with Cancel.
     if flow.verifying {
@@ -368,6 +376,7 @@ fn sheet_frame(flow: &SignInFlow) -> Frame {
 }
 
 /// The sign-in sheet on `parent`: the email first. One sheet at a time.
+#[cfg(target_os = "macos")]
 pub fn open(parent: Retained<NSWindow>, cx: &mut App) {
     if OPEN.with(|open| open.borrow().is_some()) {
         return;
@@ -427,6 +436,7 @@ pub fn open(parent: Retained<NSWindow>, cx: &mut App) {
 }
 
 /// Shows the flow as it stands.
+#[cfg(target_os = "macos")]
 fn refresh(sheet: &Rc<RefCell<Sheet>>, cx: &mut App) {
     let (view, frame) = {
         let s = sheet.borrow();
@@ -438,6 +448,7 @@ fn refresh(sheet: &Rc<RefCell<Sheet>>, cx: &mut App) {
 }
 
 /// Closes the sheet; a Google sign-in still out is let go.
+#[cfg(target_os = "macos")]
 fn close(sheet: &Rc<RefCell<Sheet>>, cx: &mut App) {
     crate::cloud::cancel_google(cx);
     crate::cloud::cancel_human(cx);
@@ -449,6 +460,7 @@ fn close(sheet: &Rc<RefCell<Sheet>>, cx: &mut App) {
 }
 
 /// One of the sheet's actions, or its fields' typing and keys.
+#[cfg(target_os = "macos")]
 fn act(sheet: &Rc<RefCell<Sheet>>, id: &str, cx: &mut App) {
     let stage = sheet.borrow().flow.stage;
     if id == "cancel_verify" || (id == "escape" && sheet.borrow().flow.verifying) {
@@ -485,6 +497,7 @@ fn act(sheet: &Rc<RefCell<Sheet>>, id: &str, cx: &mut App) {
 /// While a code is on its way or being checked, the sheet follows the
 /// registry's browser check: "Verify in your browser…" while the worker
 /// waits on it, the step again once it is done.
+#[cfg(target_os = "macos")]
 fn watch_human(sheet: &Rc<RefCell<Sheet>>, cx: &mut App) {
     let sheet = sheet.clone();
     cx.spawn(async move |cx| {
@@ -513,6 +526,7 @@ fn watch_human(sheet: &Rc<RefCell<Sheet>>, cx: &mut App) {
     .detach();
 }
 
+#[cfg(target_os = "macos")]
 fn apply(sheet: &Rc<RefCell<Sheet>>, effects: Vec<Effect>, cx: &mut App) {
     for effect in effects {
         match effect {
@@ -540,6 +554,7 @@ fn apply(sheet: &Rc<RefCell<Sheet>>, effects: Vec<Effect>, cx: &mut App) {
 
 /// Signed in (or not): a new account chooses its handle first; else
 /// "You’re in", and the sheet closes after a moment.
+#[cfg(target_os = "macos")]
 fn arrived(sheet: &Rc<RefCell<Sheet>>, effects: Vec<Effect>, cx: &mut App) {
     let done = sheet.borrow().flow.stage == SignInStage::Done;
     if done && crate::cloud::needs_handle(cx) {
@@ -558,6 +573,7 @@ fn arrived(sheet: &Rc<RefCell<Sheet>>, effects: Vec<Effect>, cx: &mut App) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn after(sheet: &Rc<RefCell<Sheet>>, wait: Duration, id: &'static str, cx: &mut App) {
     let sheet = sheet.clone();
     cx.spawn(async move |cx| {
@@ -577,6 +593,7 @@ fn after(sheet: &Rc<RefCell<Sheet>>, wait: Duration, id: &'static str, cx: &mut 
 }
 
 /// Choose Handle: the registry claims it for the account.
+#[cfg(target_os = "macos")]
 fn claim(sheet: &Rc<RefCell<Sheet>>, cx: &mut App) {
     let handle = {
         let mut s = sheet.borrow_mut();
@@ -617,6 +634,7 @@ fn claim(sheet: &Rc<RefCell<Sheet>>, cx: &mut App) {
 }
 
 /// Continue with Google: the browser, then the return link.
+#[cfg(target_os = "macos")]
 fn google(sheet: &Rc<RefCell<Sheet>>, cx: &mut App) {
     let done = sheet.clone();
     let started = crate::cloud::sign_in_with_google(cx, move |result, cx| {
@@ -748,4 +766,11 @@ mod tests {
         assert_eq!(f.handle, "ana");
         assert!(f.ready());
     }
+}
+
+
+/// The sign-in sheet on `parent`: Windows has no AppKit sheets yet.
+#[cfg(windows)]
+pub fn open(_parent: crate::platform::Native, _cx: &mut App) {
+    pm_shell::pending("sign-in sheet");
 }

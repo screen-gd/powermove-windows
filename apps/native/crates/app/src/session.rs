@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use crate::{panels, platform};
 use gpui::{prelude::*, *};
 use pm_engine_service::{EngineService, MediaCatalog, Viewer, ViewerConfig};
@@ -343,6 +345,7 @@ pub struct Controller {
     pub popout: Option<crate::viewer2::Popout>,
     /// Studio 3D views beyond the first (3d-studio.md §2).
     pub studio_panes: Vec<crate::studio_panes::Pane>,
+    #[cfg(target_os = "macos")]
     pub studio_pane_targets: Vec<objc2::rc::Retained<objc2_foundation::NSObject>>,
     pub studio_pane_sender: Option<async_channel::Sender<(usize, isize)>>,
     pub(crate) studio_pane_scenes: crate::studio_panes::PaneScenes,
@@ -425,6 +428,9 @@ pub struct Controller {
     pub gizmo_layer: Option<crate::gizmo_layer::GizmoLayer>,
     /// The gizmo's marks, sent just before its lines (`set_gizmos`).
     pub gizmo_marks: Vec<crate::gizmo_layer::Mark>,
+    /// The viewer's presentation target (the CALayer identity on macOS).
+    #[cfg(windows)]
+    viewer_layer: pm_engine_service::Layer,
     /// The toolbar tool, mirrored from shell commands for native surfaces.
     pub tool: String,
     /// The Shape tool's variant (`rect`, `rounded`, `ellipse`, `polygon`, `star`).
@@ -1612,13 +1618,16 @@ impl Controller {
             }
         })
         .detach();
-        let layer = host.borrow().viewer_layer();
-        pm_engine_service::layers::configure_layer(
-            objc2::MainThreadMarker::new().unwrap(),
-            &layer,
-            &engine.metal_device(),
-        )
-        .expect("viewer layer");
+        #[cfg(target_os = "macos")]
+        {
+            let layer = host.borrow().viewer_layer();
+            pm_engine_service::layers::configure_layer(
+                objc2::MainThreadMarker::new().unwrap(),
+                &layer,
+                &engine.metal_device(),
+            )
+            .expect("viewer layer");
+        }
         host.borrow().set_viewer_label("Composition viewer");
         let mut builtins = crate::builtins::Host::default();
         builtins.export_tasks = crate::export_coordinator::tasks();
@@ -1709,6 +1718,7 @@ impl Controller {
             playback: Default::default(),
             popout: None,
             studio_panes: vec![],
+            #[cfg(target_os = "macos")]
             studio_pane_targets: vec![],
             studio_pane_sender: None,
             studio_pane_scenes: Default::default(),
@@ -1754,6 +1764,8 @@ impl Controller {
             close_operation: None,
             gizmo_layer: None,
             gizmo_marks: Vec::new(),
+            #[cfg(windows)]
+            viewer_layer: pm_engine_service::Layer::new(),
             tool: "toolSelect".into(),
             shape_variant: "rect".into(),
             view: Default::default(),
@@ -2476,7 +2488,11 @@ impl Controller {
     /// open then is one its owner left open; the kernel decides that when
     /// the call runs (and waits for an agent's edit that is applying).
     pub fn not_editing(&self, cx: &App) -> bool {
-        objc2_app_kit::NSEvent::pressedMouseButtons() == 0
+        #[cfg(target_os = "macos")]
+        let no_buttons = objc2_app_kit::NSEvent::pressedMouseButtons() == 0;
+        #[cfg(windows)]
+        let no_buttons = !pm_shell::left_button_held();
+        no_buttons
             && !self
                 .builtins
                 .gizmos
@@ -2933,11 +2949,20 @@ impl Controller {
                 pm_engine_service::trace::now()
             };
         }
-        objc2::MainThreadMarker::new()
-            .and_then(|main| objc2_app_kit::NSApplication::sharedApplication(main).currentEvent())
-            .map(|e| e.timestamp())
-            .filter(|t| t.is_finite() && *t > 0.)
-            .unwrap_or_else(pm_engine_service::trace::now)
+        #[cfg(target_os = "macos")]
+        {
+            objc2::MainThreadMarker::new()
+                .and_then(|main| {
+                    objc2_app_kit::NSApplication::sharedApplication(main).currentEvent()
+                })
+                .map(|e| e.timestamp())
+                .filter(|t| t.is_finite() && *t > 0.)
+                .unwrap_or_else(pm_engine_service::trace::now)
+        }
+        #[cfg(windows)]
+        {
+            pm_engine_service::trace::now()
+        }
     }
     pub fn seek(&mut self, seconds: f64) {
         self.seek_at(seconds, Self::event_time());
@@ -4247,7 +4272,10 @@ impl Controller {
                 headroom: 1.,
                 crop: None,
             },
+            #[cfg(target_os = "macos")]
             layer: Some(self.host.borrow().viewer_layer()),
+            #[cfg(windows)]
+            layer: Some(self.viewer_layer),
             rate: self.rate,
             end: Some((self.duration() * TICKS_PER_SECOND as f64) as i64),
             audio: true,
@@ -5621,24 +5649,31 @@ impl Controller {
                     return false;
                 };
                 let time = self.time();
-                let sheet = crate::dialogs::appkit::precompose_sheet(
-                    &self.host.borrow().window,
-                    &draft,
-                    &pm_shell::tokens(),
-                    objc2::MainThreadMarker::new().expect("menu commands run on the main thread"),
-                );
-                cx.spawn(async move |this, cx| {
-                    let answer = sheet.result.recv().await;
-                    drop(sheet.target);
-                    if let Ok(Some(draft)) = answer {
-                        let _ = this.update(cx, |v, cx| {
-                            let plan =
-                                crate::layer_commands::precompose_plan(&published, &draft, time);
-                            v.run_layer_plan(plan, cx);
-                        });
-                    }
-                })
-                .detach();
+                #[cfg(windows)]
+                pm_shell::pending("precompose sheet");
+                #[cfg(target_os = "macos")]
+                {
+                    let sheet = crate::dialogs::appkit::precompose_sheet(
+                        &self.host.borrow().window,
+                        &draft,
+                        &pm_shell::tokens(),
+                        objc2::MainThreadMarker::new()
+                            .expect("menu commands run on the main thread"),
+                    );
+                    cx.spawn(async move |this, cx| {
+                        let answer = sheet.result.recv().await;
+                        drop(sheet.target);
+                        if let Ok(Some(draft)) = answer {
+                            let _ = this.update(cx, |v, cx| {
+                                let plan = crate::layer_commands::precompose_plan(
+                                    &published, &draft, time,
+                                );
+                                v.run_layer_plan(plan, cx);
+                            });
+                        }
+                    })
+                    .detach();
+                }
             }
             "composition.flowchart" => {
                 let mut host = self.host.borrow_mut();

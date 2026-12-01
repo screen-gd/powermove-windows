@@ -1,6 +1,8 @@
 //! GPUI host for accepted pm-surface trees. Publications compile on a worker;
 //! render reads compiled facts only and never waits on JS, the kernel or disk.
 //! Ordinary controls deliver events to JS; native surfaces own their own input.
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use crate::v4_compile::{Kit, NodeView, Prepared, TokenTable};
 use gpui::{prelude::*, *};
 use pm_builtins::{Builtins, Publication};
@@ -1632,18 +1634,27 @@ impl SurfaceView {
         if messages.is_empty() || !self.appkit {
             return;
         }
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let Ok(handle) = HasWindowHandle::window_handle(window) else {
-            return;
-        };
-        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-            return;
-        };
-        let view: objc2::rc::Retained<objc2_app_kit::NSView> =
-            unsafe { objc2::rc::Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
-        if let Some(ns_window) = view.window() {
+        #[cfg(target_os = "macos")]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let Ok(handle) = HasWindowHandle::window_handle(window) else {
+                return;
+            };
+            let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+                return;
+            };
+            let view: objc2::rc::Retained<objc2_app_kit::NSView> =
+                unsafe { objc2::rc::Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
+            if let Some(ns_window) = view.window() {
+                for message in messages {
+                    crate::v4_native::announce(&ns_window, &message);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
             for message in messages {
-                crate::v4_native::announce(&ns_window, &message);
+                crate::v4_native::announce(&pm_shell::NativeWindow(windows::Win32::Foundation::HWND::default()), &message);
             }
         }
     }

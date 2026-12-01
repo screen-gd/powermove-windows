@@ -48,6 +48,12 @@ pub fn follow(state: &StateSnapshot) {
 /// Sets the app's appearance on the main run loop's next turn: windows tell
 /// GPUI of their new appearance as they change, and GPUI can only take that
 /// while no app code is running (as with the Mac's own switch).
+#[cfg(windows)]
+pub fn apply_later(_mode: Mode) {
+    pm_shell::pending("appearance apply");
+}
+/// See the Windows variant's doc.
+#[cfg(target_os = "macos")]
 pub fn apply_later(mode: Mode) {
     use objc2_foundation::NSRunLoop;
     let block = block2::RcBlock::new(move || apply_now(mode));
@@ -57,6 +63,7 @@ pub fn apply_later(mode: Mode) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn apply_now(mode: Mode) {
     use objc2_app_kit::{
         NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,

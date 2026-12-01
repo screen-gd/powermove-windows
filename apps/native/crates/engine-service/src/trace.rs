@@ -46,14 +46,23 @@ pub struct Trace {
     /// grant (an over-budget frame; kept while it drew).
     pub images_over: Option<(u64, u64)>,
 }
+#[cfg(target_os = "macos")]
 pub fn now() -> f64 {
     objc2_quartz_core::CACurrentMediaTime()
+}
+/// Monotonic host seconds on Windows: `Instant` carries the same clock
+/// (QueryPerformanceCounter) macOS media times use.
+#[cfg(windows)]
+pub fn now() -> f64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
 }
 
 /// Where the viewer diagnostic trace goes, read once: `PM_ENGINE_TRACE`, or
 /// for a development bundle launched without a custom environment
 /// (`com.powermove.native.dev.*`) its own `PMEngineTrace` default; a shipped
 /// app never reads the default.
+#[cfg(target_os = "macos")]
 pub fn path() -> Option<&'static std::ffi::OsStr> {
     static PATH: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
     PATH.get_or_init(|| {
@@ -74,6 +83,13 @@ pub fn path() -> Option<&'static std::ffi::OsStr> {
     })
     .as_deref()
 }
+/// Windows reads `PM_ENGINE_TRACE` only: there is no bundle defaults domain.
+#[cfg(windows)]
+pub fn path() -> Option<&'static std::ffi::OsStr> {
+    static PATH: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os("PM_ENGINE_TRACE"))
+        .as_deref()
+}
 /// Whether viewer frames are traced. Untraced, callers skip input stamps
 /// (event timestamps and [`crate::Viewer::input_event`]) altogether.
 pub fn enabled() -> bool {
@@ -81,6 +97,7 @@ pub fn enabled() -> bool {
 }
 
 /// This thread's CPU time in milliseconds.
+#[cfg(target_os = "macos")]
 pub fn thread_cpu_ms() -> f64 {
     unsafe extern "C" {
         fn clock_gettime_nsec_np(clock: u32) -> u64;
@@ -89,6 +106,30 @@ pub fn thread_cpu_ms() -> f64 {
     const THREAD_CPUTIME: u32 = 16;
     // SAFETY: a libSystem call with a valid clock id; it only reads the clock.
     unsafe { clock_gettime_nsec_np(THREAD_CPUTIME) as f64 / 1e6 }
+}
+/// This thread's CPU time in milliseconds (GetThreadTimes).
+#[cfg(windows)]
+pub fn thread_cpu_ms() -> f64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let (mut creation, mut exit, mut kernel, mut user) =
+        (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    // SAFETY: GetCurrentThread's pseudo-handle is valid for this thread;
+    // the FILETIMEs are valid out-pointers.
+    let ok = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok.is_err() {
+        return 0.;
+    }
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    (ticks(kernel) + ticks(user)) as f64 / 10_000.
 }
 
 /// Opt-in diagnostic writer. It never blocks the presenter and streams NDJSON
@@ -99,13 +140,14 @@ pub(crate) struct Recorder {
 }
 impl Recorder {
     pub fn open(path: std::ffi::OsString) -> anyhow::Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
         let (sender, rx) = std::sync::mpsc::sync_channel::<serde_json::Value>(1024);
         let thread = std::thread::Builder::new()
             .name("pm-viewer-trace".into())

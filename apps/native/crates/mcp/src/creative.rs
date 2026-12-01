@@ -374,21 +374,83 @@ pub(crate) mod bounded_fs {
         Ok(found)
     }
 }
-#[cfg(not(unix))]
+// Windows has no descriptor-anchored open: each component is checked for a
+// link with `symlink_metadata`, and the leaf opens with
+// FILE_FLAG_OPEN_REPARSE_POINT (see crate::platform). A rename can still race
+// the checks, but no stored link is ever followed.
+#[cfg(windows)]
 pub(crate) mod bounded_fs {
     use super::Entry;
-    use std::{fs::File, io, path::Path};
-    pub(super) fn open(_: &Path, _: bool) -> io::Result<File> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "creative source reads require native Unix descriptors",
-        ))
+    use std::{
+        fs::{self, File, OpenOptions},
+        io,
+        path::Path,
+    };
+    fn check_chain(path: &Path) -> io::Result<()> {
+        let mut current = std::path::PathBuf::new();
+        for part in path.components() {
+            current.push(part.as_os_str());
+            if matches!(part, std::path::Component::Prefix(_) | std::path::Component::RootDir) {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(&current)?;
+            if metadata.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "creative inventory path crosses a link",
+                ));
+            }
+        }
+        Ok(())
     }
-    pub(super) fn entries(_: &Path) -> io::Result<Vec<Entry>> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "creative inventory requires native Unix descriptors",
-        ))
+    pub(crate) fn open(path: &Path, directory: bool) -> io::Result<File> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "absolute inventory path required",
+            ));
+        }
+        check_chain(path)?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        crate::platform::no_follow(&mut options);
+        let file = options.open(path)?;
+        let metadata = file.metadata()?;
+        if directory && !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "inventory path is not a directory",
+            ));
+        }
+        Ok(file)
+    }
+    pub(super) fn entries(path: &Path) -> io::Result<Vec<Entry>> {
+        entries_with_budget(path, 65_536)
+    }
+    pub(super) fn entries_with_budget(path: &Path, budget: usize) -> io::Result<Vec<Entry>> {
+        open(path, true)?;
+        let mut found = Vec::new();
+        for item in fs::read_dir(path)? {
+            let item = item?;
+            // DirEntry::metadata does not traverse links: a swapped-in link is
+            // inventoried as neither file nor directory, matching O_NOFOLLOW.
+            let metadata = item.metadata()?;
+            if found.len() == budget {
+                return Err(io::Error::other(
+                    "Creative inventory directory exceeds the entry budget",
+                ));
+            }
+            let Ok(text) = item.file_name().into_string() else {
+                continue;
+            };
+            found.push(Entry {
+                name: text,
+                file: metadata.is_file(),
+                directory: metadata.is_dir(),
+                bytes: metadata.len(),
+            });
+        }
+        Ok(found)
     }
 }
 fn versions(root: &Path) -> Result<Vec<String>> {

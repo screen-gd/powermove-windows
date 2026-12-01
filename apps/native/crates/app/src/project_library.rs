@@ -5,9 +5,10 @@
 //! window. Sidebar: search, Recents and Trash with counts, Store, the account
 //! at the foot. Main: the section with its count, grid/list, sort, Open… and
 //! New Project; cards and rows read name, Active/Open tag and v1's facts line.
+#[cfg(target_os = "macos")]
+use crate::library_surface::appkit::new_project_sheet;
 use crate::{
     library_surface::{
-        appkit::new_project_sheet,
         controller::{Content, HostEffect, LibraryController},
         form::Format,
         kernel::KernelLibraryPort,
@@ -150,7 +151,7 @@ pub struct ProjectLibrary {
     /// cards are placed at once; otherwise (a sort, a search) they slide.
     grid: (usize, u32),
     /// The editor window Home is drawn in: its sheets and alerts attach here.
-    editor: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+    editor: Option<crate::platform::Native>,
     /// v1's `projectsView`.
     pub layout: Layout,
     /// The grid/list switch: the system's segmented control.
@@ -213,7 +214,7 @@ impl ProjectLibrary {
         rx: async_channel::Receiver<()>,
         tokens: Tokens,
         sink: Sink,
-        editor: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+        editor: Option<crate::platform::Native>,
         kernel: KernelHandle,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -342,12 +343,18 @@ impl ProjectLibrary {
     }
     /// Sheets and alerts attach to the editor window Home is drawn in,
     /// whether or not the app is active.
-    fn parent(&self) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    #[cfg(target_os = "macos")]
+    fn parent(&self) -> Option<crate::platform::Native> {
         if let Some(window) = self.editor.clone() {
             return Some(window);
         }
         let mtm = objc2::MainThreadMarker::new()?;
         objc2_app_kit::NSApplication::sharedApplication(mtm).keyWindow()
+    }
+    #[cfg(windows)]
+    fn parent(&self) -> Option<crate::platform::Native> {
+        // No key-window query yet: the owning editor window is the parent.
+        self.editor
     }
     fn effect(&mut self, effect: HostEffect, cx: &mut Context<Self>) {
         match effect {
@@ -417,8 +424,13 @@ impl ProjectLibrary {
         let (Some(form), Some(window)) = (self.controller.form.clone(), self.parent()) else {
             return;
         };
-        let mtm = objc2::MainThreadMarker::new().unwrap();
-        let sheet = new_project_sheet(&form, &self.tokens, mtm);
+        #[cfg(target_os = "macos")]
+        let sheet = {
+            let mtm = objc2::MainThreadMarker::new().unwrap();
+            new_project_sheet(&form, &self.tokens, mtm)
+        };
+        #[cfg(windows)]
+        let sheet = crate::sheets::new_project_sheet(&form, &self.tokens);
         let open = OpenSheet::present((sheet, Default::default()), &window, Some("name"));
         let actions = open.actions.clone();
         *self.sheet.borrow_mut() = Some(open);
@@ -461,6 +473,7 @@ impl ProjectLibrary {
                 }
                 "link" => {
                     form.linked = form.linked.map(|linked| !linked);
+                    #[cfg(target_os = "macos")]
                     if let Some(link) = open.sheet.buttons.get("link") {
                         crate::library_surface::appkit::show_link(link, form);
                     }
@@ -861,6 +874,7 @@ mod fit_title_tests {
     }
 }
 /// A moment as the system writes a short day and time ("Nov 14, 11:12 PM").
+#[cfg(target_os = "macos")]
 fn exact_time(at_ms: i64) -> String {
     use objc2_foundation::{NSDate, NSDateFormatter, NSString};
     let formatter = NSDateFormatter::new();
@@ -868,6 +882,27 @@ fn exact_time(at_ms: i64) -> String {
     formatter
         .stringFromDate(&NSDate::dateWithTimeIntervalSince1970(at_ms as f64 / 1000.))
         .to_string()
+}
+#[cfg(windows)]
+fn exact_time(at_ms: i64) -> String {
+    let (y, m, d, h, min) = crate::platform::civil(at_ms);
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let _ = y;
+    let (h12, meridiem) = if h % 12 == 0 {
+        (12, if h < 12 { "AM" } else { "PM" })
+    } else {
+        (h % 12, if h < 12 { "AM" } else { "PM" })
+    };
+    format!(
+        "{} {}, {}:{:02} {}",
+        MONTHS[(m - 1) as usize],
+        d,
+        h12,
+        min,
+        meridiem
+    )
 }
 /// The grid/list switch's segments: a symbol each, the name as its tip.
 fn view_options() -> Vec<Value> {

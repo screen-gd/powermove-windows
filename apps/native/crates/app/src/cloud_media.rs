@@ -33,11 +33,25 @@ const SF_DATALESS: u32 = 0x4000_0000;
 /// The file `path` resolves to (through any symlinks) and its `st_flags`:
 /// a link to a placeholder is a placeholder, whatever the link's own flags.
 fn target_flags(path: &Path) -> Option<(PathBuf, u32)> {
-    use std::os::macos::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
     meta.is_file().then(|| {
         let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-        (resolved, meta.st_flags())
+        #[cfg(target_os = "macos")]
+        let flags = {
+            use std::os::macos::fs::MetadataExt;
+            meta.st_flags()
+        };
+        // Windows: FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS (0x40000).
+        #[cfg(windows)]
+        let flags = {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x40000 != 0 {
+                SF_DATALESS
+            } else {
+                0
+            }
+        };
+        (resolved, flags)
     })
 }
 impl CloudFiles for Platform {
@@ -223,23 +237,25 @@ impl Controller {
                 Button::new("Not Now", false).cancel(),
             ],
         );
-        let checkbox: std::rc::Rc<
-            std::cell::RefCell<Option<objc2::rc::Retained<objc2_app_kit::NSButton>>>,
-        > = Default::default();
-        let keep = checkbox.clone();
-        let answer = alert.sheet_with(&self.host.borrow().window.clone(), move |a| {
-            a.setShowsSuppressionButton(true);
-            if let Some(b) = a.suppressionButton() {
-                b.setTitle(&objc2_foundation::NSString::from_str(PREFERENCE));
-                *keep.borrow_mut() = Some(b);
-            }
-        });
+        #[cfg(target_os = "macos")]
+        let answer = {
+            let checkbox: std::rc::Rc<
+                std::cell::RefCell<Option<objc2::rc::Retained<objc2_app_kit::NSButton>>>,
+            > = Default::default();
+            *CHECKBOX.lock().unwrap() = Some(checkbox);
+            alert.sheet_with(&self.host.borrow().window.clone(), move |a| {
+                a.setShowsSuppressionButton(true);
+                if let Some(b) = a.suppressionButton() {
+                    b.setTitle(&objc2_foundation::NSString::from_str(PREFERENCE));
+                    *CHECKBOX.lock().unwrap().as_ref().unwrap().borrow_mut() = Some(b);
+                }
+            })
+        };
+        #[cfg(windows)]
+        let answer = alert.sheet(&self.host.borrow().window.clone());
         cx.spawn(async move |this, cx| {
             let download = answer.recv().await == Ok(Some(true));
-            let always = checkbox
-                .borrow()
-                .as_ref()
-                .is_some_and(|b| b.state() == objc2_app_kit::NSControlStateValueOn);
+            let always = checkbox_flag();
             let _ = this.update(cx, |v, cx| {
                 // Checking the box opts into later openings even when this
                 // batch waits (v1).
@@ -400,3 +416,26 @@ mod tests {
         assert_eq!(prompt(&files[..1]).0, "Download cloud media?");
     }
 }
+
+/// The "open later too" checkbox's state (the alert's suppression button).
+#[cfg(target_os = "macos")]
+fn checkbox_flag() -> bool {
+    CHECKBOX
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|c| {
+            c.borrow()
+                .as_ref()
+                .is_some_and(|b| b.state() == objc2_app_kit::NSControlStateValueOn)
+        })
+}
+#[cfg(windows)]
+fn checkbox_flag() -> bool {
+    false
+}
+/// The checkbox alert.sheet_with hands back (Windows never sets it).
+#[cfg(target_os = "macos")]
+static CHECKBOX: std::sync::Mutex<
+    Option<std::rc::Rc<std::cell::RefCell<Option<objc2::rc::Retained<objc2_app_kit::NSButton>>>>>,
+> = std::sync::Mutex::new(None);

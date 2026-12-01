@@ -6,6 +6,8 @@
 //! project opens in the frontmost editor when that window is empty, and in a
 //! new window when it isn't: windows own their projects, so an open from
 //! Finder never replaces the one a person is working in.
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use crate::session::Controller;
 use gpui::*;
 use pm_kernel::session::ShellReply;
@@ -254,7 +256,7 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
     drain(cx);
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, target_os = "macos"))]
 fn review_hit(at: &str) -> String {
     use objc2_app_kit::NSApplication;
     let Some((x, y)) = at
@@ -291,7 +293,7 @@ fn review_hit(at: &str) -> String {
     out
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, target_os = "macos"))]
 fn review_drag_types() -> String {
     use objc2_app_kit::{NSApplication, NSView};
     fn walk(view: &NSView, depth: usize, out: &mut String) {
@@ -328,6 +330,16 @@ fn review_drag_types() -> String {
         }
     }
     out
+}
+#[cfg(all(debug_assertions, windows))]
+fn review_hit(_at: &str) -> String {
+    pm_shell::pending("review hit");
+    "unavailable".into()
+}
+#[cfg(all(debug_assertions, windows))]
+fn review_drag_types() -> String {
+    pm_shell::pending("review drag types");
+    "unavailable".into()
 }
 
 /// `<project name>/<context-menu label>`, percent-encoded, on Home.

@@ -2,10 +2,8 @@
 //! loopback bridge ({id,method,name,arguments}, discovered by connection.json).
 use crate::{Automation, Error, McpSession, Result, catalog, failure};
 use serde_json::{Value, json};
-use std::os::unix::{
-    fs::{DirBuilderExt, OpenOptionsExt},
-    net::{UnixListener, UnixStream},
-};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -20,13 +18,16 @@ use std::{
 pub(crate) const MAX_LINE: usize = 2 * 1024 * 1024;
 
 /// macOS `sun_path` holds 104 bytes, its terminator included.
+#[cfg(unix)]
 const SUN_PATH: usize = 104;
+#[cfg(unix)]
 static WORKING_DIRECTORY: Mutex<()> = Mutex::new(());
 
 /// Binds or connects the socket at `path`. A path too long for `sun_path`
 /// (the eval runner's run folders are deep, and its sandbox allows sockets
 /// only inside them) is reached by its name from its own folder; the working
 /// directory changes only under a process-wide lock and is put back at once.
+#[cfg(unix)]
 fn at_socket<T>(path: &Path, op: impl FnOnce(&Path) -> std::io::Result<T>) -> std::io::Result<T> {
     if path.as_os_str().len() < SUN_PATH {
         return op(path);
@@ -44,11 +45,13 @@ fn at_socket<T>(path: &Path, op: impl FnOnce(&Path) -> std::io::Result<T>) -> st
 
 enum Listener {
     Tcp(TcpListener),
+    #[cfg(unix)]
     Unix(UnixListener),
 }
 
 enum Stream {
     Tcp(TcpStream),
+    #[cfg(unix)]
     Unix(UnixStream),
 }
 
@@ -56,6 +59,7 @@ macro_rules! socket {
     ($socket:expr, $stream:ident => $call:expr) => {
         match $socket {
             Stream::Tcp($stream) => $call,
+            #[cfg(unix)]
             Stream::Unix($stream) => $call,
         }
     };
@@ -65,6 +69,7 @@ impl Stream {
     fn try_clone(&self) -> std::io::Result<Self> {
         match self {
             Self::Tcp(stream) => stream.try_clone().map(Self::Tcp),
+            #[cfg(unix)]
             Self::Unix(stream) => stream.try_clone().map(Self::Unix),
         }
     }
@@ -106,18 +111,17 @@ impl Listener {
     fn accept(&self) -> std::io::Result<Stream> {
         match self {
             Self::Tcp(listener) => listener.accept().map(|(stream, _)| Stream::Tcp(stream)),
+            #[cfg(unix)]
             Self::Unix(listener) => listener.accept().map(|(stream, _)| Stream::Unix(stream)),
         }
     }
 }
 
 fn descriptor_lock(directory: &Path) -> std::io::Result<std::fs::File> {
-    let lock = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(directory.join("connection.lock"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    crate::platform::private_file(&mut options);
+    let lock = options.open(directory.join("connection.lock"))?;
     // Serialize recovery and publication across processes. The OS releases this
     // lock on a crash; leave the lock file in place so all starters lock one inode.
     lock.lock()?;
@@ -125,12 +129,7 @@ fn descriptor_lock(directory: &Path) -> std::io::Result<std::fs::File> {
 }
 
 fn pid_is_dead(pid: i32) -> bool {
-    unsafe extern "C" {
-        fn kill(pid: i32, signal: i32) -> i32;
-    }
-    // SAFETY: a positive pid and signal zero only probe existence. ESRCH is 3
-    // on both supported hosts (Darwin and Linux). EPERM/unknown errors are live.
-    unsafe { kill(pid, 0) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(3) }
+    crate::platform::pid_is_dead(pid)
 }
 
 fn descriptor_is_stale(bytes: &[u8]) -> bool {
@@ -369,9 +368,25 @@ pub fn serve_stdio<T: ToolConnection>(
     }
     rpc.close()
 }
+#[cfg(unix)]
 fn random_hex() -> Result<String> {
     let mut bytes = [0u8; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+/// See the unix variant; the token is a credential, so a weak stand-in
+/// (clock, counters) is never acceptable.
+#[cfg(windows)]
+fn random_hex() -> Result<String> {
+    use windows::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    let mut bytes = [0u8; 32];
+    // SAFETY: system-preferred CSPRNG writes into a live, correctly sized buffer.
+    let status = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    if !status.is_ok() {
+        return Err(std::io::Error::from_raw_os_error(status.0).into());
+    }
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 fn constant_eq(a: &str, b: &str) -> bool {
@@ -687,10 +702,10 @@ impl LoopbackServer {
         let token = random_hex()?;
         let instance = pm_kernel::new_id("mcp-instance");
         let directory = profile.join("mcp");
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&directory)?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        crate::platform::private_dir(&mut builder);
+        builder.create(&directory)?;
         let file = directory.join("connection.json");
         let _publication = descriptor_lock(&directory)?;
         recover_descriptor(&file)?;
@@ -701,6 +716,7 @@ impl LoopbackServer {
             "pid": std::process::id(),
             "token": token,
         });
+        #[cfg(unix)]
         let (listener, socket) = if unix {
             // A distinct name leaves a crashed instance's socket inert and
             // prevents shutdown from unlinking a replacement listener.
@@ -720,12 +736,21 @@ impl LoopbackServer {
             descriptor["port"] = json!(listener.local_addr()?.port());
             (Listener::Tcp(listener), None)
         };
+        // Windows has no AF_UNIX listener in std: `start_unix*` falls back to
+        // the same authenticated IPv4 loopback every client already supports.
+        #[cfg(not(unix))]
+        let (listener, socket) = {
+            let _ = unix;
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+            listener.set_nonblocking(true)?;
+            descriptor["port"] = json!(listener.local_addr()?.port());
+            (Listener::Tcp(listener), None)
+        };
         let temp = directory.join(format!("connection-{instance}.tmp"));
-        let mut fd = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        crate::platform::private_file(&mut options);
+        let mut fd = options.open(&temp)?;
         fd.write_all(descriptor.to_string().as_bytes())?;
         fd.sync_all()?;
         // hard_link atomically refuses an existing descriptor (two starters).
@@ -891,6 +916,7 @@ pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<Han
     if descriptor["version"] != 1 {
         return Err(Error::invalid("Invalid MCP descriptor version"));
     }
+    #[cfg(unix)]
     let mut stream = if let Some(socket) = descriptor["socket"].as_str() {
         let valid = socket
             .strip_suffix(".sock")
@@ -912,6 +938,27 @@ pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<Han
             Err(e) => return Err(e.into()),
         }
     } else {
+        let port = descriptor["port"]
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= 65535)
+            .ok_or_else(|| Error::invalid("Invalid MCP port"))? as u16;
+        let addr = (std::net::Ipv4Addr::LOCALHOST, port).into();
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => Stream::Tcp(stream),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                let _ = has_running_host(profile);
+                return Ok(HandoffOutcome::HandedOff);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    #[cfg(not(unix))]
+    let mut stream = {
+        if descriptor["socket"].is_string() {
+            return Err(Error::invalid(
+                "Unix-socket MCP endpoints are unsupported on this platform",
+            ));
+        }
         let port = descriptor["port"]
             .as_u64()
             .filter(|n| *n > 0 && *n <= 65535)
@@ -984,6 +1031,7 @@ fn bridge_channel(profile: &Path, agent_run: Option<&str>) -> Result<(Stream, Bu
     if descriptor["version"] != 1 {
         return Err(Error::invalid("Invalid MCP descriptor version"));
     }
+    #[cfg(unix)]
     let mut stream = if let Some(socket) = descriptor["socket"].as_str() {
         let valid = socket
             .strip_suffix(".sock")
@@ -995,6 +1043,19 @@ fn bridge_channel(profile: &Path, agent_run: Option<&str>) -> Result<(Stream, Bu
             UnixStream::connect(path)
         })?)
     } else {
+        let port = descriptor["port"]
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= 65535)
+            .ok_or_else(|| Error::invalid("Invalid MCP port"))? as u16;
+        Stream::Tcp(TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?)
+    };
+    #[cfg(not(unix))]
+    let mut stream = {
+        if descriptor["socket"].is_string() {
+            return Err(Error::invalid(
+                "Unix-socket MCP endpoints are unsupported on this platform",
+            ));
+        }
         let port = descriptor["port"]
             .as_u64()
             .filter(|n| *n > 0 && *n <= 65535)

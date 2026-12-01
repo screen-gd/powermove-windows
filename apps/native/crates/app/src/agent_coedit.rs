@@ -366,6 +366,7 @@ impl Controller {
         let bounds = window.bounds();
         let parent = window.window_handle();
         let native = self.host.borrow().window.clone();
+        #[cfg(target_os = "macos")]
         let responder = native.firstResponder();
         let available_h =
             f32::from(bounds.size.height) - tokens.metrics.toolbar - tokens.metrics.gap - 24.;
@@ -386,8 +387,12 @@ impl Controller {
                     origin,
                     size(px(STEER_WIDTH), px(initial_height)),
                 ))))
-                .titlebar(None)
-                .macos_window_background(gpui::MacosWindowBackground::Transparent);
+                .titlebar(None);
+            #[cfg(target_os = "macos")]
+            {
+                options =
+                    options.macos_window_background(gpui::MacosWindowBackground::Transparent);
+            }
             options.parent = Some(parent);
             let owner_store = owner.clone();
             let opened = cx.open_window(options, move |window, cx| {
@@ -493,9 +498,12 @@ impl Controller {
                             }
                             s.builtins.steer_opening = false;
                         });
+                        #[cfg(target_os = "macos")]
                         if restore_release.get() {
                             native.makeFirstResponder(responder.as_deref());
                         }
+                        #[cfg(windows)]
+                        let _ = restore_release.get();
                     })
                     .detach();
                     Steer {

@@ -8,6 +8,8 @@
 //! later launch never waits on the original app and shows no window for it
 //! (`pm_first_launch::later` holds the rule); newer work there comes in only
 //! when the person asks, with its progress in this window.
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use crate::extension_transfer::Update;
 use anyhow::Result;
 use pm_first_launch::{
@@ -1803,17 +1805,20 @@ pub fn spawn_watch(profile: PathBuf, tx: async_channel::Sender<Message>) {
 }
 /// Durable onboarding marker. Written last, so a closed window runs it again.
 pub fn write_marker(profile: &Path, choices: &serde_json::Value) -> std::io::Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    use std::io::Write;
     let mut record = choices.clone();
     record["version"] = 1.into();
     let marker = pm_first_launch::ONBOARDING_MARKER;
     let target = profile.join(marker);
     let temporary = profile.join(format!("{marker}.{}.tmp", std::process::id()));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
     file.write_all(format!("{record}\n").as_bytes())?;
     file.sync_all()?;
     drop(file);
@@ -2516,6 +2521,12 @@ static CHIME_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// The original scene's sound, once, with the animation. Reduce Motion is silent.
 /// Plays on a background thread so CoreAudio initialization never stalls the
 /// intro's animation frames on the main UI thread.
+#[cfg(windows)]
+fn play_chime() {
+    pm_shell::pending("onboarding chime");
+}
+/// See the Windows variant's doc.
+#[cfg(target_os = "macos")]
 fn play_chime() {
     use objc2::{AnyThread, MainThreadMarker};
     use objc2_app_kit::{NSSound, NSWorkspace};

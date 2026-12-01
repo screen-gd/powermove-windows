@@ -7,8 +7,6 @@
 //! Development builds may name a scratch home (`--dev-agent-home`) so a
 //! review never edits the owner's real agent apps.
 use gpui::{App, AsyncApp, Global};
-use objc2::rc::Retained;
-use objc2_app_kit::NSWindow;
 use pm_mcp::registration::{Action, Consent, Registration, RegistrationConsent, Review};
 use pm_services::surfaces::client_consent::{Answer, ConsentStore, RecordWork, Recorded};
 use serde_json::{Value, json};
@@ -171,7 +169,7 @@ pub fn fact(cx: &App) -> Value {
     json!({"revision":c.revision,"clients":c.info["clients"],"notes":c.notes,"busy":c.busy})
 }
 /// A row's Add Powermove / Remove. Adding to Claude asks first.
-pub fn request(id: String, add: bool, window: Retained<NSWindow>, cx: &mut App) {
+pub fn request(id: String, add: bool, window: crate::platform::Native, cx: &mut App) {
     if !cx.has_global::<Clients>() || cx.global::<Clients>().busy.is_some() {
         return;
     }
@@ -236,13 +234,7 @@ pub fn copy_setup(cx: &mut App) {
     let text = serde_json::to_string_pretty(&json!({"mcpServers":{"powermove":{
         "command": executable, "args": [pm_services::surfaces::agent_clients::MCP_FLAG]}}}))
     .unwrap_or_default();
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-    use objc2_foundation::NSString;
-    let board = NSPasteboard::generalPasteboard();
-    board.clearContents();
-    board.setString_forType(&NSString::from_str(&text), unsafe {
-        NSPasteboardTypeString
-    });
+    let _ = crate::platform::text_clipboard()(Some(text.as_str()));
     if cx.has_global::<Clients>() {
         cx.global_mut::<Clients>()
             .notes

@@ -355,6 +355,7 @@ pub(super) fn clean(
     pinned: &BTreeSet<PathBuf>,
     idle: &impl Fn() -> bool,
 ) -> anyhow::Result<u64> {
+    #[cfg(target_os = "macos")]
     anyhow::ensure!(
         objc2::MainThreadMarker::new().is_none(),
         "Storage cleanup needs a worker"

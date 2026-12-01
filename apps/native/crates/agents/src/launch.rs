@@ -77,7 +77,7 @@ pub mod grants {
         workspace: Option<PathBuf>,
     ) -> std::io::Result<Grant> {
         let mut bytes = [0u8; 32];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        random_bytes(&mut bytes)?;
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         table().lock().unwrap().insert(
             token.clone(),
@@ -89,6 +89,34 @@ pub mod grants {
             },
         );
         Ok(Grant(token))
+    }
+    /// Grant tokens are credentials: always the system's CSPRNG.
+    #[cfg(unix)]
+    fn random_bytes(bytes: &mut [u8]) -> std::io::Result<()> {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom")?.read_exact(bytes)
+    }
+    /// See the unix variant.
+    #[cfg(windows)]
+    fn random_bytes(bytes: &mut [u8]) -> std::io::Result<()> {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+        };
+        // SAFETY: system-preferred CSPRNG writes into a live, correctly
+        // sized buffer; a null algorithm handle selects the default.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
     }
     /// Provider homes are in use while any launched run is live.
     pub fn any_live() -> bool {

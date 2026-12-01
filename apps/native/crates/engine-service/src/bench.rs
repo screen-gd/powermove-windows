@@ -943,7 +943,7 @@ fn walk_frames(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     /// The sweep moves at the reported speed (review: `--skim=1` covered
     /// two media seconds in one wall second, then rested).

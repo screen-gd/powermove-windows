@@ -1,9 +1,11 @@
 //! The running app's v1–3 extensions. `ExtensionHost` owns V8 on its own thread;
 //! this side only reads published copies, routes page messages and places the
 //! one WebKit document below GPUI. Nothing here can wait on extension code.
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use crate::session::Controller;
 use gpui::{prelude::*, *};
-use objc2::MainThreadMarker;
+
 use pm_compat_host::{
     DomPanelHost, Error as PageError, HostEvent, MacDomHost, PanelSlot, PanelSpec, Rect,
     Result as PageResult, StoreDataStores, SyncHandler, Trust,
@@ -365,11 +367,20 @@ pub struct Extensions {
 impl Default for Extensions {
     fn default() -> Self {
         // An extension's sheet goes through the app's gate, as the app's own do.
+        #[cfg(target_os = "macos")]
         pm_compat_host::set_sheet_gate(pm_compat_host::SheetGate {
             begin: |parent, sheet, begin, cancel| {
                 gpui_macos::child_window::sheet(parent, sheet, begin, cancel)
             },
             forget: gpui_macos::child_window::forget_sheet,
+        });
+        #[cfg(windows)]
+        pm_compat_host::set_sheet_gate(pm_compat_host::SheetGate {
+            begin: |_, _, _, _| {
+                pm_shell::pending("extension sheet");
+                false
+            },
+            forget: |_| {},
         });
         Self {
             contributed: Vec::new(),
@@ -870,6 +881,7 @@ impl Controller {
         if self.extensions.host.as_ref().and_then(ExtensionHost::unresponsive_execution).is_none() {
             return false;
         }
+        #[cfg(target_os = "macos")]
         if self.extensions.unresponsive.is_some() {
             let shell = self.host.borrow();
             if let Some(sheet) = shell.window.attachedSheet() {
@@ -2969,7 +2981,7 @@ impl Controller {
         // That run is over: its document goes, and its replacement starts empty.
         self.extensions.pages.remove(&key);
         self.extensions.views.borrow_mut().remove(&key);
-        let Some(mtm) = MainThreadMarker::new() else {
+        let Some(mtm) = crate::platform::main_thread() else {
             return;
         };
         let (input, output) = std::sync::mpsc::channel::<Value>();
@@ -3213,10 +3225,34 @@ impl Controller {
         let (size, scale) = {
             let shell = self.host.borrow();
             let view = &shell.gpui;
-            let scale = view.window().map_or(2., |w| w.backingScaleFactor()) as f32;
-            (view.frame().size, scale)
+            #[cfg(target_os = "macos")]
+            {
+                let scale = view.window().map_or(2., |w| w.backingScaleFactor()) as f32;
+                (view.frame().size, scale)
+            }
+            #[cfg(windows)]
+            {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::HiDpi::GetDpiForWindow;
+                use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+                let hwnd = HWND(*view as *mut _);
+                let mut r = windows::Win32::Foundation::RECT::default();
+                // SAFETY: `r` is writable; `hwnd` is this window's handle.
+                unsafe { GetClientRect(hwnd, &mut r) };
+                let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.;
+                (
+                    gpui::Size {
+                        width: gpui::px((r.right - r.left) as f32 / scale),
+                        height: gpui::px((r.bottom - r.top) as f32 / scale),
+                    },
+                    scale,
+                )
+            }
         };
+        #[cfg(target_os = "macos")]
         let viewport = (size.width as f32, size.height as f32, scale);
+        #[cfg(windows)]
+        let viewport = (f32::from(size.width), f32::from(size.height), scale);
         if viewport.0 > 0.
             && self.extensions.viewport != Some(viewport)
             && let Some(host) = &self.extensions.host

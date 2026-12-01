@@ -1,6 +1,8 @@
 //! File ▸ Import Image Sequence… and numbered stills picked or dropped as
 //! media: today's `chooseSequence` sheet, then an import that reads the
 //! frames into one clip on the import worker (`pm_builtins::media_import`).
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use crate::{platform, session::Controller, sheets::OpenSheet};
 use gpui::Context;
 use pm_builtins::media_import::{ImportRequest, SequenceImport, order_sequence};
@@ -273,6 +275,7 @@ impl Controller {
             while let Ok(action) = actions.recv().await {
                 let rate = open.text("fps");
                 if action == "changed:fps" {
+                    #[cfg(target_os = "macos")]
                     duration.setStringValue(&objc2_foundation::NSString::from_str(
                         &choice.duration(&rate),
                     ));
@@ -344,10 +347,11 @@ impl Controller {
 }
 
 /// The sheet on the shared Settings-sheet recipe, and its duration label.
+#[cfg(target_os = "macos")]
 fn sheet(
     choice: &Choice,
     fps: &str,
-    window: &objc2_app_kit::NSWindow,
+    window: &crate::platform::Native,
     tokens: &pm_design::Tokens,
 ) -> (OpenSheet, objc2::rc::Retained<objc2_app_kit::NSTextField>) {
     use crate::dialogs::sheet_layout::native::{Sheet, colour};
@@ -392,6 +396,35 @@ fn sheet(
     (
         OpenSheet::present((sheet, Default::default()), window, Some("fps")),
         duration,
+    )
+}
+/// The same sheet on Windows: the stub `Sheet`, no live duration label.
+#[cfg(windows)]
+fn sheet(
+    choice: &Choice,
+    fps: &str,
+    window: &crate::platform::Native,
+    tokens: &pm_design::Tokens,
+) -> (OpenSheet, ()) {
+    use crate::dialogs::sheet_layout::native::{Button, Control, Field, Sheet};
+    use std::cell::{Cell, RefCell};
+    let mut sheet = Sheet::pending(tokens, false);
+    sheet.fields.insert(
+        "fps".into(),
+        Field { text: RefCell::new(fps.to_string()) },
+    );
+    for button in choice.buttons() {
+        let enabled = if button == "import" {
+            choice.can_import(fps)
+        } else {
+            true
+        };
+        sheet.buttons.insert(button.into(), Button { enabled: Cell::new(enabled) });
+    }
+    let _ = Control { selected: Cell::new(None), switch: false, on: Cell::new(false), value: RefCell::new(String::new()) };
+    (
+        OpenSheet::present((sheet, Default::default()), window, Some("fps")),
+        (),
     )
 }
 

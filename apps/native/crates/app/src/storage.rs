@@ -10,9 +10,10 @@ pub(crate) use worker::start as install_cleanup;
 use crate::pro_media::bytes;
 use maintenance::CATEGORIES;
 use serde_json::{Value, json};
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::MetadataExt as _;
 use std::{
     fs,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -182,7 +183,10 @@ pub(crate) fn used(path: &Path) -> u64 {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
     };
+    #[cfg(target_os = "macos")]
     let own = meta.blocks() * 512;
+    #[cfg(windows)]
+    let own = meta.len();
     if !meta.is_dir() {
         return own;
     }
@@ -633,7 +637,7 @@ impl crate::session::Controller {
     fn settings_window(
         &self,
         cx: &mut gpui::Context<Self>,
-    ) -> objc2::rc::Retained<objc2_app_kit::NSWindow> {
+    ) -> crate::platform::Native {
         self.builtins
             .windows
             .get("settings")

@@ -83,7 +83,7 @@ impl LayerRasters {
                         match rx.recv_timeout(RASTER_IDLE) {
                             Ok(job) => job,
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                objc2::rc::autoreleasepool(|_| worker = None);
+                                crate::autoreleasepool(|_| worker = None);
                                 pm_memory::pressure_relief();
                                 continue;
                             }
@@ -97,7 +97,7 @@ impl LayerRasters {
                     };
                     let (request, reply) = job;
                     // This thread's implicit pool is never drained.
-                    objc2::rc::autoreleasepool(|_| {
+                    crate::autoreleasepool(|_| {
                         if worker.is_none() {
                             match pm_gpu::Gpu::new("pm-layer-rasters") {
                                 Ok(gpu) => {
@@ -953,7 +953,7 @@ impl CompatStore {
             }
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     fn sizes(&self) -> (usize, usize, usize) {
         let answers = self.answers.lock().unwrap();
         (answers.map.len(), answers.order.len(), answers.asked.len())
@@ -1122,7 +1122,7 @@ pub fn hidden_raster() -> CompatAnswer {
     override_raster(1, 1, vec![0; 4], [1., 1.], [0., 0.], [0., 0., 1., 1.])
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use pm_protocol::common::{CompositionId, LayerId};

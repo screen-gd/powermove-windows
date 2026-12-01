@@ -15,7 +15,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -96,9 +95,10 @@ fn name(entry: &fs::DirEntry) -> Result<String> {
 }
 /// Reads a regular file without following a link swapped in since the listing.
 fn read_regular(path: &Path, relative: &str, budget: &mut Budget) -> Result<Vec<u8>> {
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    crate::platform::no_follow(&mut options);
+    let mut file = options
         .open(path)
         .map_err(|e| {
             if e.raw_os_error() == Some(libc::ELOOP) {
@@ -178,12 +178,10 @@ fn read_tree(root: &Path, skip_top: Option<&str>, budget: &mut Budget) -> Result
     Ok(tree)
 }
 fn write_file(path: &Path, data: &[u8]) -> Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    crate::platform::private_file(&mut options);
+    let mut file = options.open(path)?;
     file.write_all(data)?;
     Ok(())
 }

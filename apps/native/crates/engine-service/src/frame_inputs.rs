@@ -662,7 +662,7 @@ pub(crate) struct VisualMediaCache {
         bool,
     )>,
     /// Walks made (tests).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) walks: u32,
 }
 
@@ -682,7 +682,7 @@ impl VisualMediaCache {
             return *media;
         }
         let media = draws_visual_media(doc, comp);
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         {
             self.walks += 1;
         }
@@ -697,7 +697,7 @@ impl VisualMediaCache {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
@@ -948,7 +948,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod visual_media_tests {
     use super::*;
     use serde_json::{Value, json};

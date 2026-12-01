@@ -1263,7 +1263,7 @@ fn report_playback(status: &Mutex<AudioStatus>, playback: &Playback) {
     status.problems.drain(..excess);
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use std::path::Path;
 
@@ -2126,7 +2126,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod skim_tests {
     use super::*;
 

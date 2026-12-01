@@ -19,9 +19,15 @@
 //! - Command-B / I, Command-Shift-> / < (Option: by ten), Command-Option-L/T/R;
 //! - Return with one text layer selected, or a double-click on one with the
 //!   Select tool, edits it.
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use super::{GizmoSurface, inverse_point, transform};
 use gpui::{prelude::*, *};
+#[cfg(target_os = "macos")]
+#[cfg(target_os = "macos")]
 use gpui_macos::native_text::TextEvent;
+#[cfg(windows)]
+use crate::gpui_macos_win::native_text::TextEvent;
 use pm_kernel::{
     Call, Caller, Command, ContentCommand, GestureCall, LayerCommand, PropertyCommand, Reply,
     Request, SelectionCall, TextCommand, WriteBody,
@@ -1590,6 +1596,7 @@ fn text_under(
         .map(|l| l.id)
 }
 
+#[cfg(target_os = "macos")]
 fn ns_rect(b: Bounds<Pixels>) -> objc2_foundation::NSRect {
     use objc2_foundation::{NSPoint, NSRect, NSSize};
     NSRect::new(
@@ -1601,7 +1608,9 @@ fn ns_rect(b: Bounds<Pixels>) -> objc2_foundation::NSRect {
     )
 }
 /// The P-TEXT canvas slot over the viewer.
+#[cfg(target_os = "macos")]
 struct NativeInput(gpui_macos::native_text::NativeTextSlot);
+#[cfg(target_os = "macos")]
 impl TextInput for NativeInput {
     fn value(&self) -> String {
         self.0.value()
@@ -1656,6 +1665,14 @@ impl TextInput for NativeInput {
         pm_shell::flush_typing();
     }
 }
+/// No native text slot exists on Windows yet.
+#[cfg(windows)]
+pub fn native_input(_initial: &str, _window: &Window) -> Option<Rc<dyn TextInput>> {
+    pm_shell::pending("native text input");
+    None
+}
+/// See the Windows variant.
+#[cfg(target_os = "macos")]
 pub fn native_input(initial: &str, window: &Window) -> Option<Rc<dyn TextInput>> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()

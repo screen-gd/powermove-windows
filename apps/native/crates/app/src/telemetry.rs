@@ -3,10 +3,13 @@
 //! whether the app is active, and reports the launch once the first window
 //! has drawn. Release/dist builds compile it in (`--features telemetry`);
 //! elsewhere every call is empty.
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use std::path::Path;
 use std::time::Duration;
 
 /// The mode telemetry runs in this session.
+#[cfg(target_os = "macos")]
 pub fn init(
     profile: &Path,
     info_plist: Option<&str>,
@@ -48,6 +51,47 @@ pub fn init(
     })
 }
 
+/// See the macOS variant. Display count and scale come from Win32; there is
+/// no GPU-byte counter over wgpu, so `metal_bytes` stays `None`.
+#[cfg(windows)]
+pub fn init(
+    profile: &Path,
+    info_plist: Option<&str>,
+    development: bool,
+    _device: &(),
+) -> pm_telemetry::Mode {
+    let marked = info_plist.is_some_and(|plist| {
+        plist.contains("<key>PMRequireProfile</key>") || plist.contains("<key>PMLaneProfile</key>")
+    });
+    let plist_string = |key: &str| {
+        let plist = info_plist?;
+        let after = &plist[plist.find(&format!("<key>{key}</key>"))?..];
+        let start = after.find("<string>")? + "<string>".len();
+        let end = after[start..].find("</string>")?;
+        Some(after[start..start + end].trim().to_owned())
+    };
+    let displays = unsafe {
+        (
+            windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                windows::Win32::UI::WindowsAndMessaging::SM_CMONITORS,
+            ) as u32,
+            windows::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.,
+        )
+    };
+    pm_telemetry::init(pm_telemetry::Config {
+        profile: profile.to_owned(),
+        app_version: plist_string("CFBundleShortVersionString")
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()),
+        build: env!("PM_BUILD_COMMIT").to_owned(),
+        bundle_id: plist_string("CFBundleIdentifier"),
+        headless: false,
+        development: development || marked,
+        debug_build: cfg!(debug_assertions),
+        displays,
+        metal_bytes: None,
+    })
+}
+
 /// With the first window: the heartbeat, the app's activity, the launch
 /// report after the first frame, and the forced-failure checks.
 pub fn install(window: &mut gpui::Window, cx: &mut gpui::App) {
@@ -55,6 +99,7 @@ pub fn install(window: &mut gpui::Window, cx: &mut gpui::App) {
         return;
     }
     pm_telemetry::main_thread::install();
+    #[cfg(target_os = "macos")]
     gpui_macos::feel::observe(pm_telemetry::frame, pm_telemetry::note_input);
     // Four beats a second: the watchdog calls a main thread hung after 2 s.
     let timer = cx.background_executor().clone();
@@ -103,6 +148,7 @@ fn force(failure: &str) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn follow_activity() {
     use objc2_app_kit::{
         NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification,
@@ -150,6 +196,13 @@ fn follow_activity() {
     if let Some(mtm) = objc2::MainThreadMarker::new() {
         pm_telemetry::set_active(objc2_app_kit::NSApplication::sharedApplication(mtm).isActive());
     }
+}
+/// See the macOS variant: activity follows WM_ACTIVATE once the backend
+/// reports it; the watchdog treats the app as active until then.
+#[cfg(windows)]
+fn follow_activity() {
+    pm_telemetry::set_active(true);
+    pm_shell::pending("telemetry activity");
 }
 
 /// An open on its way: reported once its first publication arrives (the

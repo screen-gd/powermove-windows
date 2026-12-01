@@ -114,6 +114,30 @@ fn same_origin(a: &str, b: &str) -> bool {
 
 type Slot = Arc<Mutex<Option<Result<FetchResponse>>>>;
 
+// Windows: the extension sandbox has no OS sandbox yet and never runs code
+// that could ask the host to fetch, so the system backend only reports that.
+#[cfg(not(target_os = "macos"))]
+mod system {
+    use super::*;
+
+    pub struct Task;
+    impl Task {
+        pub fn cancel(&self) {}
+    }
+
+    pub fn start(
+        _input: &FetchRequest,
+        _reach: Reach,
+        result: Slot,
+        _chunks: Option<std::sync::mpsc::Sender<Streamed>>,
+    ) -> Result<Task> {
+        *result.lock().unwrap() = Some(Err(Error::Host(
+            "the system network stack is macOS-only for now".into(),
+        )));
+        Ok(Task)
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod system {
     use super::*;

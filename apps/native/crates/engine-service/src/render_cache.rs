@@ -514,7 +514,7 @@ struct Inner {
     media_ids: Arc<MediaIds>,
     /// Test hook: the next fills name no media file to their child, as a
     /// fill whose frames read a file their keys do not name.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     unnamed_media: std::sync::atomic::AtomicBool,
     /// The background delay in milliseconds, read live by fill children.
     delay_ms: Arc<AtomicU64>,
@@ -566,7 +566,7 @@ impl Default for DiskFrames {
                 reader: Reader::start(),
                 indexer,
                 media_ids: Arc::default(),
-                #[cfg(test)]
+                #[cfg(all(test, target_os = "macos"))]
                 unnamed_media: Default::default(),
                 delay_ms: Arc::new(AtomicU64::new(
                     Background::default().delay.as_millis() as u64
@@ -697,7 +697,7 @@ impl DiskFrames {
     }
 
     /// The reader's budget at no pressure (tests: a small lease).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn set_read_budget(&self, bytes: u64) {
         let mut ready = self.inner.reader.ready.lock().unwrap();
         ready.cap = bytes;
@@ -1149,7 +1149,7 @@ impl DiskFrames {
         }
     }
     /// A frame known to cost `cost_us` (tests).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     fn measured(&self, (n, id): (i64, FrameId), cost_us: f64) {
         let mut state = self.inner.state.lock().unwrap();
         let state = &mut *state;
@@ -1321,7 +1321,7 @@ impl DiskFrames {
             media,
             content_named,
         };
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         let fill = CacheFill {
             media: if self.inner.unnamed_media.load(Ordering::Acquire) {
                 Vec::new()
@@ -1612,7 +1612,7 @@ impl DiskFrames {
 
     /// A frame on disk for `scene` at `time` that the reader has loaded, and
     /// the next frames asked of it. Never waits on disk.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn read(&self, scene: &Scene, time: Ticks) -> Option<(Size, Arc<Vec<u8>>)> {
         match self.read_within(scene, time, Duration::ZERO) {
             Read::Frame(size, bytes, _) => Some((size, bytes)),
@@ -1797,7 +1797,7 @@ impl DiskFrames {
 }
 
 /// What tests elsewhere in the crate need of the cache's state.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 impl DiskFrames {
     /// Waits until the observed state's fingerprint is taken.
     pub(crate) fn test_ready(&self) {
@@ -2646,7 +2646,7 @@ struct IndexerShared {
     /// Jobs begun (tests).
     begun: AtomicU64,
     /// Held by a test to keep the worker at the start of a job.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     gate: Mutex<()>,
 }
 impl Indexer {
@@ -2694,7 +2694,7 @@ impl Drop for Indexer {
 impl IndexerShared {
     fn run(&self, job: Indexing) {
         self.begun.fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         drop(self.gate.lock().unwrap());
         let Indexing {
             inner,
@@ -3159,7 +3159,7 @@ impl MediaIds {
     }
 
     /// Whether the bytes of the file `stamp` names are known (tests).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     fn knows(&self, stamp: &Stamp) -> bool {
         self.known.lock().unwrap().by_stamp.contains_key(stamp)
     }
@@ -3412,7 +3412,7 @@ fn fingerprint_parts(
     ]
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
