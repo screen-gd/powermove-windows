@@ -992,14 +992,93 @@ pub(crate) fn capture_window(
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(mem_dc);
         ReleaseDC(Some(hwnd), screen_dc);
+        bitmap_to_png(bgra, width, height, path)?;
+    }
+    Ok(())
+}
 
-        for px in bgra.chunks_exact_mut(4) {
-            px.swap(0, 2); // BGRA -> RGBA
-            px[3] = 255;
-        }
-        image::RgbaImage::from_raw(width as u32, height as u32, bgra)
-            .context("capture buffer size mismatch")?
-            .save(path)?;
+/// Writes `bgra` (top-down, BI_RGB `GetDIBits` output) to `path` as RGBA PNG.
+fn bitmap_to_png(
+    mut bgra: Vec<u8>,
+    width: i32,
+    height: i32,
+    path: &std::path::Path,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2); // BGRA -> RGBA
+        px[3] = 255;
+    }
+    image::RgbaImage::from_raw(width as u32, height as u32, bgra)
+        .context("capture buffer size mismatch")?
+        .save(path)?;
+    Ok(())
+}
+
+/// Captures what the *screen* shows across `hwnd`'s rect — a BitBlt from the
+/// desktop DC, so it sees pop-ups composited over the editor the way the eye
+/// does (PrintWindow flattens a transparent pop-up's alpha to black).
+pub(crate) fn capture_screen_region(
+    hwnd: windows::Win32::Foundation::HWND,
+    path: &std::path::Path,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
+        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
+        ReleaseDC, SRCCOPY, SelectObject,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    unsafe {
+        let mut rect = std::mem::zeroed();
+        GetWindowRect(hwnd, &mut rect)?;
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        anyhow::ensure!(width > 0 && height > 0, "window has empty bounds");
+
+        let screen_dc = GetDC(None);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
+        let previous = SelectObject(mem_dc, bitmap.into());
+        BitBlt(
+            mem_dc,
+            0,
+            0,
+            width,
+            height,
+            Some(screen_dc),
+            rect.left,
+            rect.top,
+            SRCCOPY,
+        )
+        .ok()
+        .context("screen BitBlt failed")?;
+
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut bgra = vec![0u8; (width * height * 4) as usize];
+        GetDIBits(
+            mem_dc,
+            bitmap,
+            0,
+            height as u32,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        SelectObject(mem_dc, previous);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(None, screen_dc);
+        bitmap_to_png(bgra, width, height, path)?;
     }
     Ok(())
 }
