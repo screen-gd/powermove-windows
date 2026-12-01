@@ -47,6 +47,10 @@ pub(crate) use win::toolbar as win_toolbar;
 #[cfg(windows)]
 pub use win::text;
 #[cfg(windows)]
+pub use win::host::for_window as host_for_window;
+#[cfg(windows)]
+pub use win::popup;
+#[cfg(windows)]
 pub(crate) use win as platform;
 #[cfg(target_os = "macos")]
 pub(crate) use macos as platform;

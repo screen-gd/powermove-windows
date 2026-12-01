@@ -118,8 +118,11 @@ pub struct TextField {
     drag_anchor: Option<usize>,
     /// Shaped in the last paint, for IME rects and hit-testing.
     laid: Rc<LayoutCache>,
-    /// The caret's blink phase.?
+    /// The caret's blink phase.
     caret_shown: Cell<bool>,
+    /// The pointer or platform placed the caret this session: a fresh
+    /// `begin_editing` must not replace it with a select-all.
+    caret_taken: Cell<bool>,
 }
 impl EventEmitter<TextEvent> for TextField {}
 /// Whether `window` can host a field (a real Win32 window, not headless).
@@ -180,6 +183,7 @@ impl TextField {
             drag_anchor: None,
             laid: Rc::default(),
             caret_shown: Cell::new(true),
+            caret_taken: Cell::new(false),
         }
     }
     // ── configuration (mac parity) ─────────────────────────────────────
@@ -303,6 +307,7 @@ impl TextField {
     fn begin(&mut self, cx: &mut Context<Self>) {
         if !self.editing {
             self.editing = true;
+            self.caret_taken.set(false);
             self.original = self.model.text().to_owned();
             // The caret blinks at the system rate while the field edits.
             let blink = caret_blink_ms();
@@ -387,6 +392,12 @@ impl TextField {
             return;
         }
         self.begin(cx);
+        // Focus arrived programmatically (a scrub row's click, a host focus
+        // request): AppKit's field editor selects everything, so typing
+        // replaces. A caret the pointer just placed is left alone.
+        if !self.caret_taken.get() {
+            self.model.select_all();
+        }
         self.await_keyboard();
         cx.notify();
     }
@@ -413,6 +424,7 @@ impl TextField {
     pub fn begin_editing_selecting_to(&mut self, end: usize, cx: &mut Context<Self>) {
         self.begin(cx);
         let end = text_model::utf16_to_utf8(self.model.text(), end);
+        self.caret_taken.set(true);
         self.model.set_selection(0, end);
         cx.notify();
     }
@@ -777,6 +789,7 @@ impl TextField {
     /// line (mac: double-click word, triple-click paragraph/all).
     fn press(&mut self, position: Point<Pixels>, click_count: usize, cx: &mut Context<Self>) {
         let index = self.point_index(position);
+        self.caret_taken.set(true);
         match click_count {
             2 => {
                 let range = self
@@ -951,6 +964,7 @@ impl EntityInputHandler for TextField {
         cx: &mut Context<Self>,
     ) {
         let text = self.model.text();
+        self.caret_taken.set(true);
         self.model.set_selection(
             text_model::utf16_to_utf8(text, range_utf16.start),
             text_model::utf16_to_utf8(text, range_utf16.end),
@@ -1363,5 +1377,62 @@ impl Render for TextField {
                 .inset_0(),
             )
             .into_any_element()
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use gpui::AppContext;
+    use pm_design::{Accessibility, Scheme, Tokens};
+
+    /// A scrub row's click opens the field programmatically: AppKit's field
+    /// editor selects everything, so typing replaces the value.
+    #[gpui::test]
+    fn programmatic_begin_editing_selects_all(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            super::TextField::new(
+                super::TextKind::FormNumber,
+                "v",
+                "640",
+                Tokens::new(Scheme::Dark, Accessibility::default()),
+                window,
+                cx,
+            )
+        });
+        view.update(cx, |f, cx| f.begin_editing(cx));
+        view.read_with(cx, |f, _| {
+            assert_eq!(f.model.selection(), 0..3);
+        });
+        view.update(cx, |f, cx| {
+            f.model.insert("720");
+            f.changed(cx);
+        });
+        view.read_with(cx, |f, _| assert_eq!(f.model.text(), "720"));
+    }
+
+    /// A caret the pointer already placed survives a host's begin_editing
+    /// (the on_focus listener asks again when focus lands).
+    #[gpui::test]
+    fn pointer_caret_survives_begin_editing(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            super::TextField::new(
+                super::TextKind::FormNumber,
+                "v",
+                "640",
+                Tokens::new(Scheme::Dark, Accessibility::default()),
+                window,
+                cx,
+            )
+        });
+        view.update(cx, |f, cx| {
+            f.begin(cx);
+            f.caret_taken.set(true);
+            f.model.set_cursor(1);
+            f.begin_editing(cx);
+        });
+        view.read_with(cx, |f, _| {
+            assert_eq!(f.model.selection(), 1..1);
+        });
     }
 }

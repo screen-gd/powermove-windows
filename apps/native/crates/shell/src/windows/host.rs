@@ -8,7 +8,7 @@ use crate::host_model::{
 use pm_design::Tokens;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -19,6 +19,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     IsZoomed, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
 };
+
+thread_local! {
+    static HOSTS: RefCell<HashMap<isize, std::rc::Weak<RefCell<Host>>>> = RefCell::new(HashMap::new());
+}
+
+/// The Host that installed this window's chrome (`Host::install`), for
+/// app-side callers that hold only the GPUI window.
+pub fn for_window(window: &gpui::Window) -> Option<Rc<RefCell<Host>>> {
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window)
+        .ok()?
+        .as_raw()
+    else {
+        return None;
+    };
+    HOSTS.with(|hosts| {
+        hosts
+            .borrow()
+            .get(&handle.hwnd.get())
+            .and_then(|weak| weak.upgrade())
+    })
+}
 
 /// Logs `windows-port: pending <name>` once per name: the gaps stay visible
 /// until the Win32 chrome behind each lands.
@@ -107,6 +128,18 @@ pub struct Host {
     pub agent_status: RefCell<crate::host_model::AgentStatus>,
     /// Whether the agent button shows (project open, panel visible).
     pub agent_button_context: Cell<(bool, bool)>,
+    /// Asks of the GPUI pop-up surface (`crate::win::popup`), drained by
+    /// the editor's render pass.
+    pub popup_requests: RefCell<Vec<crate::win::popup::Request>>,
+    /// Palette recents (`PowermovePaletteRecents`): in-memory on Windows.
+    pub palette_recents: RefCell<Vec<String>>,
+    /// The last `publish_menu_state`, for the Alt menubar row.
+    pub menu_state: RefCell<Option<MenuState>>,
+    /// The Alt/F10 menubar row is showing.
+    pub menubar_open: Cell<bool>,
+    /// Each menu title's anchor point (window px) while the row is up,
+    /// recorded during paint for Alt+letter opens.
+    pub menubar_anchors: RefCell<Vec<(String, f32, f32)>>,
 }
 
 impl Host {
@@ -160,7 +193,17 @@ impl Host {
             task: RefCell::new(None),
             agent_status: RefCell::new(crate::host_model::AgentStatus::default()),
             agent_button_context: Cell::new((false, false)),
+            popup_requests: RefCell::new(Vec::new()),
+            palette_recents: RefCell::new(Vec::new()),
+            menu_state: RefCell::new(None),
+            menubar_open: Cell::new(false),
+            menubar_anchors: RefCell::new(vec![]),
         }));
+        HOSTS.with(|hosts| {
+            hosts
+                .borrow_mut()
+                .insert(handle.hwnd.get(), Rc::downgrade(&host));
+        });
         (host, rx)
     }
 
@@ -370,8 +413,44 @@ impl Host {
         pending("stage_native_panels");
     }
 
-    pub fn publish_menu_state(&self, _state: &MenuState) {
-        pending("publish_menu_state");
+    /// Keeps the last menu state for the Alt/F10 menubar row and for the
+    /// palette's disabled-command filtering.
+    pub fn publish_menu_state(&self, state: &MenuState) {
+        *self.menu_state.borrow_mut() = Some(state.clone());
+    }
+
+    /// The Alt/F10 row's titles, built like `install_menus` (dynamic
+    /// submenus, stateful enabling/checkmarks).
+    pub fn menubar_titles(&self) -> Vec<(&'static str, Vec<MenuEntry>)> {
+        crate::win::popup::menubar(self.menu_state.borrow().as_ref())
+    }
+
+    /// Open one menubar title's menu on the pop-up surface (`at` is the
+    /// title's painted anchor in content points).
+    pub fn open_menu_title(&self, title: &str, at: (f32, f32)) {
+        for (t, items) in self.menubar_titles() {
+            if t == title {
+                self.popup_requests
+                    .borrow_mut()
+                    .push(crate::win::popup::Request::Menu {
+                        items,
+                        at,
+                        completion: None,
+                    });
+                return;
+            }
+        }
+    }
+
+    /// The recorded anchor for a menubar title (letter matched against the
+    /// title's first character, the Windows Alt+letter rule).
+    pub fn menubar_anchor(&self, letter: &str) -> Option<(String, f32, f32)> {
+        let letter = letter.to_lowercase();
+        self.menubar_anchors.borrow().iter().find_map(|(t, x, y)| {
+            t.to_lowercase()
+                .starts_with(&letter)
+                .then(|| (t.clone(), *x, *y))
+        })
     }
 
     pub fn view_tree(&self) -> String {
@@ -401,16 +480,112 @@ impl Host {
         pending("resolve");
     }
 
-    pub fn open_palette(&mut self, _state: &MenuState) {
-        pending("open_palette");
+    /// The command palette, built as `native::Host::open_palette` builds it:
+    /// every menu row, panel toggles, extension choices, effects/layers
+    /// (search-only) and workspace rows, minus the state-disabled commands.
+    pub fn open_palette(&mut self, state: &MenuState) {
+        use crate::transient::Choice;
+        let mut choices: Vec<_> = crate::menu::palette_rows()
+            .into_iter()
+            .map(|(title, command, label)| Choice::new(label, command).within(title))
+            .map(Choice::with_after_effects_terms)
+            .collect();
+        choices.retain(|c| {
+            !state
+                .disabled
+                .contains(crate::menu::split_palette_command(&c.command).0)
+        });
+        choices.push(Choice::new("Render Pending", "renderPending").within("Export"));
+        for (id, title) in &state.panels {
+            let open = state.open.contains(id);
+            if open && !crate::layout::closable(id) {
+                continue;
+            }
+            choices.push(
+                Choice::new(
+                    format!("{} {title}", if open { "Hide" } else { "Show" }),
+                    format!("panel:toggle:{id}"),
+                )
+                .within("Panels"),
+            );
+        }
+        choices.extend(self.contributed_choices.iter().cloned().map(|c| {
+            if c.category.is_empty() {
+                c.within("Extensions")
+            } else {
+                c
+            }
+        }));
+        choices.extend(state.palette_effects.iter().map(|(id, name)| {
+            Choice::new(
+                format!("Effect · {name}"),
+                crate::menu::palette_command("palette.addEffect", &[serde_json::json!(id)]),
+            )
+            .within("Effect")
+            .on_search()
+        }));
+        choices.extend(state.palette_layers.iter().map(|(id, name)| {
+            Choice::new(
+                name.clone(),
+                crate::menu::palette_command("palette.selectLayer", &[serde_json::json!(id)]),
+            )
+            .within("Layer")
+            .on_search()
+        }));
+        for (id, name, _) in &state.workspaces {
+            choices.push(Choice::new(name.clone(), format!("workspace:{id}")).within("Workspace"));
+        }
+        for (label, command) in [
+            ("Edit Workspace JSON…", "layout:edit"),
+            ("Save Workspace…", "layout:save"),
+            ("Reset Workspace", "layout:reset"),
+        ] {
+            choices.push(Choice::new(label, command).within("Workspace"));
+        }
+        self.popup_requests.borrow_mut().push(
+            crate::win::popup::Request::Choices {
+                choices,
+                anchor: None,
+                page: None,
+                dismiss: None,
+                placeholder: String::new(),
+                surface: crate::win::popup::Surface::Palette,
+                grouped: false,
+                recents: self.palette_recents.borrow().clone(),
+            },
+        );
     }
 
-    pub fn context_menu(&self, _items: &[MenuEntry], _x: f32, _y: f32) {
-        pending("context_menu");
+    pub fn context_menu(&self, items: &[MenuEntry], x: f32, y: f32) {
+        self.context_menu_with_completion(items, x, y, None);
     }
 
-    pub fn popup(&mut self, _field: bool) {
-        pending("popup");
+    /// The field menu (Position/Scale/Rotation/Opacity) or the palette,
+    /// toggled like the Mac's two popups.
+    pub fn popup(&mut self, field: bool) {
+        if field {
+            let choices = ["Position", "Scale", "Rotation", "Opacity"]
+                .iter()
+                .map(|n| crate::transient::Choice::new(*n, format!("field:{n}")))
+                .collect();
+            self.popup_requests.borrow_mut().push(
+                crate::win::popup::Request::Choices {
+                    choices,
+                    anchor: None,
+                    page: None,
+                    dismiss: None,
+                    placeholder: "Search fields".into(),
+                    surface: crate::win::popup::Surface::Field,
+                    grouped: false,
+                    recents: Vec::new(),
+                },
+            );
+            return;
+        }
+        let state = self.menu_state.borrow().clone();
+        if let Some(state) = state {
+            self.open_palette(&state);
+        }
     }
 
     pub fn select_tool(&self, _command: &str) {
@@ -429,7 +604,9 @@ impl Host {
 
     /// Closes an open context menu and any attached sheet.
     pub fn dismiss_transients(&self) {
-        pending("dismiss_transients");
+        self.popup_requests
+            .borrow_mut()
+            .push(crate::win::popup::Request::Dismiss);
     }
 
     /// The other tabs of this window's group record their state again.
@@ -453,37 +630,71 @@ impl Host {
         _bindings: impl IntoIterator<Item = crate::keyboard::Binding>,
     ) {
     }
-    /// The command-palette-style floating menu (`open_menu`).
+    /// The command-palette-style floating menu (`open_menu`): a searchable
+    /// field-menu card under `anchor` (content points).
     pub fn open_menu(
         &mut self,
         _owner: Option<NativeWindow>,
-        _choices: Vec<crate::transient::Choice>,
-        _anchor: Option<crate::layout::Rect>,
+        choices: Vec<crate::transient::Choice>,
+        anchor: Option<crate::layout::Rect>,
         _other_triggers: Vec<crate::layout::Rect>,
-        _page: Option<usize>,
-        _dismiss: Option<String>,
-        _placeholder: &str,
+        page: Option<usize>,
+        dismiss: Option<String>,
+        placeholder: &str,
         _composer: Option<(crate::transient::ComposerPicker, bool)>,
     ) {
-        pending("menu");
+        self.popup_requests
+            .borrow_mut()
+            .push(crate::win::popup::Request::Choices {
+                choices,
+                anchor: anchor.map(|r| [r.x, r.y, r.w, r.h]),
+                page,
+                dismiss,
+                placeholder: placeholder.to_owned(),
+                surface: crate::win::popup::Surface::Field,
+                grouped: false,
+                recents: Vec::new(),
+            });
     }
     /// Live-update an open menu's choices; false means none was open.
     pub fn update_menu(
         &mut self,
-        _choices: Vec<crate::transient::Choice>,
+        choices: Vec<crate::transient::Choice>,
         _search: Option<bool>,
-        _dismiss: Option<String>,
+        dismiss: Option<String>,
     ) -> bool {
-        pending("menu");
-        false
+        if !crate::win::popup::showing() {
+            return false;
+        }
+        self.popup_requests
+            .borrow_mut()
+            .push(crate::win::popup::Request::Update { choices, dismiss });
+        true
     }
-    /// The "+" add menu (extensions, panels).
+    /// The "+" add menu (extensions, panels): `ADD_MENU_WIDTH`, grouped.
     pub fn open_add_menu(
         &mut self,
-        _choices: Vec<crate::transient::Choice>,
-        _anchor: Option<crate::layout::Rect>,
+        choices: Vec<crate::transient::Choice>,
+        anchor: Option<crate::layout::Rect>,
     ) {
-        pending("add menu");
+        const ADD_MENU_WIDTH: f32 = 228.;
+        let anchor = anchor.map(|mut r| {
+            r.x += (r.w - ADD_MENU_WIDTH) / 2.;
+            r.w = ADD_MENU_WIDTH;
+            [r.x, r.y, r.w, r.h]
+        });
+        self.popup_requests
+            .borrow_mut()
+            .push(crate::win::popup::Request::Choices {
+                choices,
+                anchor,
+                page: None,
+                dismiss: None,
+                placeholder: "Search…".into(),
+                surface: crate::win::popup::Surface::Picker,
+                grouped: true,
+                recents: Vec::new(),
+            });
     }
     /// The agent composer's model/effort chooser.
     pub fn open_chooser(
@@ -628,15 +839,28 @@ impl Host {
     pub fn set_attention(&self, _on: bool) {
         pending("set_attention");
     }
-    /// A context menu with a type-to-complete field; pending.
+    /// A MenuEntry menu at a content point on the GPUI pop-up surface;
+    /// `completion` fires when the menu closes.
     pub fn context_menu_with_completion(
         &self,
-        _items: &[MenuEntry],
-        _x: f32,
-        _y: f32,
-        _completion: Option<String>,
+        items: &[MenuEntry],
+        x: f32,
+        y: f32,
+        completion: Option<String>,
     ) {
-        pending("context menu");
+        if items.is_empty() {
+            if let Some(name) = completion {
+                self.send_command(&name, Vec::new());
+            }
+            return;
+        }
+        self.popup_requests
+            .borrow_mut()
+            .push(crate::win::popup::Request::Menu {
+                items: items.to_vec(),
+                at: (x, y),
+                completion,
+            });
     }
     /// The running-task status the toolbar's pill shows.
     pub fn set_task(&mut self, status: Option<TaskStatus>) {

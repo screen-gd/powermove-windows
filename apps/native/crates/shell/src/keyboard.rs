@@ -93,6 +93,33 @@ fn matches(binding: &Binding, key: &Key) -> bool {
     if binding.chord == key.chord {
         return true;
     }
+    #[cfg(windows)]
+    {
+        // On Windows the primary modifier is Ctrl, so a shipped "cmd+…"
+        // binding means "ctrl+…" — an exact match in primary-modifier
+        // terms, not a loosening (the other modifiers still match exactly).
+        // Only a key that really carries Ctrl takes this path: a "cmd" key
+        // (the Super key) stays literal so it can't fire ctrl bindings.
+        let (bm, bk) = parts(&binding.chord);
+        let (km, kk) = parts(&key.chord);
+        if bk == kk && km.contains("ctrl") && !km.contains("cmd") {
+            let semantic = |s: BTreeSet<&str>| {
+                s.into_iter()
+                    .map(|m| {
+                        if m == "cmd" || m == "ctrl" {
+                            "primary"
+                        } else {
+                            m
+                        }
+                    })
+                    .map(str::to_string)
+                    .collect::<BTreeSet<_>>()
+            };
+            if semantic(bm) == semantic(km) {
+                return true;
+            }
+        }
+    }
     if !binding.loose {
         return false;
     }
@@ -134,12 +161,22 @@ impl Resolver {
         let typed_behind = key.field
             && key.chord == "escape"
             && (!self.queue.is_empty() || self.pending.is_some() || self.waiting_replay.is_some());
-        if matches!(key.chord.as_str(), "escape" | "cmd+." | "cmd+q")
+        // On Windows the primary modifier arrives as ctrl; "cmd+." and
+        // "cmd+q" read as their Windows chords.
+        #[cfg(windows)]
+        let effective = match key.chord.as_str() {
+            "ctrl+." => "cmd+.",
+            "ctrl+q" => "cmd+q",
+            other => other,
+        };
+        #[cfg(not(windows))]
+        let effective = key.chord.as_str();
+        if matches!(effective, "escape" | "cmd+." | "cmd+q")
             && !key.up
             && !self.bypass_lane
             && !typed_behind
         {
-            if key.chord == "cmd+q" {
+            if effective == "cmd+q" {
                 return vec![Effect::Dispatch {
                     token: key.token,
                     command: "quit".into(),
@@ -152,7 +189,7 @@ impl Resolver {
                 bypass_lane: true,
                 ..Default::default()
             };
-            if key.chord == "cmd+." {
+            if effective == "cmd+." {
                 lane.bindings.push(Binding {
                     id: "shell.cancel".into(),
                     chord: "cmd+.".into(),

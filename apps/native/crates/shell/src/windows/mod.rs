@@ -3,6 +3,7 @@
 pub mod canvas_text;
 pub mod host;
 pub mod native_control;
+pub mod popup;
 pub mod text;
 mod text_model;
 pub mod toolbar;
@@ -411,7 +412,11 @@ fn open_editor_window(cx: &mut App, visible: bool, restore: Option<session::Wind
                     if let Err(e) = capture_window(hwnd, &path) {
                         eprintln!("capture failed: {e:#}");
                     }
-                    let _ = cx.update(|cx| cx.quit());
+                    let _ = cx.update(|cx| {
+                        // Pop-ups are separate windows; capture them too.
+                        crate::win::popup::capture_open(&path, cx);
+                        cx.quit()
+                    });
                 })
                 .detach();
             }
@@ -450,11 +455,23 @@ pub(crate) fn review_splitter(
 /// `drag:x:y:x:y` (window points) as GPUI input; `press:x:y`, `move:x:y` and
 /// `release:x:y` split a drag. False for any other name.
 pub(crate) fn review_pointer(name: &str, window: &mut Window, cx: &mut App) -> bool {
+    // `pop:<kind>:x:y` dispatches into the open pop-up window (its own
+    // coordinate space) — hover/click for menus and flyouts.
+    if let Some(rest) = name.strip_prefix("pop:") {
+        let Some((kind, rest)) = rest.split_once(':') else {
+            return false;
+        };
+        let at: Vec<f32> = rest.split(':').filter_map(|v| v.parse().ok()).collect();
+        if at.len() != 2 {
+            return false;
+        }
+        return crate::win::popup::review_dispatch(kind, at[0], at[1], cx);
+    }
     let mut parts = name.split(':');
     let kind = parts.next().unwrap_or_default();
     if !matches!(
         kind,
-        "pointer" | "click" | "dblclick" | "drag" | "press" | "move" | "release"
+        "pointer" | "click" | "dblclick" | "rclick" | "drag" | "press" | "move" | "release"
     ) {
         return false;
     }
@@ -488,6 +505,29 @@ pub(crate) fn review_pointer(name: &str, window: &mut Window, cx: &mut App) -> b
             click_count,
         })
     };
+    if kind == "rclick" {
+        window.dispatch_event(moved(position, false), cx);
+        window.dispatch_event(
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Right,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button: gpui::MouseButton::Right,
+                position,
+                modifiers,
+                click_count: 1,
+            }),
+            cx,
+        );
+        return true;
+    }
     match kind {
         "press" => {
             REVIEW_HELD.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -549,6 +589,47 @@ fn review_open(editor: WeakEntity<view::Editor>, handle: AnyWindowHandle, cx: &m
                 if let Some(text) = name.strip_prefix("type:") {
                     crate::typing::push_typed(text);
                     wait = 1;
+                    continue;
+                }
+                // Menubar and palette development actions.
+                if name == "menubar" || name == "palette" || name.starts_with("menu:") {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        editor.update(cx, |v, _cx| {
+                            if let Some(host) = &v.host {
+                                if name == "menubar" {
+                                    host.borrow().menubar_open.set(true);
+                                } else if name == "palette" {
+                                    let state = host
+                                        .borrow()
+                                        .menu_state
+                                        .borrow()
+                                        .clone()
+                                        .unwrap_or_default();
+                                    host.borrow_mut().open_palette(&state);
+                                } else {
+                                    let title = name.trim_start_matches("menu:");
+                                    let host = host.borrow();
+                                    host.menubar_open.set(true);
+                                    // Anchors paint while the row is up; an
+                                    // earlier `menubar` action gives the row
+                                    // a frame to record them.
+                                    let at = host
+                                        .menubar_anchors
+                                        .borrow()
+                                        .iter()
+                                        .find(|(t, _, _)| t == title)
+                                        .map(|(_, x, y)| (*x, *y));
+                                    if let Some(at) = at {
+                                        host.open_menu_title(title, at);
+                                    } else {
+                                        eprintln!("review menu:{title}: no painted anchor");
+                                    }
+                                }
+                            }
+                        });
+                        window.refresh();
+                    });
+                    wait = 3;
                     continue;
                 }
                 if handle
@@ -845,7 +926,7 @@ pub mod region_pick {
 
 /// Copies the window's painted pixels into `path` using PrintWindow with
 /// PW_RENDERFULLCONTENT, which reaches DirectComposition-hosted content.
-fn capture_window(
+pub(crate) fn capture_window(
     hwnd: windows::Win32::Foundation::HWND,
     path: &std::path::Path,
 ) -> anyhow::Result<()> {

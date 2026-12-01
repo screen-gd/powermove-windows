@@ -3279,6 +3279,7 @@ impl Editor {
             let mut rendered = self.render_home(home, top, cx).children(toolbar_strip);
             #[cfg(windows)]
             if let Some(host) = &self.host {
+                crate::win::popup::drain(host, w, cx);
                 let kit =
                     crate::kit::Kit::new(&t, &self.motion, |v: &mut Editor| &mut v.motion, w, cx);
                 rendered = rendered.child(crate::win_toolbar::chrome(
@@ -3963,6 +3964,38 @@ impl Editor {
                         return;
                     }
                     crate::typing::drop_expired();
+                }
+                #[cfg(windows)]
+                if let Some(host) = &this.host {
+                    let m = &e.keystroke.modifiers;
+                    let key = e.keystroke.key.as_str();
+                    let bare = !m.control && !m.shift;
+                    let host = host.borrow();
+                    // A bare Alt or F10 toggles the app's menubar row (Win32
+                    // menubar behaviour); a popup's own keys take precedence.
+                    if !crate::win::popup::showing() {
+                        if (key == "f10" && !m.alt && bare) || (key == "alt" && bare) {
+                            host.menubar_open.set(!host.menubar_open.get());
+                            cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        // Alt+letter opens the matching menu directly.
+                        if m.alt && bare && host.menubar_open.get() && key.chars().count() == 1 {
+                            if let Some((title, x, y)) = host.menubar_anchor(key) {
+                                host.open_menu_title(&title, (x, y));
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                        }
+                    }
+                    if key == "escape" && host.menubar_open.get() && !crate::win::popup::showing() {
+                        host.menubar_open.set(false);
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
                 }
                 if e.keystroke.key == "escape" {
                     this.cancel_gesture(cx);
@@ -5585,6 +5618,7 @@ impl Editor {
         // its `window_control_area` hitboxes, not `titlebar_band`.
         #[cfg(windows)]
         if let Some(host) = &self.host {
+            crate::win::popup::drain(host, w, cx);
             root = root.child(crate::win_toolbar::chrome(
                 host,
                 &self.tool,

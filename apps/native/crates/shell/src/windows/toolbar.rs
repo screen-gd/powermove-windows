@@ -203,7 +203,7 @@ pub fn chrome(
             .flex()
             .items_center()
             .justify_center()
-            .tooltip(kit::tooltip(t, *label))
+            .tooltip(kit::tooltip(t, crate::win::popup::windows_label(label)))
             .on_click(move |_: &ClickEvent, _, _| {
                 host_for_tool.borrow().send_command(command, vec![]);
             })
@@ -442,6 +442,7 @@ pub fn chrome(
         t,
         if zoomed { "Restore" } else { "Maximize" },
     ));
+    let menubar_armed = host.borrow().menubar_open.get();
     right = right.child(caption_button(
         "chrome-close",
         WindowControlArea::Close,
@@ -469,7 +470,114 @@ pub fn chrome(
         .child(add)
         .child(div().flex_1())
         .child(right)
+        // The Alt/F10 menubar row overlays the title area while armed.
+        // (Read first: a borrow inside `when` lives through its closure,
+        // and `menubar_titles` takes `borrow_mut` to clear the anchors.)
+        .when(menubar_armed, |d| {
+            d.child(menubar_titles(host, t, kit, control, band))
+        })
         .into_any_element()
+}
+
+/// The Alt/F10 menubar: the app's menu titles drawn over the toolbar's
+/// title area. Each title records its painted anchor (for Alt+letter opens
+/// and for switching menus while one is up) and opens its menu on the
+/// pop-up surface — the Win32 menubar stand-in.
+fn menubar_titles(
+    host: &Rc<RefCell<Host>>,
+    t: &pm_design::Tokens,
+    kit: &Kit,
+    control: f32,
+    band: f32,
+) -> Div {
+    let (m, c) = (t.metrics, &t.colors);
+    let titles: Vec<String> = host
+        .borrow()
+        .menubar_titles()
+        .into_iter()
+        .map(|(title, _)| title.to_string())
+        .collect();
+    // Anchors repopulate during this frame's prepaint.
+    host.borrow_mut().menubar_anchors.borrow_mut().clear();
+    let mut row = div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .h(px(band))
+        .pl(px(m.inset))
+        .flex()
+        .items_center()
+        .bg(rgb(c.window));
+    for title in titles {
+        // The zero-size canvas prepaints at the cell's origin, recording the
+        // menu's anchor (cell left edge, band bottom) in window points.
+        let anchor_host = host.clone();
+        let anchor_title = title.clone();
+        let mut cell = div()
+            .id(format!("menubar-{title}"))
+            .relative()
+            .flex_none()
+            .h(px(control))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .rounded(px(m.control_radius))
+            .text_size(px(t.typography.title))
+            .text_color(rgb(c.text))
+            .child(
+                canvas(
+                    move |bounds, _w, _cx| {
+                        anchor_host
+                            .borrow_mut()
+                            .menubar_anchors
+                            .borrow_mut()
+                            .push((
+                                anchor_title,
+                                f32::from(bounds.origin.x),
+                                f32::from(bounds.origin.y) + control,
+                            ));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .left_0()
+                .top_0(),
+            )
+            .child(title.clone());
+        let open = |h: &Rc<RefCell<Host>>, name: &str, px_x: f32, px_y: f32| {
+            let h = h.borrow();
+            let at = h
+                .menubar_anchors
+                .borrow()
+                .iter()
+                .find(|(t, _, _)| t == name)
+                .map(|(_, x, y)| (*x, *y))
+                .unwrap_or((px_x, px_y));
+            h.open_menu_title(name, at);
+        };
+        let (h1, h2) = (host.clone(), host.clone());
+        let (n1, n2) = (title.clone(), title.clone());
+        cell = cell
+            .on_click(move |e: &ClickEvent, w, _cx| {
+                open(&h1, &n1, f32::from(e.position().x), f32::from(e.position().y));
+                w.refresh();
+            })
+            .on_mouse_move(move |e: &MouseMoveEvent, w, _cx| {
+                // While a menubar menu is up, hovering a title switches to
+                // it (menu-bar tracking).
+                if !crate::win::popup::showing() {
+                    return;
+                }
+                open(&h2, &n2, f32::from(e.position.x), f32::from(e.position.y));
+                w.refresh();
+            });
+        row = row.child(kit.wash(
+            cell,
+            kit::key(&format!("menubar-{title}")),
+            m.control_radius,
+        ));
+    }
+    row
 }
 
 fn tab_ink(t: &pm_design::Tokens) -> u32 {
