@@ -3,6 +3,7 @@
 pub mod host;
 pub mod native_control;
 pub mod text;
+pub mod toolbar;
 /// The `crate::native` surface the portable shell code uses.
 pub(crate) mod native {
     pub use crate::host_model::*;
@@ -257,6 +258,11 @@ fn next_window_id() -> u64 {
     })
 }
 fn open_editor_window(cx: &mut App, visible: bool, restore: Option<session::WindowState>) {
+    // Development: `PM_TABS_MODE=1` forces the projects strip into Tabs
+    // mode for a capture.
+    if std::env::var_os("PM_TABS_MODE").is_some() {
+        crate::set_tabs_mode(true);
+    }
     let t = tokens();
     let m = t.metrics;
     let focus = visible && restore.is_none();
@@ -264,13 +270,14 @@ fn open_editor_window(cx: &mut App, visible: bool, restore: Option<session::Wind
         WindowOptions::new()
             .show(visible)
             .focus(focus)
-            // System title bar for now; the GPUI-drawn toolbar/tab strip is
-            // the next phase.
+            // The GPUI chrome (`toolbar::chrome`) draws the bar: a
+            // transparent title bar over Mica, as the Mac's unified bar.
             .titlebar(Some(TitlebarOptions {
                 title: Some("Untitled".into()),
-                appears_transparent: false,
+                appears_transparent: true,
                 traffic_light_position: None,
             }))
+            .windows_window_background(WindowsWindowBackground::MicaBackdrop)
             .window_bounds(Some(WindowBounds::Windowed(Bounds::new(
                 point(px(m.toolbar), px(m.toolbar)),
                 size(px(m.window_width), px(m.window_height)),
@@ -280,7 +287,7 @@ fn open_editor_window(cx: &mut App, visible: bool, restore: Option<session::Wind
             let (host, rx) = native::Host::install(window, t.clone());
             let capture = std::env::var("PM_NATIVE_CAPTURE")
                 .ok()
-                .map(|p| (host.borrow().window.0, PathBuf::from(p)));
+                .map(|p| (host.borrow().window.0, PathBuf::from(p), host.clone()));
             if !visible {
                 host.borrow().smoke_validate();
             }
@@ -368,7 +375,10 @@ fn open_editor_window(cx: &mut App, visible: bool, restore: Option<session::Wind
             }
             // `PM_NATIVE_CAPTURE=<png>`: settle a few seconds, copy the
             // painted pixels (PrintWindow reaches DirectComposition), quit.
-            if let Some((hwnd, path)) = capture {
+            // When a project's viewer is bound the capture also waits for
+            // the first presented engine frame (up to +20 s) so an empty
+            // viewer can't pass a capture silently.
+            if let Some((hwnd, path, host)) = capture {
                 let delay = std::env::var("PM_NATIVE_CAPTURE_DELAY")
                     .ok()
                     .and_then(|s| s.parse::<u64>().ok())
@@ -377,6 +387,25 @@ fn open_editor_window(cx: &mut App, visible: bool, restore: Option<session::Wind
                     cx.background_executor()
                         .timer(std::time::Duration::from_secs(delay))
                         .await;
+                    // Only a project window owes a frame; Home stays quick.
+                    let expect_frame =
+                        host.borrow().shown_project_name().is_some();
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_secs(20);
+                    while expect_frame
+                        && host.borrow().presented_frame.borrow().is_none()
+                        && std::time::Instant::now() < deadline
+                    {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(200))
+                            .await;
+                    }
+                    if expect_frame && host.borrow().presented_frame.borrow().is_none() {
+                        eprintln!(
+                            "capture: no presented engine frame after the wait \
+                             (viewer empty or no project open)"
+                        );
+                    }
                     if let Err(e) = capture_window(hwnd, &path) {
                         eprintln!("capture failed: {e:#}");
                     }

@@ -157,7 +157,8 @@ pub struct ExportActivity {
 }
 
 impl ExportActivity {
-    fn title(self) -> String {
+    /// The Export item's title for this activity.
+    pub fn title(self) -> String {
         match (self.percent, self.count) {
             (Some(percent), _) => format!("Exporting {percent}%"),
             (None, count) if count > 1 => format!("Exporting ({count})…"),
@@ -165,7 +166,8 @@ impl ExportActivity {
         }
     }
 
-    fn tooltip(self) -> String {
+    /// The Export item's tooltip for this activity.
+    pub fn tooltip(self) -> String {
         let progress = match self.percent {
             Some(percent) => format!("Exporting · {percent}%"),
             None => "Exporting…".into(),
@@ -553,3 +555,97 @@ impl Spec {
     }
 }
 
+
+
+/// The toolbar's tool segments: command, symbol, label.
+pub const TOOLS: [(&str, &str, &str); 5] = [
+    ("toolSelect", "cursorarrow", "Select (V)"),
+    ("toolAnchor", "scope", "Anchor (Y)"),
+    ("toolShape", "square.on.circle", "Shape (Q)"),
+    ("toolPen", "pencil.tip", "Pen (P)"),
+    ("toolText", "textformat", "Text (⌘T)"),
+];
+/// The vector-editing tool segments the group swaps to in vector mode.
+pub const VECTOR_TOOLS: [(&str, &str, &str); 4] = [
+    ("toolEditPoints", "cursorarrow", "Move Points"),
+    ("toolPen", "pencil.tip", "Pen (P)"),
+    ("toolBend", "vector.bend", "Bend"),
+    ("toolCut", "scissors", "Cut"),
+];
+pub const SHAPE_SEGMENT: isize = 2;
+/// A toolbar tool segment's width, before its optional menu indicator.
+pub const TOOL_SEGMENT: f64 = 34.;
+/// The toolbar's symbol buttons: name (a `TOOLBAR` slot, whose index is the
+/// item's tag), symbol, label.
+pub const TOOLBAR_BUTTONS: [(&str, &str, &str); 4] = [
+    ("agent", "sparkles", "Agent"),
+    ("export", "square.and.arrow.up", "Export"),
+    ("panelLibrary", "square.grid.2x2", "Panels"),
+    ("settings", "gearshape", "Settings"),
+];
+/// The toolbar's slots. Home and the tabs lead; the tools and Add stand in
+/// the middle between two flexible spaces; the task pill (only while a task
+/// runs), Agent, Export, a space, then Panels and Settings trail.
+pub const TOOLBAR: [&str; 9] = [
+    "home",
+    "title",
+    "tools",
+    "add",
+    "tasks",
+    "agent",
+    "export",
+    "panelLibrary",
+    "settings",
+];
+/// The toolbar's items in order, `TOOLBAR` slots or a spacer.
+pub const TOOLBAR_ORDER: [&str; 12] = [
+    "title",
+    FLEXIBLE,
+    "tools",
+    "add",
+    FLEXIBLE,
+    "tasks",
+    SPACE,
+    "agent",
+    "export",
+    SPACE,
+    "panelLibrary",
+    "settings",
+];
+pub const FLEXIBLE: &str = "\u{0}flexible";
+pub const SPACE: &str = "\u{0}space";
+
+/// The tab spec shared with panel stacks (`pm_design::tab`), in AppKit's units.
+/// Widest a project tab grows; its title truncates in the middle.
+pub const TAB_MAX: f64 = pm_design::tab::MAX as f64;
+/// How far above or below the strip a dragged tab tears off into a window.
+pub const TAB_TEAR: f64 = 36.;
+/// How far down from a window's top edge its tab strip takes a dropped tab:
+/// the toolbar's height.
+pub const STRIP_REACH: f64 = 52.;
+/// Narrowest a long title's tab gets: enough of a name to tell projects apart.
+pub const TAB_MIN: f64 = pm_design::tab::MIN as f64;
+/// Between the strip's cells.
+pub const TAB_GAP: f64 = pm_design::tab::GAP as f64;
+/// A cell's corner, concentric with the toolbar's glass.
+pub const TAB_RADIUS: f64 = 8.;
+/// A title stands this far inside each end of its tab.
+pub const TAB_PAD: f64 = pm_design::tab::PAD as f64;
+/// An edited project's dot before its title, and the space after the dot.
+pub const TAB_DOT: f64 = 6.;
+pub const TAB_DOT_GAP: f64 = 6.;
+/// The close button: its side, how far it stands from the tab's trailing
+/// end, how far it slides in, and how much of the title fades out before it.
+pub const TAB_CLOSE: f64 = pm_design::tab::CLOSE as f64;
+pub const TAB_CLOSE_PAD: f64 = pm_design::tab::CLOSE_PAD as f64;
+pub const TAB_CLOSE_SLIDE: f64 = pm_design::tab::CLOSE_SLIDE as f64;
+pub const TAB_FADE: f64 = pm_design::tab::FADE as f64;
+/// Where the strip starts before the toolbar has laid it out (after the
+/// window buttons), the tools' width before they exist, and the clear space
+/// kept between the strip and the tools.
+pub const TAB_LEADING: f64 = 92.;
+pub const TAB_CLEAR: f64 = 16.;
+/// How far the pointer travels on a tab before it is a drag, not a click.
+pub const TAB_DRAG_SLOP: f64 = 4.;
+/// The menu indicator's width reserved beside a segment's glyph.
+pub const SEGMENT_MENU_INDICATOR: f64 = 12.;

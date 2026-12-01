@@ -3276,10 +3276,22 @@ impl Editor {
                 0.
             };
         if let Some(home) = self.integration.clone().and_then(|i| i.home(w, cx)) {
-            return self
-                .render_home(home, top, cx)
-                .children(toolbar_strip)
-                .into_any_element();
+            let mut rendered = self.render_home(home, top, cx).children(toolbar_strip);
+            #[cfg(windows)]
+            if let Some(host) = &self.host {
+                let kit =
+                    crate::kit::Kit::new(&t, &self.motion, |v: &mut Editor| &mut v.motion, w, cx);
+                rendered = rendered.child(crate::win_toolbar::chrome(
+                    host,
+                    &self.tool,
+                    f32::from(viewport.width),
+                    true,
+                    &kit,
+                    self.motion.values.as_ref(),
+                    w,
+                ));
+            }
+            return rendered.into_any_element();
         }
         let header_mods = header_mods(
             self.integration
@@ -5521,9 +5533,25 @@ impl Editor {
                     .children(slots))
             })
             .into_iter();
-        root = root
-            .child(Self::titlebar_band(native_top))
-            .children(toolbar_strip);
+        #[cfg(not(windows))]
+        {
+            root = root.child(Self::titlebar_band(native_top));
+        }
+        // Windows draws its whole bar in GPUI; the strip's drag comes from
+        // its `window_control_area` hitboxes, not `titlebar_band`.
+        #[cfg(windows)]
+        if let Some(host) = &self.host {
+            root = root.child(crate::win_toolbar::chrome(
+                host,
+                &self.tool,
+                f32::from(viewport.width),
+                false,
+                &kit,
+                self.motion.values.as_ref(),
+                w,
+            ));
+        }
+        root = root.children(toolbar_strip);
         if let Some(toast) = self.integration.as_ref().and_then(|i| i.action_toast(cx)) {
             root = root.child(toast);
         }
@@ -5781,6 +5809,9 @@ mod keyboard_tests {
     /// panel hover changes no corner pixel; with the pointer in a corner's
     /// hit zone its grip shows, and every pixel it changes lies inside the
     /// panel's rounded shape. Both schemes, every panel, every corner.
+    // macOS only: samples rendered pixels (`render_to_image` needs a
+    // headless renderer; Windows has none yet).
+    #[cfg(target_os = "macos")]
     #[::core::prelude::v1::test]
     fn panel_corners_change_only_inside_the_panel_and_only_for_the_grip() {
         for scheme in [pm_design::Scheme::Dark, pm_design::Scheme::Light] {
@@ -5804,11 +5835,7 @@ mod keyboard_tests {
                         gpui_parley::SystemFonts::Load,
                     )),
                     Arc::new(()),
-                    || {
-                        Some(Box::new(
-                            gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                        ))
-                    },
+                    crate::headless_renderer,
                 );
                 let w = cx
                     .open_window(size(px(1440.), px(900.)), |_, cx| {
@@ -5913,11 +5940,7 @@ mod keyboard_tests {
                     gpui_parley::SystemFonts::Load,
                 )),
                 Arc::new(()),
-                || {
-                    Some(Box::new(
-                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                    ))
-                },
+                crate::headless_renderer,
             );
             let w = cx
                 .open_window(size(px(1440.), px(900.)), |_, cx| {
@@ -9028,11 +9051,7 @@ mod tests {
                     gpui_parley::SystemFonts::Load,
                 )),
                 Arc::new(()),
-                || {
-                    Some(Box::new(
-                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                    ))
-                },
+                crate::headless_renderer,
             );
             let window = cx
                 .open_window(gpui::size(px(1000.), px(660.)), |_, cx| {
@@ -9189,7 +9208,7 @@ mod dock_tab_capture_tests {
             let mut cx = HeadlessAppContext::with_platform(
                 Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)),
                 Arc::new(()),
-                || Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new())),
+                crate::headless_renderer,
             );
             let tokens = Tokens::new(scheme, pm_design::Accessibility {
                 reduce_motion: true,
@@ -9291,11 +9310,7 @@ mod dock_tab_capture_tests {
                     gpui_parley::SystemFonts::Load,
                 )),
                 Arc::new(()),
-                || {
-                    Some(Box::new(
-                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                    ))
-                },
+                crate::headless_renderer,
             );
             let t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
             let window = cx
@@ -9368,11 +9383,7 @@ mod library_capture_tests {
                             gpui_parley::SystemFonts::Load,
                         )),
                         Arc::new(()),
-                        || {
-                            Some(Box::new(
-                                gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                            ))
-                        },
+                        crate::headless_renderer,
                     );
                     let tokens = Tokens::new(
                         scheme,

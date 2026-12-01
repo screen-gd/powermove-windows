@@ -43,6 +43,8 @@ pub use win::platform_alt_held;
 #[cfg(windows)]
 pub use win::native_control;
 #[cfg(windows)]
+pub(crate) use win::toolbar as win_toolbar;
+#[cfg(windows)]
 pub use win::text;
 #[cfg(windows)]
 pub(crate) use win as platform;
@@ -171,6 +173,20 @@ pub(crate) fn autoreleasepool<R>(f: impl FnOnce(()) -> R) -> R {
 #[allow(dead_code)]
 pub(crate) fn autoreleasepool<R>(f: impl FnOnce(()) -> R) -> R {
     f(())
+}
+
+/// The renderer a headless capture test attaches: Metal on macOS. Windows
+/// has no headless renderer (gpui_windows draws into HWND swapchains), so
+/// tests that need pixels stay macOS-only; layout-only tests get `None`.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn headless_renderer() -> Option<Box<dyn gpui::PlatformHeadlessRenderer>> {
+    Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new()))
+}
+/// See the macOS variant.
+#[cfg(all(test, windows))]
+#[allow(dead_code)]
+pub(crate) fn headless_renderer() -> Option<Box<dyn gpui::PlatformHeadlessRenderer>> {
+    None
 }
 
 // Keep pure model and headless dock regressions available under `cargo test --lib`.

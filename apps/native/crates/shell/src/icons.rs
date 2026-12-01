@@ -131,6 +131,8 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "gearshape" => g(pierre!("GearFill")),
         "sparkles" => g(pierre!("Sparkles")),
         "square.grid.2x2" => g(drawn!("grid")),
+        // A tray with the arrow out of it, in Pierre's line.
+        "square.and.arrow.up" => g(drawn!("export")),
         "trash" => g(pierre!("BinFill")),
         "clock.fill" => g(drawn!("recents")),
         "basket.fill" => g(drawn!("store")),
@@ -362,6 +364,7 @@ mod tests {
         "gearshape",
         "sparkles",
         "square.grid.2x2",
+        "square.and.arrow.up",
         "trash",
         "folder",
         "list.bullet",
