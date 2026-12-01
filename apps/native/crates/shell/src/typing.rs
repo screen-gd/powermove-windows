@@ -128,6 +128,12 @@ pub fn field_ready() {
     }
 }
 
+/// Windows has no held-key funnel yet; a ready field gets the keyboard.
+#[cfg(windows)]
+pub fn field_ready() {
+    EXPECTED.with(|e| e.set(None));
+}
+
 /// The wait ran out with keys still held: they were typed for a field that
 /// never came, so they go nowhere.
 #[cfg(target_os = "macos")]

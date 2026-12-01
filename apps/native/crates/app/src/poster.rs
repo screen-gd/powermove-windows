@@ -170,11 +170,14 @@ pub(crate) const STALE: i64 = -1;
 /// build may not be what this one's renderer draws (an effect fixed, a
 /// colour pipeline changed), so it is not fresh whatever its date.
 fn identity() -> String {
+    #[cfg(target_os = "macos")]
     let build = objc2_foundation::NSBundle::mainBundle()
         .objectForInfoDictionaryKey(&objc2_foundation::NSString::from_str("CFBundleVersion"))
         .and_then(|v| v.downcast::<objc2_foundation::NSString>().ok())
         .map(|v| v.to_string())
         .unwrap_or_default();
+    #[cfg(windows)]
+    let build = option_env!("PM_BUILD").unwrap_or_default();
     // The poster's own format: posters drawn before offline media was left
     // out (the Media Offline card) are drawn again.
     format!("{} ({build}) {FORMAT}", crate::updates::current_version())

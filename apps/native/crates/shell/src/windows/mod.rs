@@ -1,0 +1,885 @@
+//! Windows application host. Mirrors `macos.rs`; the Win32 chrome behind
+//! `Host` is pending (`windows/host.rs`).
+pub mod host;
+pub mod native_control;
+pub mod text;
+/// The `crate::native` surface the portable shell code uses.
+pub(crate) mod native {
+    pub use crate::host_model::*;
+    pub use super::host::Host;
+    pub use super::settings;
+}
+pub(crate) use host::pending;
+
+use crate::{integration, session, theme, view};
+use gpui::{prelude::*, *};
+use pm_design::{Accessibility, Scheme, Tokens};
+use std::{path::PathBuf, rc::Rc};
+
+pub fn run() -> anyhow::Result<()> {
+    run_with_device()
+}
+/// The Metal `device` parameter of the macOS entry points has no Windows
+/// equivalent (Direct3D lives inside `gpui_windows`); it is dropped, not
+/// replaced with a placeholder.
+pub fn run_with_device() -> anyhow::Result<()> {
+    launch(false, None, None, None, None)
+}
+/// Initializes native chrome with every window hidden.
+pub fn smoke() -> anyhow::Result<()> {
+    launch(true, None, None, None, None)
+}
+/// Launch using the app-owned panel/command implementation.
+pub fn run_integrated(factory: integration::Factory) -> anyhow::Result<()> {
+    launch(false, Some(factory), None, None, None)
+}
+/// Opens the editor windows. Whoever holds the gate calls it exactly once.
+pub type Finish = Rc<dyn Fn(&mut App)>;
+pub type Gate = Box<dyn FnOnce(Finish, &mut App)>;
+/// Files and `powermove://` links handed to the app, as absolute URL strings,
+/// in arrival order.
+pub type OpenUrls = Rc<dyn Fn(Vec<String>, &mut App)>;
+/// As `run_integrated`, with no editor window until `gate` calls its `Finish`.
+pub fn run_gated(
+    factory: integration::Factory,
+    gate: Gate,
+    open_urls: OpenUrls,
+    drop_directory: PathBuf,
+) -> anyhow::Result<()> {
+    launch(
+        false,
+        Some(factory),
+        Some(gate),
+        Some(open_urls),
+        Some(drop_directory),
+    )
+}
+fn launch(
+    smoke: bool,
+    factory: Option<integration::Factory>,
+    gate: Option<Gate>,
+    open_urls: Option<OpenUrls>,
+    drop_directory: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    if drop_directory.is_some() {
+        pending("drop_directory");
+    }
+    let theme_error = theme::load_from_env();
+    if let Some(e) = &theme_error {
+        eprintln!("{e}");
+    }
+    let platform = gpui_windows::WindowsPlatform::new(false)?;
+    let app = Application::with_platform(Rc::new(platform));
+    // A cold start delivers its documents before `run`'s callback: listen
+    // first, hand them over once the app exists.
+    let (urls_tx, urls_rx) = async_channel::unbounded::<Vec<String>>();
+    app.on_open_urls(move |urls| {
+        let _ = urls_tx.try_send(urls);
+    });
+    if !smoke {
+        app.on_reopen(move |cx| {
+            reopen_editor(cx);
+        });
+    }
+    app.with_accessibility_forced().run(move |cx| {
+        if let Some(open_urls) = open_urls {
+            cx.spawn(async move |cx| {
+                while let Ok(urls) = urls_rx.recv().await {
+                    cx.update(|cx| open_urls(urls, cx));
+                }
+            })
+            .detach();
+        }
+        if let Some(factory) = factory {
+            cx.set_global(integration::AppIntegration(factory));
+        }
+        if smoke {
+            open_editor_window(cx, false, None);
+        } else if let Some(gate) = gate {
+            gate(Rc::new(move |cx| restore_session(cx)), cx);
+        } else {
+            restore_session(cx);
+        }
+        if smoke {
+            cx.quit();
+        }
+    });
+    Ok(())
+}
+/// Development builds: an app that runs `run` so captures can grab real
+/// windows (`--capture` in `examples/win_shell.rs`).
+#[cfg(debug_assertions)]
+pub fn capture_app(run: impl FnOnce(&mut App) + 'static) {
+    let platform = gpui_windows::WindowsPlatform::new(false).expect("Windows platform");
+    Application::with_platform(Rc::new(platform)).run(move |cx| {
+        run(cx);
+    });
+}
+/// Whether the left mouse button is down now: whatever events reached this
+/// app, or the session's view of the button after a release that went astray.
+/// Development builds: a review's `press:` holds the button until its
+/// `release:`.
+pub(crate) static REVIEW_HELD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub fn left_button_held() -> bool {
+    if cfg!(debug_assertions) && REVIEW_HELD.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 }
+}
+/// Live Alt-key state: drags from outside the app arrive without GPUI
+/// modifier flags, as `NSEvent.modifierFlags` covers on macOS.
+pub fn platform_alt_held() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
+    unsafe { GetAsyncKeyState(VK_MENU.0 as i32) < 0 }
+}
+/// The scheme `tokens` should follow: `PM_NATIVE_APPEARANCE` first, then the
+/// Windows "Choose your mode" personalisation value (absent means dark, as
+/// the OS's own default).
+fn system_scheme() -> Scheme {
+    use windows_registry::CURRENT_USER;
+    CURRENT_USER
+        .open("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+        .and_then(|k| k.get_u32("AppsUseLightTheme"))
+        .ok()
+        .filter(|v| *v != 0)
+        .map_or(Scheme::Dark, |_| Scheme::Light)
+}
+pub fn tokens() -> Tokens {
+    let scheme = match std::env::var("PM_NATIVE_APPEARANCE").as_deref() {
+        Ok("light") => Scheme::Light,
+        Ok("dark") => Scheme::Dark,
+        _ => system_scheme(),
+    };
+    theme::tokens(scheme, settings())
+}
+/// The accessibility switches the shell follows. `PM_NATIVE_ACCESSIBILITY`
+/// forces any of them in development builds, as on macOS; reading the real
+/// Windows settings (High Contrast, "Show animations") is pending.
+pub fn settings() -> Accessibility {
+    let forced = if cfg!(debug_assertions) {
+        std::env::var("PM_NATIVE_ACCESSIBILITY").unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let on = |name: &str| forced.split(',').any(|f| f.trim() == name);
+    Accessibility {
+        reduce_transparency: on("reduce-transparency"),
+        increase_contrast: on("increase-contrast"),
+        reduce_motion: on("reduce-motion"),
+    }
+}
+/// Reopens the saved windows, every one, with the one that was in front in
+/// front again. With no session, one new window.
+fn restore_session(cx: &mut App) {
+    let mut front = None;
+    let path = view::session_path().filter(|p| p.exists());
+    let plan = path
+        .as_ref()
+        .and_then(|p| match session::Session::load(p) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("Window session could not be restored: {e}");
+                None
+            }
+        })
+        .map(|s| {
+            let plan = s.launch_plan(crate::tabs_mode(), keeps_windows());
+            front = s
+                .key
+                .filter(|k| plan.iter().any(|w| w.id == *k))
+                .or_else(|| plan.first().map(|w| w.id));
+            plan
+        })
+        .unwrap_or_default();
+    if let Some(path) = &path
+        && !plan.is_empty()
+    {
+        session::write(
+            path,
+            session::Change::Replace(session::Session {
+                version: 1,
+                windows: plan.clone(),
+                key: front,
+                complete: true,
+            }),
+        );
+    }
+    if plan.is_empty() {
+        open_editor_window(cx, true, None);
+        return;
+    }
+    if plan.len() > 1 {
+        crate::host_model::set_front_restoring(front);
+        crate::host_model::set_restore_arranging(true);
+    }
+    for state in session::front_first(plan, front) {
+        open_editor_window(cx, true, Some(state));
+    }
+    crate::host_model::set_restore_arranging(false);
+}
+/// `PM_NATIVE_RESTORE=one` brings back the front window alone.
+fn keeps_windows() -> bool {
+    std::env::var("PM_NATIVE_RESTORE").as_deref() != Ok("one")
+}
+/// No visible editor window remains (e.g. taskbar relaunch): reopen one.
+fn reopen_editor(cx: &mut App) {
+    let existing = cx
+        .windows()
+        .into_iter()
+        .find_map(|handle| handle.downcast::<view::Editor>());
+    if let Some(existing) = existing {
+        let _ = existing.update(cx, |_, window, _| window.activate());
+    } else {
+        open_editor(cx);
+    }
+}
+/// A new editor window, cascaded from the key one (File ▸ New Window).
+pub fn open_editor(cx: &mut App) {
+    open_editor_window(cx, true, None);
+}
+/// A new editor window; on Windows `leader` is honoured once tab groups
+/// exist (`join_tabs` is pending).
+pub fn open_editor_tab(cx: &mut App, _leader: u64) {
+    open_editor_window(cx, true, None);
+}
+fn next_window_id() -> u64 {
+    thread_local! { static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+    let saved = view::session_path()
+        .filter(|p| p.exists())
+        .and_then(|p| session::Session::load(&p).ok())
+        .map_or(1, |s| s.next_id());
+    NEXT.with(|n| {
+        let id = n.get().max(saved);
+        n.set(id + 1);
+        id
+    })
+}
+fn open_editor_window(cx: &mut App, visible: bool, restore: Option<session::WindowState>) {
+    let t = tokens();
+    let m = t.metrics;
+    let focus = visible && restore.is_none();
+    let result = cx.open_window(
+        WindowOptions::new()
+            .show(visible)
+            .focus(focus)
+            // System title bar for now; the GPUI-drawn toolbar/tab strip is
+            // the next phase.
+            .titlebar(Some(TitlebarOptions {
+                title: Some("Untitled".into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }))
+            .window_bounds(Some(WindowBounds::Windowed(Bounds::new(
+                point(px(m.toolbar), px(m.toolbar)),
+                size(px(m.window_width), px(m.window_height)),
+            )))),
+        move |window, cx| {
+            window.set_window_title("Untitled");
+            let (host, rx) = native::Host::install(window, t.clone());
+            let capture = std::env::var("PM_NATIVE_CAPTURE")
+                .ok()
+                .map(|p| (host.borrow().window.0, PathBuf::from(p)));
+            if !visible {
+                host.borrow().smoke_validate();
+            }
+            let window_id = if visible {
+                restore.as_ref().map_or_else(next_window_id, |s| s.id)
+            } else {
+                0
+            };
+            if let Some(s) = restore.as_ref().filter(|_| visible) {
+                host.borrow_mut().restored_project = Some((s.project.clone(), keeps_windows()));
+                host.borrow_mut().restored_front =
+                    crate::host_model::front_restoring() == Some(s.id);
+                host.borrow_mut().restored_pages = s.pages.clone();
+                host.borrow_mut().restored_name = s.name.clone();
+                if let Some(name) = &s.name {
+                    window.set_window_title(name);
+                }
+            }
+            if visible {
+                let h = host.borrow();
+                h.set_window_id(window_id);
+                match &restore {
+                    Some(s) => h.apply_frame(s.frame, s.fullscreen),
+                    None => {}
+                }
+            }
+            // A restored frame lands before GPUI hears of resizes: take the
+            // content size now, or the first frames lay out at the default
+            // size.
+            window.bounds_changed(cx);
+            let integration = cx
+                .try_global::<integration::AppIntegration>()
+                .map(|g| g.0.clone())
+                .map(|factory| factory(host.clone(), window, cx));
+            let integrated = integration.is_some();
+            let editor = cx.new(|cx| {
+                let mut editor = view::Editor::new(t, Some(host), cx);
+                if let Some(i) = &integration {
+                    i.observe(cx);
+                }
+                editor.integration = integration;
+                if let Some(state) = &restore {
+                    editor.restore(state);
+                } else {
+                    editor.window_id = window_id;
+                }
+                editor
+            });
+            editor.update(cx, |v, cx| {
+                cx.observe_window_appearance(window, |v, w, cx| v.follow_appearance(w, cx))
+                    .detach();
+                cx.observe_window_bounds(window, |v, _, cx| v.schedule_session(cx))
+                    .detach();
+                cx.observe_window_activation(window, |v, w, cx| {
+                    v.schedule_session(cx);
+                    if !w.is_window_active() {
+                        v.cancel_gesture(cx);
+                    }
+                })
+                .detach();
+                v.persist_session();
+            });
+            if !integrated {
+                let closing = editor.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    let _ = closing.update(cx, |v, _| v.forget_session());
+                    true
+                });
+            }
+            let weak = editor.downgrade();
+            let handle = window.window_handle();
+            cx.spawn(async move |cx| {
+                while let Ok(cmd) = rx.recv().await {
+                    let r = handle.update(cx, |_, window, cx| {
+                        weak.update(cx, |v, cx| v.command(cmd, window, cx))
+                    });
+                    if r.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            if visible {
+                review_open(editor.downgrade(), window.window_handle(), cx);
+            }
+            // `PM_NATIVE_CAPTURE=<png>`: settle a few seconds, copy the
+            // painted pixels (PrintWindow reaches DirectComposition), quit.
+            if let Some((hwnd, path)) = capture {
+                let delay = std::env::var("PM_NATIVE_CAPTURE_DELAY")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(4);
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(delay))
+                        .await;
+                    if let Err(e) = capture_window(hwnd, &path) {
+                        eprintln!("capture failed: {e:#}");
+                    }
+                    let _ = cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
+            editor
+        },
+    );
+    if let Err(e) = result {
+        eprintln!("Could not open editor: {e}");
+    }
+}
+/// Development builds only: `--open a,b` (`PM_NATIVE_REVIEW_OPEN`) runs those
+/// commands in the first editor window once it has settled.
+#[cfg(debug_assertions)]
+pub(crate) fn review_splitter(
+    action: &str,
+    x: f32,
+    y: f32,
+    offset: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    thread_local! { static ORIGIN: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) }; }
+    ORIGIN.with(|origin| {
+        if action == "press" {
+            origin.set(Some((x, y)));
+        }
+        if let Some((x, y)) = origin.get() {
+            review_pointer(&format!("{action}:{x}:{}", y + offset), window, cx);
+        }
+        if action == "release" {
+            origin.set(None);
+        }
+    });
+}
+/// Development builds: `pointer:x:y`, `click:x:y`, `dblclick:x:y` and
+/// `drag:x:y:x:y` (window points) as GPUI input; `press:x:y`, `move:x:y` and
+/// `release:x:y` split a drag. False for any other name.
+pub(crate) fn review_pointer(name: &str, window: &mut Window, cx: &mut App) -> bool {
+    let mut parts = name.split(':');
+    let kind = parts.next().unwrap_or_default();
+    if !matches!(
+        kind,
+        "pointer" | "click" | "dblclick" | "drag" | "press" | "move" | "release"
+    ) {
+        return false;
+    }
+    let at: Vec<f32> = parts.filter_map(|v| v.parse().ok()).collect();
+    if at.len() != if kind == "drag" { 4 } else { 2 } {
+        return false;
+    }
+    let position = gpui::point(gpui::px(at[0]), gpui::px(at[1]));
+    let modifiers = gpui::Modifiers::default();
+    let moved = |position, held: bool| {
+        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+            position,
+            pressed_button: held.then_some(gpui::MouseButton::Left),
+            modifiers,
+        })
+    };
+    let down = |position, click_count| {
+        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            modifiers,
+            click_count,
+            first_mouse: false,
+        })
+    };
+    let up = |position, click_count| {
+        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            modifiers,
+            click_count,
+        })
+    };
+    match kind {
+        "press" => {
+            REVIEW_HELD.store(true, std::sync::atomic::Ordering::Relaxed);
+            window.dispatch_event(moved(position, false), cx);
+            window.dispatch_event(down(position, 1), cx);
+            return true;
+        }
+        "move" => {
+            window.dispatch_event(moved(position, true), cx);
+            return true;
+        }
+        "release" => {
+            REVIEW_HELD.store(false, std::sync::atomic::Ordering::Relaxed);
+            window.dispatch_event(moved(position, true), cx);
+            window.dispatch_event(up(position, 1), cx);
+            return true;
+        }
+        _ => {}
+    }
+    window.dispatch_event(moved(position, false), cx);
+    match kind {
+        "drag" => {
+            let to = gpui::point(gpui::px(at[2]), gpui::px(at[3]));
+            window.dispatch_event(down(position, 1), cx);
+            for step in 1..=8 {
+                let along = position + (to - position) * (step as f32 / 8.);
+                window.dispatch_event(moved(along, true), cx);
+            }
+            window.dispatch_event(up(to, 1), cx);
+        }
+        "click" | "dblclick" => {
+            for click_count in 1..=if kind == "click" { 1 } else { 2 } {
+                window.dispatch_event(down(position, click_count), cx);
+                window.dispatch_event(up(position, click_count), cx);
+            }
+        }
+        _ => {}
+    }
+    true
+}
+fn review_open(editor: WeakEntity<view::Editor>, handle: AnyWindowHandle, cx: &mut App) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let Some(names) = std::env::var("PM_NATIVE_REVIEW_OPEN")
+        .ok()
+        .filter(|_| cfg!(debug_assertions))
+    else {
+        return;
+    };
+    ONCE.call_once(|| {
+        cx.spawn(async move |cx| {
+            // Wait for the project and built-ins to load, then space the commands out.
+            let mut wait = 8;
+            for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(wait))
+                    .await;
+                wait = 3;
+                if handle
+                    .update(cx, |_, window, cx| review_pointer(name, window, cx))
+                    .unwrap_or(false)
+                {
+                    wait = 1;
+                    continue;
+                }
+                let cmd = native::Command {
+                    name: name.into(),
+                    args: Vec::new(),
+                    token: None,
+                };
+                let _ = handle.update(cx, |_, window, cx| {
+                    editor.update(cx, |v, cx| v.command(cmd, window, cx))
+                });
+                if name.starts_with("reviewSplitter:") {
+                    wait = 1;
+                }
+            }
+        })
+        .detach();
+    });
+}
+struct Settings {
+    motion: crate::motion::Motion<u64>,
+    tokens: Tokens,
+    selected: usize,
+    focus: FocusHandle,
+}
+const SECTIONS: [&str; 5] = [
+    "Project",
+    "General",
+    "Accounts",
+    "Transcription",
+    "Extensions",
+];
+impl Settings {
+    fn motion(&mut self) -> &mut crate::motion::Motion<u64> {
+        &mut self.motion
+    }
+}
+impl Render for Settings {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.motion.frame(window);
+        let t = self.tokens.clone();
+        let kit = crate::kit::Kit::new(&t, &self.motion, Self::motion, window, cx);
+        let mut sidebar = kit.utility_sidebar();
+        for (i, section) in SECTIONS.iter().enumerate() {
+            let symbol = [
+                "folder",
+                "gearshape",
+                "person.crop.circle",
+                "waveform",
+                "puzzlepiece.extension",
+            ][i];
+            sidebar = sidebar.child(
+                kit.nav_row(
+                    format!("settings-{i}"),
+                    symbol,
+                    (*section).into(),
+                    None,
+                    i == self.selected,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.selected = i;
+                    cx.notify();
+                })),
+            );
+        }
+        // This fallback is reachable when the shell has no Controller integration.
+        let body = div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(kit.empty_state(
+                "gearshape",
+                SECTIONS[self.selected],
+                "Open a project to change its settings.",
+            ));
+        kit.utility_window(
+            "Settings",
+            Some(sidebar.into_any_element()),
+            vec![],
+            body.into_any_element(),
+            vec![],
+        )
+        .track_focus(&self.focus)
+        .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+            match e.keystroke.key.as_str() {
+                "up" => v.selected = v.selected.saturating_sub(1),
+                "down" => v.selected = (v.selected + 1).min(SECTIONS.len() - 1),
+                "home" => v.selected = 0,
+                "end" => v.selected = SECTIONS.len() - 1,
+                "escape" => w.remove_window(),
+                _ => {}
+            }
+            cx.notify();
+        }))
+    }
+}
+pub(crate) fn open_settings(cx: &mut App) {
+    let existing = cx
+        .windows()
+        .into_iter()
+        .find(|w| w.downcast::<Settings>().is_some());
+    if let Some(w) = existing {
+        let _ = w.update(cx, |_, w, _| w.activate());
+        return;
+    }
+    let t = tokens();
+    let m = t.metrics;
+    let _ = cx.open_window(
+        WindowOptions::new()
+            .titlebar(Some(TitlebarOptions {
+                title: Some("Settings".into()),
+                ..Default::default()
+            }))
+            .window_bounds(Some(WindowBounds::Windowed(Bounds::new(
+                point(px(m.toolbar), px(m.toolbar)),
+                size(px(m.settings_width), px(m.settings_height)),
+            )))),
+        |w, cx| {
+            let entity = cx.new(|cx| Settings {
+                motion: crate::motion::Motion::default(),
+                tokens: t,
+                selected: 0,
+                focus: cx.focus_handle(),
+            });
+            let f = entity.read(cx).focus.clone();
+            w.focus(&f, cx);
+            entity
+        },
+    );
+}
+
+/// Window keys the agent's menus attach to (window + its parent chain).
+/// Windows: just the window's own HWND for now.
+pub fn agent_menu_windows(window: &host::NativeWindow) -> Vec<usize> {
+    vec![window.0.0 as usize]
+}
+
+/// Lay a popover's chrome (shadow, vibrancy) on a GPUI window; pending.
+pub fn popover_frame(_w: &gpui::Window, _t: &pm_design::Tokens) {
+    host::pending("popover frame");
+}
+
+// ---------------------------------------------------------------------------
+// Shell services the app calls on either OS. Each reports `pending` once and
+// returns the neutral answer until the Win32 chrome behind it is built.
+// ---------------------------------------------------------------------------
+
+/// Finish an in-flight field edit before a state read; pending.
+pub fn flush_typing() {
+    host::pending("flush typing");
+}
+/// Activate a menu item by its command name; pending.
+pub fn send_menu_command(_name: &str) {
+    host::pending("menu command");
+}
+/// Lay a window's backdrop material; pending.
+pub fn window_backdrop(_w: &gpui::Window, _t: &pm_design::Tokens) {
+    host::pending("window backdrop");
+}
+/// Resize a window keeping its top edge; pending.
+pub fn resize_from_top(_w: &gpui::Window, _height: f32, _tallest: f32, _cx: &mut gpui::App) {
+    host::pending("resize from top");
+}
+/// Whether new windows prefer tabs; no tab groups yet.
+pub fn apply_tabs_mode(_tabs: bool) {
+    host::pending("tabs mode");
+}
+/// Show `window` in its tab group; pending.
+pub fn show_in_tab_group(_window: &host::NativeWindow) {
+    host::pending("tab group");
+}
+/// Ask `window` to close (WM_CLOSE through the normal path).
+pub fn request_close(window: &host::NativeWindow) {
+    use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    unsafe {
+        let _ = PostMessageW(Some(window.0), WM_CLOSE, WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+    }
+}
+/// The front window's id, if any.
+pub fn front_window_id() -> Option<u64> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let front = unsafe { GetForegroundWindow() };
+    (!front.0.is_null()).then(|| front.0 as u64)
+}
+/// Every live window id; the window-id table is pending.
+pub fn live_window_ids() -> Vec<u64> {
+    Vec::new()
+}
+/// Whether `window` is on screen.
+pub fn window_shown(window: &host::NativeWindow) -> bool {
+    window.isVisible() && !window.isMiniaturized()
+}
+/// The contributed extension menu sections; pending.
+pub fn set_extension_menus(_sections: &[crate::host_model::ExtensionMenuSection]) {
+    host::pending("extension menus");
+}
+/// A callback run before the app quits; pending.
+pub fn set_quit_hook(_hook: impl Fn() + 'static) {
+    host::pending("quit hook");
+}
+/// The `(window, sheet)` blocking a quit, if any; none yet.
+pub fn quit_blocker_window() -> Option<(host::NativeWindow, host::NativeWindow)> {
+    None
+}
+/// Order `window` in front of the app's other windows.
+pub fn bring_forward(window: &host::NativeWindow) {
+    window.makeKeyAndOrderFront(None);
+}
+/// The system accent colour as RGB; from DWM colorization.
+pub fn system_accent(_scheme: pm_design::Scheme) -> Option<u32> {
+    use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
+    let mut color = 0u32;
+    let mut opaque = windows::core::BOOL::default();
+    unsafe { DwmGetColorizationColor(&mut color, &mut opaque) }.ok()?;
+    Some(color & 0x00FF_FFFF)
+}
+/// A persisted viewer toggle (View-menu checkmark); defaults until stored.
+pub fn viewer_preference(_key: &str, default: bool) -> bool {
+    default
+}
+/// Persist a viewer toggle; pending.
+pub fn set_viewer_preference(_key: &str, _value: bool) {
+    host::pending("viewer preference");
+}
+/// Tag a window for the editor's tab group; pending.
+pub fn editor_window_tabbing(_window: &host::NativeWindow) {}
+/// Refresh a menu section's checkmarks; pending.
+pub fn check_view3d(_on: &dyn Fn(&str, &str) -> bool) {}
+/// Retitle the Undo/Redo items; pending.
+pub fn history_titles(_undo: Option<&str>, _redo: Option<&str>) {}
+/// Check whether a palette field is mid-edit; pending.
+pub fn check_palette_typing() {
+    host::pending("palette typing");
+}
+/// Snapshot the agent's picker area for an attachment; pending.
+pub fn capture_agent_picker(
+    _t: &pm_design::Tokens,
+    _input: &serde_json::Value,
+    _owner: crate::layout::Rect,
+    _anchor: crate::layout::Rect,
+    _query: &str,
+) -> Option<(Vec<u8>, crate::layout::Rect, Vec<String>)> {
+    host::pending("agent picker capture");
+    None
+}
+/// An `rrggbb` colour as linear-ish components; placeholder shape for callers.
+pub fn native_color(rgb: u32) -> [f64; 4] {
+    [
+        ((rgb >> 16) & 255) as f64 / 255.,
+        ((rgb >> 8) & 255) as f64 / 255.,
+        (rgb & 255) as f64 / 255.,
+        1.,
+    ]
+}
+/// The viewer's window rect and canvas crop; pending (raster host).
+pub fn viewer_window(
+    _slot: [f64; 2],
+    _canvas: [f64; 2],
+    _scale: f64,
+    _pan: [f64; 2],
+) -> ([f64; 4], Option<[u32; 4]>) {
+    ([0.; 4], None)
+}
+/// The viewer's native layer placement; pending (raster host).
+pub mod viewer_slot {}
+
+/// A screen-region pick over a window (crosshair UI is pending).
+pub mod region_pick {
+    use super::host::NativeWindow;
+    /// `None` until a region is picked; `Some` is `(x, y, w, h)` screen points.
+    pub type Picked = Option<(f64, f64, f64, f64)>;
+    /// Cancel a pick over `window`; whether one was running.
+    pub fn cancel_over(_window: &NativeWindow) -> bool {
+        false
+    }
+    /// Begin a pick over `window`; immediately yields `None` for now.
+    pub fn pick(_window: &NativeWindow) -> async_channel::Receiver<Picked> {
+        super::host::pending("region pick");
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = tx.try_send(None);
+        rx
+    }
+}
+
+/// Copies the window's painted pixels into `path` using PrintWindow with
+/// PW_RENDERFULLCONTENT, which reaches DirectComposition-hosted content.
+fn capture_window(
+    hwnd: windows::Win32::Foundation::HWND,
+    path: &std::path::Path,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
+        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
+        ReleaseDC, SRCCOPY, SelectObject,
+    };
+    use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(0x2);
+    unsafe {
+        let mut rect = std::mem::zeroed();
+        GetWindowRect(hwnd, &mut rect)?;
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        anyhow::ensure!(width > 0 && height > 0, "window has empty bounds");
+
+        let screen_dc = GetDC(Some(hwnd));
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
+        let previous = SelectObject(mem_dc, bitmap.into());
+        let printed = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT).as_bool();
+        if !printed {
+            BitBlt(
+                mem_dc,
+                0,
+                0,
+                width,
+                height,
+                Some(screen_dc),
+                0,
+                0,
+                SRCCOPY,
+            )
+            .ok()
+            .context("BitBlt fallback failed")?;
+        }
+
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut bgra = vec![0u8; (width * height * 4) as usize];
+        GetDIBits(
+            mem_dc,
+            bitmap,
+            0,
+            height as u32,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        SelectObject(mem_dc, previous);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(Some(hwnd), screen_dc);
+
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2); // BGRA -> RGBA
+            px[3] = 255;
+        }
+        image::RgbaImage::from_raw(width as u32, height as u32, bgra)
+            .context("capture buffer size mismatch")?
+            .save(path)?;
+    }
+    Ok(())
+}

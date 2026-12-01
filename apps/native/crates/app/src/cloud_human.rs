@@ -118,12 +118,14 @@ impl Clearances {
         let temp = file.with_extension(format!("{}.tmp", std::process::id()));
         let written = {
             use std::io::Write as _;
-            use std::os::unix::fs::OpenOptionsExt as _;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            options
                 .open(&temp)
                 .and_then(|mut f| f.write_all(body.to_string().as_bytes()))
         };

@@ -19,7 +19,7 @@ pub mod input;
 pub mod drag;
 pub mod agent_menu;
 pub mod area;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub mod brand;
 pub mod control_plane;
 pub use control_plane::{
@@ -29,29 +29,46 @@ pub use control_plane::{
 };
 pub mod interface_mod;
 pub use interface_mod::{ChromeOverrides, INTERFACE_MOD_VERSION, PersistedInterfaceMod};
-#[cfg(target_os = "macos")]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub mod ease;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub mod grade;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub mod integration;
 pub mod keyboard;
 pub mod keymap;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub mod kit;
 pub mod layout;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+#[path = "windows/mod.rs"]
+mod win;
+#[cfg(windows)]
+pub(crate) use win::native;
+#[cfg(windows)]
+pub use win::host::{NativeWindow, pending};
+#[cfg(windows)]
+pub use win::platform_alt_held;
+#[cfg(windows)]
+pub use win::native_control;
+#[cfg(windows)]
+pub use win::text;
+#[cfg(windows)]
+pub(crate) use win as platform;
+#[cfg(target_os = "macos")]
+pub(crate) use macos as platform;
 /// The tokens that do not change with the appearance (sizes, text steps,
 /// ink steps, fixed art colours): readable on any thread, without AppKit.
 pub fn scale() -> &'static pm_design::Tokens {
     static SCALE: std::sync::OnceLock<pm_design::Tokens> = std::sync::OnceLock::new();
     SCALE.get_or_init(|| pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()))
 }
+pub mod host_model;
 pub mod menu;
 pub mod menu_input;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub mod motion;
 pub mod pill;
 #[cfg(target_os = "macos")]
@@ -63,16 +80,19 @@ pub mod native_control;
 pub mod native_symbol;
 #[cfg(target_os = "macos")]
 pub mod glass_bar;
-#[cfg(target_os = "macos")]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub mod scopes;
 pub mod session;
 #[cfg(target_os = "macos")]
 pub mod region_pick;
 #[cfg(target_os = "macos")]
 pub mod window_capture;
-pub mod settings_window;
 #[cfg(target_os = "macos")]
+pub mod settings_window;
+#[cfg(windows)]
+#[path = "windows/settings_window.rs"]
+pub mod settings_window;
+#[cfg(any(target_os = "macos", windows))]
 pub mod icons;
 pub mod symbol;
 pub mod telemetry;
@@ -82,34 +102,61 @@ pub mod theme;
 pub mod transient;
 pub mod ui_ink;
 pub mod typing;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub mod view;
 pub mod welcome;
 #[cfg(target_os = "macos")]
 pub mod welcome_view;
+#[cfg(windows)]
+#[path = "windows/welcome_view.rs"]
+pub mod welcome_view;
 pub mod workspace;
 #[cfg(target_os = "macos")]
 pub use macos::open_editor_tab;
-pub use native::{
-    composer_passes, front_restoring, restore_arranging, set_front_restoring, window_shown,
-};
+#[cfg(windows)]
+pub use win::open_editor_tab;
+pub use host_model::{front_restoring, restore_arranging, set_front_restoring};
+#[cfg(target_os = "macos")]
+pub use native::{composer_passes, window_shown};
 #[cfg(target_os = "macos")]
 pub use native::agent_chooser::Spec as ChooserSpec;
+#[cfg(windows)]
+pub use host_model::Spec as ChooserSpec;
+#[cfg(windows)]
+pub use win::{
+    agent_menu_windows, apply_tabs_mode, bring_forward, capture_agent_picker,
+    check_palette_typing, check_view3d, editor_window_tabbing, flush_typing,
+    front_window_id, history_titles, live_window_ids, native_color, popover_frame,
+    quit_blocker_window, region_pick, request_close, resize_from_top,
+    send_menu_command, set_extension_menus, set_quit_hook, set_viewer_preference,
+    show_in_tab_group, system_accent, viewer_preference, viewer_slot,
+    viewer_window, window_backdrop, window_shown,
+};
 #[cfg(target_os = "macos")]
 pub use native::{
     ExtensionAddMenuItem, ExtensionMenuItem, ExtensionMenuSection, ExtensionToolbarItem,
     ExtensionToolbarMod, bring_forward, install_menus, on_menus_installed,
     quit_blocker_window, set_extension_menus, set_quit_hook, show_in_tab_group,
 };
+#[cfg(target_os = "macos")]
 pub(crate) use macos::open_settings;
+#[cfg(windows)]
+pub(crate) use win::open_settings;
 #[cfg(target_os = "macos")]
 pub use macos::{
     Finish, Gate, OpenUrls, left_button_held, open_editor, run, run_gated, run_integrated,
     set_synthetic_button_held,
     run_with_device, smoke, tokens,
 };
-#[cfg(debug_assertions)]
+#[cfg(windows)]
+pub use win::{
+    Finish, Gate, OpenUrls, left_button_held, open_editor, run, run_gated, run_integrated,
+    run_with_device, smoke, tokens,
+};
+#[cfg(all(target_os = "macos", debug_assertions))]
 pub use macos::capture_app;
+#[cfg(all(windows, debug_assertions))]
+pub use win::capture_app;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use native::{ToolbarControlProbe, ToolsGeometry, probe_toolbar_with_controls, tools_geometry, probe_toolbar_source};
@@ -123,8 +170,29 @@ pub use native::{
     zoom_limit,
 };
 
+#[cfg(windows)]
+pub use win::native::{
+    ADD, ADD_3D, AgentStatus, Command, ExportActivity, ExtensionAddMenuItem,
+    ExtensionMenuItem, ExtensionMenuSection, ExtensionToolbarItem, ExtensionToolbarMod,
+    FlowchartRow, Host, MenuEntry, SHAPES, TaskStatus, document_subtitle,
+    opens_in_place, project_menu_entries, zoom_limit,
+};
 #[cfg(all(test, target_os = "macos"))]
 mod utility_capture_tests;
+
+/// Runs `f` inside an autoreleasepool on macOS; a plain call on Windows (the
+/// pool argument it hands `f` is unit there).
+#[cfg(target_os = "macos")]
+pub(crate) fn autoreleasepool<R>(f: impl FnOnce(()) -> R) -> R {
+    objc2::rc::autoreleasepool(|_| f(()))
+}
+/// Runs `f` inside an autoreleasepool on macOS; a plain call on Windows (the
+/// pool argument it hands `f` is unit there).
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn autoreleasepool<R>(f: impl FnOnce(()) -> R) -> R {
+    f(())
+}
 
 // Keep pure model and headless dock regressions available under `cargo test --lib`.
 // The standalone native-window harnesses are intentionally separate.

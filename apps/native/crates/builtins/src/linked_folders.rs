@@ -1019,3 +1019,37 @@ pub fn dirty_dirs(root: &Path, events: &[(PathBuf, u32)]) -> Option<BTreeSet<Pat
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(windows)]
+pub mod watch {
+    //! Directory watching is pending on Windows (`ReadDirectoryChangesW`):
+    //! a `Watch` registers nothing and never fires; linked-folder syncs
+    //! still run on the poll path.
+    use std::path::PathBuf;
+
+    /// The event's subtree must be read again (events were coalesced or dropped).
+    pub const MUST_SCAN: u32 = 0x1 | 0x2 | 0x4;
+    /// The watched folder itself moved or went.
+    pub const ROOT_CHANGED: u32 = 0x20;
+
+    /// One change: the path and its flags.
+    pub type Event = (PathBuf, u32);
+
+    /// Watches folders until dropped. On Windows it never delivers events.
+    pub struct Watch {
+        _private: (),
+    }
+    unsafe impl Send for Watch {}
+
+    impl Watch {
+        pub fn new(
+            _paths: &[PathBuf],
+            _latency: f64,
+            _sink: impl Fn(Vec<Event>) + Send + 'static,
+        ) -> Option<Self> {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("windows-port: pending linked folder watch"));
+            None
+        }
+    }
+}

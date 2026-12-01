@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 //! A 3D layer among 2D layers composites in stack order over a clear
 //! background: a cube added with Layer ▸ Add 3D Layer into a composition that
 //! has 2D layers leaves the layer below it and the layer above it visible (no

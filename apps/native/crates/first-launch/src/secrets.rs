@@ -294,6 +294,22 @@ mod mac {
 #[cfg(not(target_os = "macos"))]
 pub struct MacKeychain;
 #[cfg(not(target_os = "macos"))]
+impl MacKeychain {
+    /// No legacy item exists off macOS; same shape as the macOS API.
+    pub fn with_legacy_reader(
+        _reader: impl FnMut() -> Result<Zeroizing<Vec<u8>>> + Send + 'static,
+    ) -> Self {
+        Self
+    }
+    /// Host calls only after consent, on the main thread with the window key.
+    pub fn read_on_main_thread() -> Result<Zeroizing<Vec<u8>>> {
+        anyhow::bail!("macOS Keychain required")
+    }
+    pub fn after_user_consent() -> Self {
+        Self
+    }
+}
+#[cfg(not(target_os = "macos"))]
 impl SecretAccess for MacKeychain {
     fn legacy_password(&mut self) -> Result<Zeroizing<Vec<u8>>> {
         anyhow::bail!("macOS Keychain required")

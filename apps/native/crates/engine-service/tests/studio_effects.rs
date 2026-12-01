@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 //! Effects that read their layer's bounds (`u_layerUV`) on 3D layers: a
 //! scene made with Layer ▸ Add 3D Layer ▸ Cube (Floor, Key, World, Cube),
 //! plus a camera and a point light, exports what the viewer shows. A 3D

@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 //! Headless Metal integration. No AppKit window, screenshot or display capture.
 #![cfg(feature = "kernel")]
 use pm_engine_service::{Headless, Scene, studio};

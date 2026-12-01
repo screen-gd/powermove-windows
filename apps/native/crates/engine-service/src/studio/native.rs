@@ -1490,7 +1490,7 @@ fn imported_material(m: &pm_scene3d::render::gltf::Material) -> Material {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod immutable_mesh_cache_tests {
     use super::*;
     #[test]

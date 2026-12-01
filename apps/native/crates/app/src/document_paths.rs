@@ -9,13 +9,25 @@ pub fn project_directory(home: &Path, last: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|| home.join("Movies/Powermove"))
 }
 fn writable_directory(path: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-
-    path.is_dir()
-        && std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| {
+    if !path.is_dir() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        return std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| {
             // The C string stays alive through the POSIX access check.
             unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
-        })
+        });
+    }
+    #[cfg(windows)]
+    {
+        // Write a probe file: the only portable "is it writable" check.
+        let probe = path.join(format!(".pm-write-{}", std::process::id()));
+        return std::fs::File::create(&probe)
+            .and_then(|_| std::fs::remove_file(&probe))
+            .is_ok();
+    }
 }
 
 pub fn export_directory(

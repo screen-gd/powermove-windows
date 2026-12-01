@@ -2,8 +2,11 @@
 //! token colour) into a bitmap at the window's backing scale; the bitmap is
 //! cached per name, size, weight, colour and scale.
 use gpui::{prelude::*, *};
+#[cfg(target_os = "macos")]
 use objc2::AnyThread;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::*;
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
@@ -93,6 +96,25 @@ fn draw(
         let buffer = image::RgbaImage::from_raw(side, side, pixels)?;
         return Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])));
     }
+    #[cfg(target_os = "macos")]
+    return draw_system_symbol(name, points, weight, color, scale);
+    #[cfg(not(target_os = "macos"))]
+    {
+        // No SF Symbols runtime on Windows: only vendored glyphs render.
+        let _ = weight;
+        None
+    }
+}
+
+/// The system SF Symbol, drawn by AppKit on a tinted square.
+#[cfg(target_os = "macos")]
+fn draw_system_symbol(
+    name: &str,
+    points: f32,
+    weight: Weight,
+    color: u32,
+    scale: f32,
+) -> Option<Arc<RenderImage>> {
     let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str(name),
         None,
@@ -167,6 +189,7 @@ fn draw(
     }
     let buffer = image::RgbaImage::from_raw(side as u32, side as u32, pixels)?;
     Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
+    
 }
 
 /// An SF Symbol element `points` square, tinted `color`. Draws nothing (but

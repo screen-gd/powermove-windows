@@ -408,7 +408,7 @@ pub struct StoreWindow {
     just_published: Option<String>,
     owner_forks: Option<Load<Vec<Listing>>>,
     fork_changes: Option<(String, Load<Vec<SourceChange>>)>,
-    owner: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+    owner: Option<crate::platform::Native>,
     /// The extension or repository an install, update or uninstall is running for.
     pub busy: Option<String>,
     pub message: Option<String>,

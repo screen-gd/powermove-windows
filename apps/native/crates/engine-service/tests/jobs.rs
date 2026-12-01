@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 use pm_engine_service::{MediaCatalog, jobs::*};
 use pm_protocol::{
     color::{OutputColor, Precision},

@@ -162,8 +162,14 @@ fn resolve(item: &MediaEntry, asset: Option<&pm_model::Node>, objects: &Path) ->
     {
         // Recency for eviction; a failure only makes it evicted sooner. A link
         // shares its inode with an immutable original, which stays untouched.
-        use std::os::unix::fs::MetadataExt;
-        if found.nlink() == 1
+        #[cfg(target_os = "macos")]
+        let single_link = {
+            use std::os::unix::fs::MetadataExt;
+            found.nlink() == 1
+        };
+        #[cfg(windows)]
+        let single_link = true;
+        if single_link
             && let Ok(file) = fs::File::options().append(true).open(&object)
         {
             let _ = file.set_modified(std::time::SystemTime::now());

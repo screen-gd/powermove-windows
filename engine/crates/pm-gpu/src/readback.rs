@@ -895,4 +895,48 @@ mod tests {
         assert_eq!(f32_to_half(1.0 + 1.0 / 2048.0), 0x3c00);
         assert_eq!(f32_to_half(1.0 + 3.0 / 2048.0), 0x3c02);
     }
+
+    // Windows-port milestone (c) deliverable: what a full-frame CPU readback
+    // costs at 1920x1080 in the viewer's format (RGBA16F, ~16.6 MB/frame).
+    // Not a regression test -- it reports timings.
+    #[test]
+    fn readback_1080p_cost() {
+        let gpu = crate::Gpu::new("readback 1080p cost").unwrap();
+        eprintln!("adapter: {:?} {:?}", gpu.info.name, gpu.info.backend);
+        let texture = source(&gpu.device, wgpu::TextureFormat::Rgba16Float, 1920, 1080);
+        let bytes = vec![0x3cu8; 1920 * 1080 * 8];
+        upload(&gpu.queue, &texture, &bytes);
+        // Warm-up: first submission pays pipeline/pool setup.
+        let _ = read_f32(&gpu.device, &gpu.queue, &texture).unwrap();
+        let mut times = Vec::new();
+        for _ in 0..15 {
+            let start = std::time::Instant::now();
+            let _ = read_f32(&gpu.device, &gpu.queue, &texture).unwrap();
+            times.push(start.elapsed());
+        }
+        times.sort();
+        eprintln!(
+            "readback 1920x1080 RGBA16F -> f32 x15: min {:?} median {:?} max {:?}",
+            times[0],
+            times[times.len() / 2],
+            times[times.len() - 1]
+        );
+        // Reusing one staging buffer (the steady-state presentation path)
+        // skips the per-frame buffer allocation.
+        let mut ring = Readback::default();
+        let _ = ring.read_f32(&gpu.device, &gpu.queue, &texture).unwrap();
+        let mut times = Vec::new();
+        for _ in 0..15 {
+            let start = std::time::Instant::now();
+            let _ = ring.read_f32(&gpu.device, &gpu.queue, &texture).unwrap();
+            times.push(start.elapsed());
+        }
+        times.sort();
+        eprintln!(
+            "readback 1920x1080 RGBA16F -> f32, reused staging x15: min {:?} median {:?} max {:?}",
+            times[0],
+            times[times.len() / 2],
+            times[times.len() - 1]
+        );
+    }
 }

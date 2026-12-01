@@ -191,6 +191,9 @@ fn pm_camera_log_decode(c: f32, curve: u32) -> f32 {{
             return c * {logc4_s:?} + {logc4_t:?};
         }}
     }}
+    // FXC (DX12) cannot prove the switch above is exhaustive; keep a tail
+    // return so the generated HLSL compiles.
+    return c;
 }}
 
 fn pm_camera_log_decode3(c: vec3<f32>, curve: u32) -> vec3<f32> {{

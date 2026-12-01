@@ -12,6 +12,10 @@ pub use remote_dom::*;
 pub use transport::*;
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(windows)]
+mod win;
+#[cfg(windows)]
+pub use win::*;
 #[cfg(target_os = "macos")]
 pub use mac::{
     MacDomHost, PanelSnapshotCache, SheetCall, SheetGate, StoreDataStores, set_sheet_gate,

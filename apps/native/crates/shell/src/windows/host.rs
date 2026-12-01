@@ -1,0 +1,718 @@
+//! Windows `Host`: the per-window bridge the GPUI editor talks to, mirroring
+//! the AppKit `native::Host`. The Win32 chrome (toolbar, tab strip, menus,
+//! sheets, native panels) is not built yet; methods that need it call
+//! [`pending`], which logs `windows-port: pending <name>` once per name.
+use crate::host_model::{
+    Command, ExportActivity, MenuEntry, MenuState, NativePanelGeometry, TaskStatus,
+};
+use pm_design::Tokens;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::Rc;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    IsZoomed, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
+};
+
+/// Logs `windows-port: pending <name>` once per name: the gaps stay visible
+/// until the Win32 chrome behind each lands.
+pub fn pending(name: &'static str) {
+    thread_local! {
+        static SEEN: RefCell<HashSet<&'static str>> = RefCell::new(HashSet::new());
+    }
+    if SEEN.with(|s| s.borrow_mut().insert(name)) {
+        eprintln!("windows-port: pending {name}");
+    }
+}
+
+/// The window's HWND, standing in for macOS's `Retained<NSWindow>` so callers
+/// can hand `host.window` to platform helpers on either OS.
+#[derive(Clone, Copy)]
+pub struct NativeWindow(pub HWND);
+
+/// Converts a physical `RECT` to the logical (point) frame the session stores,
+/// as `Host::frame` reports on macOS (positions are platform-scaled).
+pub struct Host {
+    hwnd: HWND,
+    /// Same role as macOS's `Host.window`: the native handle callers pass to
+    /// windows/dialog helpers.
+    pub window: NativeWindow,
+    /// Logical points per physical pixel (the window's DPI scale).
+    scale: f64,
+    sender: async_channel::Sender<Command>,
+    window_id: Cell<u64>,
+    /// Document title and state line (`set_document_metadata`).
+    document: RefCell<(String, String)>,
+    /// The pages open in the strip (Settings, the Store): id and title, and
+    /// the one showing over the project, if any.
+    pages: RefCell<(Vec<(String, String)>, Option<usize>)>,
+    pub tokens: Tokens,
+    pub viewer_rect: Rc<Cell<Option<crate::layout::Rect>>>,
+    /// Studio 3D views: 1, 2 or 4 panes.
+    pub viewer_split: Cell<u8>,
+    pub viewer_tiles: Rc<RefCell<Vec<crate::layout::Rect>>>,
+    /// Whether the viewer slot's bottom corners are its panel's.
+    pub viewer_corners: Cell<[bool; 2]>,
+    pub splitter_focus: bool,
+    pub keyboard_control_focus: Cell<bool>,
+    pub extension_toolbar_context: Cell<bool>,
+    pub canvas_focus: Cell<bool>,
+    /// The project this window showed when the app last ran.
+    pub restored_project: Option<(String, bool)>,
+    /// This window was in front when the app last ran.
+    pub restored_front: bool,
+    /// The pages open in this window's strip at the last quit.
+    pub restored_pages: Vec<String>,
+    /// The restored project's name as the window last showed it.
+    pub restored_name: Option<String>,
+    /// The crop the viewer's raster shows of the composition (macOS layer
+    /// staging writes it; Windows keeps the flag for parity).
+    pub viewer_crop: Rc<Cell<Option<[u32; 4]>>>,
+    /// The GPUI content view stand-in (an `NSView *` on macOS, a raw handle
+    /// value on Windows) native panels install under.
+    pub gpui: isize,
+    /// Studio panes flying out/in while the layout animates.
+    pub studio_flying: Rc<Cell<bool>>,
+    /// Extension-contributed palette/menu choices.
+    pub contributed_choices: Vec<crate::transient::Choice>,
+    /// Native panels (extension pages) shown through the window.
+    pub native_panels: Rc<RefCell<Vec<(String, crate::layout::Rect)>>>,
+    /// Their clip rects, same order.
+    pub native_panel_clips: Rc<RefCell<Vec<(String, crate::layout::Rect)>>>,
+    /// Their fade progress (open/close), same order.
+    pub native_panel_fades: Rc<RefCell<Vec<(String, [f64; 2])>>>,
+    /// Page-contributed native styling, applied per theme.
+    pub native_style: Option<Rc<dyn Fn(&Tokens)>>,
+    /// Whether a hosted page still settles (a sheet, an upload).
+    pub native_pending: Option<Rc<dyn Fn() -> bool>>,
+    /// Presents hosted-page geometry at (w, h); whether it kept the region.
+    pub native_present: Option<Rc<dyn Fn(f64, f64) -> bool>>,
+    /// Accessibility stand-ins for hosted pages (window handles on Windows).
+    pub native_accessibility: Vec<isize>,
+    /// The viewer's latest presented frame as a GPUI image: on Windows phase
+    /// 1 the engine hands frames to the app as CPU pictures
+    /// (`PresentedFrame`), which the shell view paints in the viewer hole.
+    pub presented_frame: RefCell<Option<std::sync::Arc<gpui::RenderImage>>>,
+}
+
+impl Host {
+    pub fn install(
+        w: &gpui::Window,
+        t: Tokens,
+    ) -> (Rc<RefCell<Self>>, async_channel::Receiver<Command>) {
+        let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(w)
+            .expect("gpui window handle")
+            .as_raw()
+        else {
+            panic!("Windows required")
+        };
+        let hwnd = HWND(handle.hwnd.get() as *mut _);
+        let scale = unsafe { GetDpiForWindow(hwnd) } as f64 / 96.;
+        let (sender, rx) = async_channel::unbounded();
+        let host = Rc::new(RefCell::new(Self {
+            hwnd,
+            window: NativeWindow(hwnd),
+            scale,
+            sender,
+            window_id: Cell::new(0),
+            document: RefCell::new((String::new(), String::new())),
+            pages: RefCell::new((Vec::new(), None)),
+            tokens: t,
+            viewer_rect: Rc::new(Cell::new(None)),
+            viewer_split: Cell::new(1),
+            viewer_tiles: Rc::new(RefCell::new(Vec::new())),
+            viewer_corners: Cell::new([true, true]),
+            splitter_focus: false,
+            keyboard_control_focus: Cell::new(false),
+            extension_toolbar_context: Cell::new(false),
+            canvas_focus: Cell::new(false),
+            restored_project: None,
+            restored_front: false,
+            restored_pages: Vec::new(),
+            restored_name: None,
+            viewer_crop: Rc::new(Cell::new(None)),
+            gpui: hwnd.0 as isize,
+            studio_flying: Rc::new(Cell::new(false)),
+            contributed_choices: Vec::new(),
+            native_panels: Rc::new(RefCell::new(Vec::new())),
+            native_panel_clips: Rc::new(RefCell::new(Vec::new())),
+            native_panel_fades: Rc::new(RefCell::new(Vec::new())),
+            native_style: None,
+            native_pending: None,
+            native_present: None,
+            native_accessibility: Vec::new(),
+            presented_frame: RefCell::new(None),
+        }));
+        (host, rx)
+    }
+
+    /// The window's frame in logical points `[x, y, w, h]`, top-left origin.
+    pub fn frame(&self) -> [f64; 4] {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut rect) }.is_err() {
+            return [0.; 4];
+        }
+        let s = self.scale;
+        [
+            rect.left as f64 / s,
+            rect.top as f64 / s,
+            (rect.right - rect.left) as f64 / s,
+            (rect.bottom - rect.top) as f64 / s,
+        ]
+    }
+
+    /// The window's title as the system has it.
+    pub fn title(&self) -> String {
+        unsafe {
+            let len = GetWindowTextLengthW(self.hwnd);
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let n = GetWindowTextW(self.hwnd, &mut buf);
+            String::from_utf16_lossy(&buf[..n as usize])
+        }
+    }
+
+    pub fn focus(&self) {
+        unsafe {
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    pub fn is_key(&self) -> bool {
+        unsafe { GetForegroundWindow() == self.hwnd }
+    }
+
+    /// Fullscreen when the window covers its monitor's full bounds.
+    pub fn is_fullscreen(&self) -> bool {
+        unsafe {
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
+                .as_bool()
+            {
+                return false;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(self.hwnd, &mut rect).is_err() {
+                return false;
+            }
+            let m = info.rcMonitor;
+            rect.left <= m.left
+                && rect.top <= m.top
+                && rect.right >= m.right
+                && rect.bottom >= m.bottom
+                && !IsZoomed(self.hwnd).as_bool()
+        }
+    }
+
+    pub fn set_window_id(&self, id: u64) {
+        self.window_id.set(id);
+    }
+
+    /// The pointer in content coordinates (points, top-left origin).
+    pub fn pointer(&self) -> (f32, f32) {
+        let mut p = POINT::default();
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+            let _ = GetWindowRect(self.hwnd, &mut rect);
+        }
+        (
+            (p.x - rect.left) as f32 / self.scale as f32,
+            (p.y - rect.top) as f32 / self.scale as f32,
+        )
+    }
+
+    /// Queues a command for this window's editor, as a menu item would.
+    pub fn send_command(&self, name: &str, args: Vec<serde_json::Value>) {
+        let _ = self.sender.try_send(Command {
+            name: name.into(),
+            args,
+            token: None,
+        });
+    }
+
+    pub fn update_tokens(&mut self, t: Tokens) {
+        self.tokens = t;
+    }
+
+    pub fn shown_project_name(&self) -> Option<String> {
+        let title = self.document.borrow().0.clone();
+        (!title.is_empty() && title != "Untitled" && title != "Home").then_some(title)
+    }
+
+    pub fn page_ids(&self) -> Vec<String> {
+        self.pages
+            .borrow()
+            .0
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// No tab groups yet: a single window is tab 0 of no leader.
+    pub fn tab_index(&self) -> usize {
+        0
+    }
+
+    pub fn tab_leader(&self) -> Option<u64> {
+        None
+    }
+
+    /// Title and state line (and the proxy path, pending): the system title
+    /// bar shows the document title.
+    pub fn set_document_metadata(
+        &self,
+        title: &str,
+        subtitle: &str,
+        _edited: bool,
+        _path: Option<&std::path::Path>,
+    ) {
+        *self.document.borrow_mut() = (title.to_owned(), subtitle.to_owned());
+    }
+
+    pub fn apply_frame(&self, frame: [f64; 4], _fullscreen: bool) {
+        let s = self.scale;
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                (frame[0] * s).round() as i32,
+                (frame[1] * s).round() as i32,
+                (frame[2] * s).round() as i32,
+                (frame[3] * s).round() as i32,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+
+    /// Places the window a little below-right of `from`, as a new document
+    /// window cascades.
+    pub fn cascade_from(&self, from: [f64; 4]) {
+        let mut frame = from;
+        frame[0] += 24.;
+        frame[1] += 24.;
+        self.apply_frame(frame, false);
+    }
+
+    // --- Win32 chrome pending ------------------------------------------------
+
+    pub fn focus_canvas(&mut self) {
+        pending("focus_canvas");
+    }
+
+    /// Whether the toolbar took the keyboard.
+    pub fn focus_toolbar(&self, _reverse: bool) -> bool {
+        pending("focus_toolbar");
+        false
+    }
+
+    /// The sidebar column's width in the host chrome (GPUI draws it on
+    /// Windows for now, so the host reserves nothing).
+    pub fn sidebar_width(&self) -> f32 {
+        pending("sidebar_width");
+        0.
+    }
+
+    /// The space the host's toolbar takes at the top of the content (none
+    /// while the system title bar serves).
+    pub fn toolbar_inset(&self) -> f32 {
+        pending("toolbar_inset");
+        0.
+    }
+
+    /// Handles a system command name (quit, closeWindow, tabs); false while
+    /// the Win32 chrome that owns them is unbuilt.
+    pub fn system(&self, _name: &str) -> bool {
+        pending("system");
+        false
+    }
+
+    /// Whether the shell owns local history (the workspace's undo stack) —
+    /// false while menu-driven history is unbuilt.
+    pub(crate) fn shell_owns_history(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn stage_native_panels(&self, _panels: &NativePanelGeometry) {
+        pending("stage_native_panels");
+    }
+
+    pub fn publish_menu_state(&self, _state: &MenuState) {
+        pending("publish_menu_state");
+    }
+
+    pub fn view_tree(&self) -> String {
+        pending("view_tree");
+        String::new()
+    }
+
+    /// Development-review hooks (PM_NATIVE_REVIEW_*).
+    pub fn review_resize(&self, _dw: f64, _dh: f64) {
+        pending("review_resize");
+    }
+
+    pub fn review_popup(&self, _action: &str, _value: &str) {
+        pending("review_popup");
+    }
+
+    pub fn review_tab(&self, _action: &str, _index: usize) {
+        pending("review_tab");
+    }
+
+    /// Key-action bookkeeping used by review captures.
+    pub fn replayed(&mut self, _token: u64) {
+        pending("replayed");
+    }
+
+    pub fn resolve(&mut self, _token: u64, _handled: bool) {
+        pending("resolve");
+    }
+
+    pub fn open_palette(&mut self, _state: &MenuState) {
+        pending("open_palette");
+    }
+
+    pub fn context_menu(&self, _items: &[MenuEntry], _x: f32, _y: f32) {
+        pending("context_menu");
+    }
+
+    pub fn popup(&mut self, _field: bool) {
+        pending("popup");
+    }
+
+    pub fn select_tool(&self, _command: &str) {
+        pending("select_tool");
+    }
+
+    /// A sheet asking for a workspace's name.
+    pub fn prompt_workspace_name(&self, _workspace: &str) {
+        pending("prompt_workspace_name");
+    }
+
+    /// The Workspace Definition sheet.
+    pub fn edit_workspace_definition(&self, _json: &str) {
+        pending("edit_workspace_definition");
+    }
+
+    /// Closes an open context menu and any attached sheet.
+    pub fn dismiss_transients(&self) {
+        pending("dismiss_transients");
+    }
+
+    /// The other tabs of this window's group record their state again.
+    pub fn persist_other_tabs(&self) {
+        pending("persist_other_tabs");
+    }
+
+    pub fn join_tabs(&self, _leader: u64) {
+        pending("join_tabs");
+    }
+
+    /// Hidden-window sanity check (`smoke`).
+    pub fn smoke_validate(&self) {
+        pending("smoke_validate");
+    }
+
+    /// Extension-contributed key bindings under `owner`.
+    pub fn set_contributed_bindings(
+        &mut self,
+        _owner: &str,
+        _bindings: impl IntoIterator<Item = crate::keyboard::Binding>,
+    ) {
+    }
+    /// The command-palette-style floating menu (`open_menu`).
+    pub fn open_menu(
+        &mut self,
+        _owner: Option<NativeWindow>,
+        _choices: Vec<crate::transient::Choice>,
+        _anchor: Option<crate::layout::Rect>,
+        _other_triggers: Vec<crate::layout::Rect>,
+        _page: Option<usize>,
+        _dismiss: Option<String>,
+        _placeholder: &str,
+        _composer: Option<(crate::transient::ComposerPicker, bool)>,
+    ) {
+        pending("menu");
+    }
+    /// Live-update an open menu's choices; false means none was open.
+    pub fn update_menu(
+        &mut self,
+        _choices: Vec<crate::transient::Choice>,
+        _search: Option<bool>,
+        _dismiss: Option<String>,
+    ) -> bool {
+        pending("menu");
+        false
+    }
+    /// The "+" add menu (extensions, panels).
+    pub fn open_add_menu(
+        &mut self,
+        _choices: Vec<crate::transient::Choice>,
+        _anchor: Option<crate::layout::Rect>,
+    ) {
+        pending("add menu");
+    }
+    /// The agent composer's model/effort chooser.
+    pub fn open_chooser(
+        &mut self,
+        _owner: Option<NativeWindow>,
+        _anchor: crate::layout::Rect,
+        _spec: crate::host_model::Spec,
+        _dismiss: Option<String>,
+    ) {
+        pending("agent chooser");
+    }
+    /// Live-update an open chooser; false means none was open.
+    pub fn update_chooser(
+        &mut self,
+        _spec: crate::host_model::Spec,
+        _dismiss: Option<String>,
+    ) -> bool {
+        pending("agent chooser");
+        false
+    }
+    /// The model picker reads the profile's provider state.
+    pub fn set_model_picker_profile(&mut self, _profile: &std::path::Path) {}
+    /// The composer button's status (idle, working, done...).
+    pub fn set_agent_status(&mut self, _status: crate::host_model::AgentStatus) {}
+    /// The viewer's drawn transform: canvas size, zoom and pan.
+    pub fn viewer_transform(
+        &mut self,
+        _dimensions: [f64; 2],
+        _zoom: Option<f64>,
+        _pan: [f64; 2],
+    ) {
+    }
+    /// Whether the composer button shows (project open, panel visible).
+    pub fn set_agent_button_context(&self, _has_project: bool, _panel_visible: bool) {}
+    /// The agent launcher popover's data snapshot.
+    pub fn set_agent_launcher(&mut self, _snapshot: crate::agent_launcher::Snapshot) {}
+    /// The viewer's maximum zoom for `dimensions` (a fit limit).
+    pub fn viewer_zoom_limit(&self, _dimensions: [f64; 2]) -> f64 {
+        1.
+    }
+    /// The viewer's CALayer raster is deferred while a gesture plays.
+    pub fn defer_viewer_raster(&mut self, _active: bool) {}
+}
+
+/// NSWindow-shaped queries, so portable callers compile on either OS.
+impl NativeWindow {
+    /// Any sheet this window shows; none until sheets are built.
+    pub fn attachedSheet(&self) -> Option<NativeWindow> {
+        None
+    }
+    /// Whether this window is key (foreground).
+    pub fn isKeyWindow(&self) -> bool {
+        unsafe { GetForegroundWindow() == self.0 }
+    }
+    /// Whether this window is visible.
+    pub fn isVisible(&self) -> bool {
+        unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.0).as_bool() }
+    }
+    /// Whether this window is minimized.
+    pub fn isMiniaturized(&self) -> bool {
+        unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(self.0).as_bool() }
+    }
+    /// The owner window (child windows stay above theirs).
+    pub fn parentWindow(&self) -> Option<NativeWindow> {
+        use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow};
+        let owner = unsafe { GetWindow(self.0, GW_OWNER) }.ok()?;
+        (owner != HWND::default()).then_some(NativeWindow(owner))
+    }
+    /// Make this the key window.
+    pub fn makeKeyWindow(&self) {
+        unsafe { let _ = SetForegroundWindow(self.0); }
+    }
+    /// Show the window and make it key.
+    pub fn makeKeyAndOrderFront(&self, _sender: Option<()>) {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOW, ShowWindow};
+        unsafe {
+            let _ = ShowWindow(self.0, SW_SHOW);
+            let _ = SetForegroundWindow(self.0);
+        }
+    }
+    /// Restore the window if minimized.
+    pub fn deminiaturize(&self, _sender: Option<()>) {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindow};
+        unsafe { let _ = ShowWindow(self.0, SW_RESTORE); }
+    }
+    /// Hide the window.
+    pub fn orderOut(&self, _sender: Option<()>) {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+        unsafe { let _ = ShowWindow(self.0, SW_HIDE); }
+    }
+    /// Detach a child window; owned windows are implicit on Windows.
+    pub fn removeChildWindow(&self, _child: &NativeWindow) {
+        pending("removeChildWindow");
+    }
+    /// End a sheet with code; no sheets yet.
+    pub fn endSheet_returnCode(&self, _sheet: &NativeWindow, _code: isize) {
+        pending("endSheet");
+    }
+    /// Flush a window update.
+    pub fn display(&self) {
+        use windows::Win32::Graphics::Gdi::UpdateWindow;
+        unsafe { let _ = UpdateWindow(self.0); }
+    }
+    /// The window's stable id.
+    pub fn windowNumber(&self) -> isize {
+        self.0.0 as isize
+    }
+    /// Whether this is a sheet; none exist yet.
+    pub fn isSheet(&self) -> bool {
+        false
+    }
+}
+
+impl Host {
+    /// Whether the composition's canvas has focus; pending.
+    pub fn composition_canvas_focused(&self) -> bool {
+        false
+    }
+    /// Close the flowchart popover if open.
+    pub fn close_flowchart(&mut self) {}
+    /// Whether the flowchart popover is showing.
+    pub fn flowchart_open(&self) -> bool {
+        false
+    }
+    /// Toggle the flowchart with `rows`; whether it ended open.
+    pub fn toggle_flowchart(
+        &mut self,
+        _rows: Vec<crate::host_model::FlowchartRow>,
+        _document: u64,
+    ) -> bool {
+        pending("flowchart");
+        false
+    }
+}
+
+impl Host {
+    /// Bounce the dock icon / flash the taskbar button until focused.
+    pub fn set_attention(&self, _on: bool) {
+        pending("set_attention");
+    }
+    /// A context menu with a type-to-complete field; pending.
+    pub fn context_menu_with_completion(
+        &self,
+        _items: &[MenuEntry],
+        _x: f32,
+        _y: f32,
+        _completion: Option<String>,
+    ) {
+        pending("context menu");
+    }
+    /// The running-task status the toolbar shows; pending.
+    pub fn set_task(&mut self, _status: Option<TaskStatus>) {
+        pending("task status");
+    }
+    /// Sync the window's tab strip; no tab groups yet.
+    pub fn sync_tabs(&self) {}
+    /// The pages open in the strip, and the one showing.
+    pub fn set_pages(&self, pages: Vec<(String, String)>, shown: Option<usize>) {
+        *self.pages.borrow_mut() = (pages, shown);
+    }
+    /// Whether the window shows Home over its project.
+    pub fn set_home(&self, _home: bool) {
+        pending("home");
+    }
+    /// The window's document title and state line.
+    pub fn document_title(&self) -> (String, String) {
+        self.document.borrow().clone()
+    }
+    /// Place the cached viewer raster; no raster host yet.
+    pub fn place_cached_viewer(&mut self) -> bool {
+        false
+    }
+    /// The keyboard command table the menubar resolves; pending.
+    pub fn set_keymap(&mut self, _table: Vec<crate::keyboard::Binding>) {
+        pending("keymap");
+    }
+    /// The container view native panels install under (`gpui`'s stand-in).
+    pub fn native_container(&self) -> isize {
+        self.gpui
+    }
+    /// The viewer's native layer; pending (raster host).
+    pub fn replace_viewer_layer<T>(&mut self, _layer: T) {}
+    /// The viewer's caption label; pending.
+    pub fn set_viewer_label(&self, _label: &str) {
+        pending("viewer label");
+    }
+    /// `(index, selected)` of this window's tab; single-window for now.
+    pub fn tab_info(&self) -> (usize, bool) {
+        (0, true)
+    }
+    /// Select a shape tool by variant; pending.
+    pub fn select_shape(&self, _variant: &str) {
+        pending("select shape");
+    }
+    /// Export progress shown in the toolbar; pending.
+    pub fn set_export_progress(&mut self, _activity: Option<ExportActivity>) {
+        pending("export progress");
+    }
+    /// Extension toolbar items; pending.
+    pub fn set_extension_toolbar(&mut self, _items: &[crate::host_model::ExtensionToolbarItem]) {
+        pending("extension toolbar");
+    }
+    /// Extension toolbar modifications; pending.
+    pub fn set_extension_toolbar_mods(&mut self, _mods: &[crate::host_model::ExtensionToolbarMod]) {
+        pending("extension toolbar mods");
+    }
+    /// Extension add-menu entries; pending.
+    pub fn set_extension_add_items(&mut self, _entries: &[crate::host_model::ExtensionAddMenuItem]) {
+        pending("extension add items");
+    }
+    /// Frames the agent's effect preview advanced; none.
+    pub fn agent_effect_frames(&self) -> u64 {
+        0
+    }
+    /// Snapshot a document for agent undo; none tracked yet.
+    pub fn begin_agent_undo(&mut self, _document: Option<u64>) -> Option<u64> {
+        pending("agent undo");
+        None
+    }
+    /// Whether a snapshot's redo is pending.
+    pub fn agent_undo_pending(&self, _document: Option<u64>, _version: u64) -> bool {
+        false
+    }
+    /// Apply or discard the snapshot; whether it applied.
+    pub fn finish_agent_undo(
+        &mut self,
+        _document: Option<u64>,
+        _version: u64,
+        _title: &'static str,
+        _retry: bool,
+    ) -> bool {
+        false
+    }
+    /// A released tool key (`on_release`): whether it was handled.
+    pub fn on_release(&self, _token: u64, _name: &str, _args: Vec<serde_json::Value>) -> bool {
+        false
+    }
+    /// Record the next key press for shortcut capture; pending.
+    pub fn record_next_key(&mut self, _on: bool) {
+        pending("record next key");
+    }
+    /// Reset the title to the Home title; pending.
+    pub fn set_home_title(&self) {
+        pending("home title");
+    }
+    /// Whether the window accepts file drops; pending.
+    pub fn set_receiving_drops(&mut self, _on: usize) {
+        pending("receiving drops");
+    }
+    /// The view hosting the viewer picture (HWND until panels exist).
+    pub fn viewer_view(&self) -> isize {
+        self.gpui
+    }
+}

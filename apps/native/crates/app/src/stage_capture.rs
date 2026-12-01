@@ -3,6 +3,8 @@
 //! second for the side-by-side with Dia, one recording of the whole run at
 //! full size, and the run's pacing at 120 Hz. No window reaches the screen:
 //! a headless GPUI window drawing with Metal.
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use gpui::{prelude::*, *};
 use pm_design::{Accessibility, Scheme, Tokens};
 use pm_shell::{

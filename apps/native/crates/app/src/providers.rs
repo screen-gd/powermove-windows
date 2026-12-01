@@ -9,8 +9,6 @@
 use crate::cloud::{Keychain, Vault};
 use crate::sheets::{OpenSheet, from_surface};
 use gpui::{App, AsyncApp, Global};
-use objc2::rc::Retained;
-use objc2_app_kit::NSWindow;
 use pm_services::{
     ServiceError, ServiceErrorCode,
     surfaces::{
@@ -318,7 +316,7 @@ fn type_of(endpoint: &str) -> usize {
 
 struct Sheet {
     open: Option<OpenSheet>,
-    window: Retained<NSWindow>,
+    window: crate::platform::Native,
     kind: usize,
     url: String,
     model: String,
@@ -389,7 +387,7 @@ pub fn fact(cx: &App) -> Value {
     }
 }
 /// Settings › Agents › Set Up… / Change…: the connection sheet on `window`.
-pub fn open(window: Retained<NSWindow>, cx: &mut App) {
+pub fn open(window: crate::platform::Native, cx: &mut App) {
     if !cx.has_global::<Provider>() || cx.global::<Provider>().sheet.is_some() {
         return;
     }

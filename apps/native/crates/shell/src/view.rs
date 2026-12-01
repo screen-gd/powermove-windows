@@ -2168,6 +2168,7 @@ impl Editor {
             }
             ("panel", "close") => {
                 // The frame that shows it closed: its feel line (`PM_FEEL_TRACE`).
+                #[cfg(target_os = "macos")]
                 gpui_macos::feel::note_now("panel.close");
                 self.layout.close_panel(rest).map(|_| {
                     self.parked.remove(rest);
@@ -2501,7 +2502,7 @@ impl Editor {
                 );
                 let action = action.to_string();
                 window.defer(cx, move |window, cx| {
-                    crate::macos::review_splitter(&action, x, y, offset, window, cx);
+                    crate::platform::review_splitter(&action, x, y, offset, window, cx);
                 });
             }
             return;
@@ -2530,7 +2531,7 @@ impl Editor {
         ) {
             let name = cmd.name.clone();
             window.defer(cx, move |window, cx| {
-                crate::macos::review_pointer(&name, window, cx);
+                crate::platform::review_pointer(&name, window, cx);
             });
             return;
         }
@@ -3413,7 +3414,7 @@ impl Editor {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(50))
                     .await;
-                let held = crate::macos::left_button_held();
+                let held = crate::platform::left_button_held();
                 let Ok(going) = this.update(cx, |v, cx| {
                     if v.gesture.is_none() {
                         return false;
@@ -4986,6 +4987,47 @@ impl Editor {
                         let fill = tint(ground, ground_alpha);
                         if let Some(r) = canvas_viewer.filter(|_| native) {
                             fill_rounded_off(window, r, viewer_radius, viewer_corners, fill);
+                        }
+                        // The viewer's hole is filled by the engine's frame:
+                        // Windows phase 1 presents as CPU pictures kept on the
+                        // host (`presented_frame`), painted fitted inside.
+                        #[cfg(windows)]
+                        if let Some(r) = canvas_viewer.filter(|_| native) {
+                            if let Some(image) = host
+                                .as_ref()
+                                .and_then(|h| h.borrow().presented_frame.borrow().clone())
+                            {
+                                let size = image.size(0);
+                                let scale = window.scale_factor();
+                                let (iw, ih) = (
+                                    size.width.0 as f32 / scale,
+                                    size.height.0 as f32 / scale,
+                                );
+                                if iw > 0. && ih > 0. {
+                                    let fit = (r.w / iw).min(r.h / ih);
+                                    let (w, h) = (iw * fit, ih * fit);
+                                    let image_bounds = Bounds::new(
+                                        point(
+                                            px(r.x + (r.w - w) / 2.),
+                                            px(r.y + (r.h - h) / 2.),
+                                        ),
+                                        gpui::size(px(w), px(h)),
+                                    );
+                                    let bounds = Bounds::new(
+                                        point(px(r.x), px(r.y)),
+                                        gpui::size(px(r.w), px(r.h)),
+                                    );
+                                    let _ = window.paint_image(
+                                        bounds,
+                                        image_bounds,
+                                        Corners::all(px(0.)),
+                                        0.,
+                                        image,
+                                        0,
+                                        false,
+                                    );
+                                }
+                            }
                         }
                         for (_, body) in &panels.bodies {
                             fill_rounded_off(window, *body, body_radius, [true, true], fill);
@@ -7017,7 +7059,7 @@ impl Editor {
                         .get_or_init(std::time::Instant::now)
                         .elapsed()
                         .as_secs_f64();
-                    empty = empty.child(crate::welcome_view::spinner(
+                    empty = empty.child(crate::kit::spinner(
                         if t.accessibility.reduce_motion {
                             0.
                         } else {
@@ -8520,7 +8562,7 @@ mod keyboard_tests {
                         && ((extent - u) / extent).powf(power) + ((extent - v) / extent).powf(power)
                             > 1.)
             };
-            objc2::rc::autoreleasepool(|_| {
+            crate::autoreleasepool(|_| {
                 let mut cx = HeadlessAppContext::with_platform(
                     Arc::new(gpui_parley::ParleyTextSystem::new(
                         gpui_parley::SystemFonts::Load,
@@ -8629,7 +8671,7 @@ mod keyboard_tests {
         } else {
             pm_design::Scheme::Dark
         };
-        objc2::rc::autoreleasepool(|_| {
+        crate::autoreleasepool(|_| {
             let mut cx = HeadlessAppContext::with_platform(
                 Arc::new(gpui_parley::ParleyTextSystem::new(
                     gpui_parley::SystemFonts::Load,
@@ -12409,7 +12451,7 @@ mod dock_tab_capture_tests {
         let Ok(dir) = std::env::var("PM_DOCK_CAPTURE") else {
             return;
         };
-        objc2::rc::autoreleasepool(|_| {
+        crate::autoreleasepool(|_| {
             let mut cx = HeadlessAppContext::with_platform(
                 Arc::new(gpui_parley::ParleyTextSystem::new(
                     gpui_parley::SystemFonts::Load,
@@ -12486,7 +12528,7 @@ mod library_capture_tests {
             ("dark", pm_design::Scheme::Dark),
         ] {
             for reduced in [false, true] {
-                objc2::rc::autoreleasepool(|_| {
+                crate::autoreleasepool(|_| {
                     let mut cx = HeadlessAppContext::with_platform(
                         Arc::new(gpui_parley::ParleyTextSystem::new(
                             gpui_parley::SystemFonts::Load,

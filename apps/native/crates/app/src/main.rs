@@ -18,6 +18,10 @@ mod after_open;
 mod agent_coedit;
 mod agent_glow;
 mod agent_clients;
+#[cfg(target_os = "macos")]
+mod alert;
+#[cfg(windows)]
+#[path = "alert_win.rs"]
 mod alert;
 mod appearance;
 mod backdrop;
@@ -31,6 +35,10 @@ mod cloud_media;
 #[cfg(test)]
 mod cloud_tests;
 mod colour;
+#[cfg(target_os = "macos")]
+mod colour_panel;
+#[cfg(windows)]
+#[path = "colour_panel_win.rs"]
 mod colour_panel;
 mod colour_model;
 mod colour_picker;
@@ -38,6 +46,10 @@ mod diag;
 #[path = "surfaces/dialogs.rs"]
 mod dialogs;
 mod entry;
+#[cfg(target_os = "macos")]
+mod effect_lab;
+#[cfg(windows)]
+#[path = "effect_lab_win.rs"]
 mod effect_lab;
 mod error_log;
 mod export_coordinator;
@@ -45,25 +57,46 @@ mod render_queue;
 mod expression_sheet;
 mod extension_authoring;
 mod extension_history;
+#[cfg(target_os = "macos")]
+mod extension_template;
+#[cfg(windows)]
+#[path = "extension_template_win.rs"]
 mod extension_template;
 mod extension_transfer;
 mod extension_vars;
 mod ext_capabilities;
 mod extensions;
 mod figma_paste;
+#[cfg(target_os = "macos")]
+mod file_coordination;
+#[cfg(windows)]
+#[path = "file_coordination_win.rs"]
 mod file_coordination;
 mod first_run;
 mod first_run_mash;
 mod star_nudge;
 mod fork_auto_rebase;
 mod sign_in;
+#[cfg(target_os = "macos")]
+mod first_run_stage;
+#[cfg(windows)]
+#[path = "first_run_stage_win.rs"]
 mod first_run_stage;
 // Development builds only (it draws with `pm_shell::capture_app`); the
 // stage tests run in them.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, target_os = "macos"))]
+mod stage_capture;
+#[cfg(all(debug_assertions, windows))]
+#[path = "stage_capture_win.rs"]
 mod stage_capture;
 mod generated_panel;
 mod gizmo;
+#[cfg(windows)]
+mod gpui_macos_win;
+#[cfg(target_os = "macos")]
+mod gizmo_layer;
+#[cfg(windows)]
+#[path = "gizmo_layer_win.rs"]
 mod gizmo_layer;
 #[cfg(all(test, target_os = "macos"))]
 mod gpui_memory_tests;
@@ -96,6 +129,10 @@ mod frame_facts;
 mod library_surface;
 mod lifecycle;
 mod mcp;
+#[cfg(target_os = "macos")]
+mod mcp_extensions;
+#[cfg(windows)]
+#[path = "mcp_extensions_win.rs"]
 mod mcp_extensions;
 mod headless_input;
 mod mcp_services;
@@ -108,6 +145,10 @@ mod media_refresh;
 mod linked_sync;
 mod listen;
 mod media_thumbs;
+#[cfg(target_os = "macos")]
+mod quick_look;
+#[cfg(windows)]
+#[path = "quick_look_win.rs"]
 mod quick_look;
 mod media_sequence;
 #[cfg(debug_assertions)]
@@ -118,6 +159,10 @@ mod audio_fixes;
 mod audio_graph;
 mod spring_graph;
 mod notes_panel;
+#[cfg(target_os = "macos")]
+mod notifications;
+#[cfg(windows)]
+#[path = "notifications_win.rs"]
 mod notifications;
 mod panel_bridge;
 #[cfg(all(test, target_os = "macos"))]
@@ -134,10 +179,18 @@ mod parity_tests;
 mod perf_gate;
 mod perf_panel;
 mod document_paths;
+#[cfg(target_os = "macos")]
+mod platform;
+#[cfg(windows)]
+#[path = "platform_win.rs"]
 mod platform;
 mod popover_drag;
 mod play_range;
 mod playback;
+#[cfg(target_os = "macos")]
+mod playhead;
+#[cfg(windows)]
+#[path = "playhead_win.rs"]
 mod playhead;
 #[cfg(test)]
 mod pro_edit_tests;
@@ -154,9 +207,17 @@ mod rows;
 mod session;
 mod speed_sheet;
 mod region_attach;
+#[cfg(target_os = "macos")]
+mod settings_window;
+#[cfg(windows)]
+#[path = "settings_window_win.rs"]
 mod settings_window;
 mod shader_panel;
 mod shape_tool;
+#[cfg(target_os = "macos")]
+mod sheets;
+#[cfg(windows)]
+#[path = "sheets_win.rs"]
 mod sheets;
 mod shortcuts;
 mod shuttle;
@@ -183,11 +244,20 @@ mod timeline_tests;
 mod transcription;
 mod dialogue;
 mod transcripts;
+#[cfg(target_os = "macos")]
 mod updates;
+#[cfg(windows)]
+#[path = "updates_win.rs"]
+mod updates;
+#[cfg(target_os = "macos")]
 mod whats_new_sheet;
 mod v4_compile;
 mod v4_control;
 mod v4_draw;
+#[cfg(target_os = "macos")]
+mod v4_native;
+#[cfg(windows)]
+#[path = "v4_native_win.rs"]
 mod v4_native;
 mod v4_quote;
 mod v4_view;
@@ -196,6 +266,10 @@ mod v4_view_tests;
 #[cfg(test)]
 mod ui_latency_bench;
 mod gesture_publish;
+#[cfg(target_os = "macos")]
+mod studio_panes;
+#[cfg(windows)]
+#[path = "studio_panes_win.rs"]
 mod studio_panes;
 mod studio_estimate_probe;
 mod viewer2;
@@ -462,7 +536,7 @@ fn main() -> Result<()> {
             std::process::exit(64);
         }
     }
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, target_os = "macos"))]
     if args.first().is_some_and(|a| a == "--capture-settings-form") {
         let inputs = args
             .get(1)
@@ -476,10 +550,11 @@ fn main() -> Result<()> {
         );
     }
     diag::mark_start();
+    #[cfg(target_os = "macos")]
     gpui_macos::launch::mark("main");
     // Development builds: the first-run stage drawn offscreen (stills, a
     // recording and frame costs) into a folder; no window opens.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, target_os = "macos"))]
     if args.first().is_some_and(|a| a == "--stage-capture") {
         let out = args.get(1).context(
             "Usage: powermove-native --stage-capture <folder> [stills|reduced|pacing|window|offer]",
@@ -592,13 +667,16 @@ fn main() -> Result<()> {
         || !lane_flags.is_empty();
     // The lane launcher's development flag (never the environment): sheets
     // wait while the app is inactive, and with `--open` stand for captures.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, target_os = "macos"))]
     if let Some(stage) = sheet_hold(&lane_flags) {
         gpui_macos::child_window::hold_sheets_while_inactive(stage);
     }
-    #[cfg(not(debug_assertions))]
+    #[cfg(not(all(debug_assertions, target_os = "macos")))]
     let _ = lane_flags;
+    #[cfg(target_os = "macos")]
     diag::trace_unhide();
+    #[cfg(windows)]
+    pm_shell::pending("trace unhide");
     let plan = first_run::Plan::resolve(
         profile,
         std::env::var_os("PM_NATIVE_ELECTRON_PROFILE").map(PathBuf::from),
@@ -725,11 +803,17 @@ fn main() -> Result<()> {
             viewer.load(std::sync::atomic::Ordering::Acquire) || export_coordinator::exporting()
         }),
     );
+    #[cfg(target_os = "macos")]
     gpui_macos::launch::mark("engine");
+    #[cfg(windows)]
+    crate::gpui_macos_win::launch::mark("engine");
     // Filled once the library is attached; the MCP server waits for that too.
     let server = Arc::new(std::sync::Mutex::new(None));
     let handle = actor.handle();
+    #[cfg(target_os = "macos")]
     let device = engine.metal_device();
+    #[cfg(windows)]
+    let device = ();
     let telemetry_mode = telemetry::init(&profile, info_plist.as_deref(), development, &device);
     diag::line(serde_json::json!({"telemetry": format!("{telemetry_mode:?}")}));
     let service = Rc::new(RefCell::new(
@@ -744,9 +828,7 @@ fn main() -> Result<()> {
     // The command-line project opens in the first window only.
     let launch = Cell::new(launch);
     let drop_directory = profile.join("media/received");
-    let result = pm_shell::run_gated(
-        device,
-        Rc::new({
+    let factory: pm_shell::integration::Factory = Rc::new({
             let engine = engine.clone();
             let broker = broker.clone();
             move |host, window, cx| {
@@ -879,7 +961,18 @@ fn main() -> Result<()> {
                 }
                 Rc::new(session::Bridge(entity))
             }
-        }),
+        });
+    #[cfg(target_os = "macos")]
+    let result = pm_shell::run_gated(
+        device,
+        factory,
+        gate,
+        Rc::new(entry::receive),
+        drop_directory,
+    );
+    #[cfg(windows)]
+    let result = pm_shell::run_gated(
+        factory,
         gate,
         Rc::new(entry::receive),
         drop_directory,
@@ -1017,3 +1110,15 @@ mod transition_capture_tests;
 
 #[cfg(all(test, target_os = "macos", debug_assertions))]
 mod stage_tests;
+
+/// Runs `f` inside an autoreleasepool on macOS; a plain call on Windows (the
+/// signature matches `objc2::rc::autoreleasepool`'s `FnOnce(())` shape).
+#[cfg(target_os = "macos")]
+pub(crate) fn autoreleasepool<R>(f: impl FnOnce(()) -> R) -> R {
+    objc2::rc::autoreleasepool(|_| f(()))
+}
+/// See the macOS variant.
+#[cfg(windows)]
+pub(crate) fn autoreleasepool<R>(f: impl FnOnce(()) -> R) -> R {
+    f(())
+}

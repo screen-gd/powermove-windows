@@ -1,6 +1,5 @@
 use super::*;
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 
 const MAX_SOURCE: u64 = 2 << 20;
 const MAX_RESULTS: usize = 100;
@@ -46,10 +45,10 @@ fn child(root: &Path, relative: &str, create_parents: bool) -> Result<PathBuf> {
 }
 
 fn read(path: &Path) -> Result<String> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    crate::platform::no_follow(&mut options);
+    let file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(Error::invalid("Choose a staged source file."));
     }

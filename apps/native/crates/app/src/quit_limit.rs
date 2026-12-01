@@ -262,6 +262,13 @@ fn flush_within(
 pub fn stop_jobs_and_exit(status: i32) -> ! {
     // SAFETY: plain process calls; this process ignores the SIGTERM it sends
     // itself (blocked in every thread, waited for by one).
+    #[cfg(windows)]
+    {
+        // Windows: no process-group signal; a Job Object kill is pending.
+        pm_shell::pending("quit limit job kill");
+        std::process::exit(status)
+    }
+    #[cfg(target_os = "macos")]
     unsafe {
         if libc::getpgrp() == libc::getpid() {
             libc::killpg(libc::getpgrp(), libc::SIGTERM);

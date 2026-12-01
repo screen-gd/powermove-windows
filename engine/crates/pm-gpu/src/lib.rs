@@ -34,7 +34,7 @@ pub mod target;
 pub use device::{DeviceError, Gpu};
 pub use target::{Target, TargetPool, working_format};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub mod bridge_out;
 
 /// Runs `f` inside an Objective-C autorelease pool on macOS so temporary Metal

@@ -1,10 +1,15 @@
 //! A native transport feed. This updates CALayers without notifying GPUI.
 use crate::session::Controller;
 use gpui::*;
+#[cfg(target_os = "macos")]
 use objc2::{MainThreadMarker, msg_send};
+#[cfg(target_os = "macos")]
 use objc2::{rc::Retained, runtime::AnyObject};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSPoint, NSRect, NSSize};
+#[cfg(target_os = "macos")]
 use pm_engine_service::layers::PlaybackLayers;
+#[cfg(target_os = "macos")]
 use std::{cell::RefCell, rc::Rc};
 /// When panels hear about the transport: every paused time change, and only
 /// the start and end of playback (S3: no GPUI repaint while playing).
@@ -71,6 +76,7 @@ pub(crate) fn viewer_readout_shown(placed: bool, header_hidden: bool, playing: b
 /// The native timecode layer's box: exactly the width of `00:00:00:00` in the
 /// timecode font (tabular digits, so every time fits), the slot the timeline's
 /// readout keeps for it, never over the frame rate beside it.
+#[cfg(target_os = "macos")]
 pub fn timecode_slot(t: &pm_design::Tokens) -> Slot {
     styled_timecode_slot(t, t.typography.timecode, 500.)
 }
@@ -99,6 +105,7 @@ pub(crate) fn styled_timecode_slot(t: &pm_design::Tokens, size: f32, weight: f32
 }
 
 /// sRGB token colour as a CGColor (the type lives in objc2-core-graphics).
+#[cfg(target_os = "macos")]
 macro_rules! cg {
     ($color:expr) => {{
         let color: u32 = $color;
@@ -115,10 +122,12 @@ macro_rules! cg {
 /// A `width` pt outline just outside the composition frame (the viewer's
 /// Metal layer), shown only when the comp cannot be told from the surround.
 #[derive(Default)]
+#[cfg(target_os = "macos")]
 pub struct FrameOutline {
     layer: Option<Retained<AnyObject>>,
     last: Option<(usize, bool, u32, u32, [u64; 4])>,
 }
+#[cfg(target_os = "macos")]
 impl FrameOutline {
     pub fn show(&mut self, host: &pm_shell::Host, visible: bool, color: u32, width: f32) {
         let metal = host.viewer_layer();
@@ -173,6 +182,7 @@ impl FrameOutline {
         }
     }
 }
+#[cfg(target_os = "macos")]
 impl Drop for FrameOutline {
     fn drop(&mut self) {
         if let Some(layer) = &self.layer {
@@ -190,10 +200,12 @@ impl Drop for FrameOutline {
 /// its first real frame (PM-384): the frame the viewer last showed for it
 /// (`crate::poster::last_frame_files`), drawn over the viewer's layer, as
 /// the viewer fits its picture. Gone with the first frame of the project.
+#[cfg(target_os = "macos")]
 struct Placeholder {
     layer: Retained<AnyObject>,
     doc_id: u64,
 }
+#[cfg(target_os = "macos")]
 impl Placeholder {
     fn over(viewer: &metal::MetalLayer, poster: &std::path::Path, doc_id: u64) -> Option<Self> {
         let path = objc2_foundation::NSString::from_str(&poster.to_string_lossy());
@@ -222,9 +234,11 @@ impl Placeholder {
 }
 /// Whether a viewer bound again keeps the placeholder it has: one for the
 /// same document, when no new poster was staged for it.
+#[cfg(target_os = "macos")]
 fn placeholder_kept(shown: Option<u64>, staged: bool, doc: Option<u64>) -> bool {
     !staged && shown.is_some() && shown == doc
 }
+#[cfg(target_os = "macos")]
 impl Placeholder {
     fn show(&self, on: bool) {
         unsafe {
@@ -238,6 +252,7 @@ impl Placeholder {
         }
     }
 }
+#[cfg(target_os = "macos")]
 impl Drop for Placeholder {
     fn drop(&mut self) {
         unsafe {
@@ -249,6 +264,7 @@ impl Drop for Placeholder {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let layers = PlaybackLayers::new(MainThreadMarker::new().unwrap());
     // The viewer bar's time while playing: the timeline's timecode, again.
@@ -773,6 +789,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
 
 /// The status line for layers a frame leaves out, by name, pointing at
 /// where the reason is (Properties shows each layer's own, in words).
+#[cfg(target_os = "macos")]
 fn failures_line(
     status: &pm_engine_service::ViewerStatus,
     published: Option<&pm_kernel::Published>,
@@ -799,7 +816,7 @@ fn failures_line(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod shown_at_tests {
     use super::{scrub_shown, shown_at};
     use pm_protocol::clock::{ClockSample, TransportState};
@@ -858,6 +875,7 @@ mod shown_at_tests {
 
 /// Per-layer compilation failures are not viewer-wide errors: record them
 /// before Properties points the person at the Error Log.
+#[cfg(target_os = "macos")]
 fn record_layer_failures(
     log: &mut crate::error_log::Log,
     failures: &[pm_render::LayerFailure],
@@ -874,6 +892,7 @@ fn record_layer_failures(
         }
     }
 }
+#[cfg(target_os = "macos")]
 fn definition_failure_source(
     layer: &str,
     definition: &str,
@@ -886,6 +905,7 @@ fn definition_failure_source(
         .unwrap_or(definition);
     format!("Extension {owner} ({definition}), layer {layer}")
 }
+#[cfg(target_os = "macos")]
 fn layer_failure_source(
     failure: &pm_render::LayerFailure,
     published: Option<&pm_kernel::Published>,
@@ -906,7 +926,7 @@ fn layer_failure_source(
         None => format!("Layer {}", failure.layer),
     }
 }
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod extension_compile_log_tests {
     use super::{definition_failure_source, record_layer_failures};
     #[test]
@@ -930,7 +950,7 @@ mod extension_compile_log_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod placeholder_tests {
     /// A viewer bound again before the project's first frame (its document
     /// published again while it settles) keeps the stand-in picture; another
@@ -970,17 +990,19 @@ mod placeholder_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[path = "cursor_render_tests.rs"]
 mod cursor_render_tests;
 
 /// Give the latest switch precedence over earlier bypassed effects.
 #[derive(Default)]
+#[cfg(target_os = "macos")]
 struct ExtensionNotice {
     previous: Option<Vec<String>>,
     newest: Option<String>,
 }
 
+#[cfg(target_os = "macos")]
 impl ExtensionNotice {
     fn line(&mut self, status: &pm_engine_service::ViewerStatus) -> Option<String> {
         let disabled = || status.unavailable.iter().filter(|ext| ext.why == "is turned off");
@@ -1008,7 +1030,7 @@ impl ExtensionNotice {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod extension_notice_tests {
     use super::ExtensionNotice;
     use pm_engine_service::{ViewerStatus, resources::Unavailable};
@@ -1080,4 +1102,80 @@ mod viewer_readout_tests {
         // A timeline on screen keeps the time: the viewer shows none.
         assert!(!super::viewer_readout_shown(true, false, true, true));
     }
+}
+/// See the macOS variant. No NSFont measure exists yet, so the slot follows
+/// the digit width a tabular timecode needs (12 glyphs at 0.62 em).
+#[cfg(windows)]
+pub fn timecode_slot(t: &pm_design::Tokens) -> Slot {
+    Slot {
+        w: (t.typography.timecode * 0.62 * 12.).ceil() + t.metrics.border,
+        h: (t.typography.timecode * t.typography.dense_leading).ceil(),
+    }
+}
+
+/// A `width` pt outline just outside the composition frame, shown only when
+/// the comp cannot be told from the surround. Nothing is drawn on Windows
+/// (the live-overlay layers are pending).
+#[cfg(windows)]
+#[derive(Default)]
+pub struct FrameOutline;
+#[cfg(windows)]
+impl FrameOutline {
+    pub fn show(&mut self, _host: &pm_shell::Host, _visible: bool, _color: u32, _width: f32) {
+        pm_shell::pending("FrameOutline");
+    }
+}
+
+/// See the macOS variant. On Windows there are no CALayer overlays: the feed
+/// is a ~30 fps timer that ticks the viewer, keeps the presented CPU frame
+/// for the shell view to paint in the viewer hole, and forwards the same
+/// status the mac feed forwards. The overlays (playhead, timecode, skimmer,
+/// placeholder) stay pending.
+#[cfg(windows)]
+pub fn install(entity: &Entity<Controller>, cx: &mut App) {
+    let weak = entity.downgrade();
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(33))
+                .await;
+            if weak
+                .update(cx, |v, cx| {
+                    let Some(viewer) = &v.viewer else {
+                        return;
+                    };
+                    let (status, _) = viewer.tick_and_status(None);
+                    // The engine's presented CPU frame (Windows phase 1):
+                    // premultiplied sRGB8 RGBA, tightly packed, top-down.
+                    // GPUI RenderImage wants BGRA.
+                    if let Some(frame) =
+                        status.frame.as_ref().and_then(|f| f.presented.clone())
+                    {
+                        let mut bgra = frame.rgba.clone();
+                        for p in bgra.chunks_exact_mut(4) {
+                            p.swap(0, 2);
+                        }
+                        if let Some(raw) =
+                            image::RgbaImage::from_raw(frame.width, frame.height, bgra)
+                        {
+                            v.host.borrow().presented_frame.replace(Some(
+                                std::sync::Arc::new(gpui::RenderImage::new(vec![
+                                    image::Frame::new(raw),
+                                ])),
+                            ));
+                        }
+                    }
+                    v.tell_presented(status.frame.as_ref());
+                    v.watch_still(status.frame.as_ref(), cx);
+                    if status.frame.is_some() {
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+    .detach();
 }

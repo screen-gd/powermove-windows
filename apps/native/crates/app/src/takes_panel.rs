@@ -336,6 +336,7 @@ fn unique() -> String {
 }
 /// Same-day takes read as a clock time, older ones as a short date (v1), in
 /// the system's own formats; the tooltip gives both.
+#[cfg(target_os = "macos")]
 fn when(at: f64) -> (String, String) {
     use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle, NSString};
     let date = NSDate::dateWithTimeIntervalSince1970(at / 1000.);
@@ -353,6 +354,29 @@ fn when(at: f64) -> (String, String) {
     formatter.setDateStyle(NSDateFormatterStyle::MediumStyle);
     formatter.setTimeStyle(NSDateFormatterStyle::ShortStyle);
     (short, formatter.stringFromDate(&date).to_string())
+}
+#[cfg(windows)]
+fn when(at: f64) -> (String, String) {
+    let (y, m, d, h, min) = crate::platform::civil(at as i64);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default();
+    let (ty, tm, td, ..) = crate::platform::civil(now);
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let clock = format!("{}:{:02}", h, min);
+    let same_day = (y, m, d) == (ty, tm, td);
+    let short = if same_day {
+        clock.clone()
+    } else {
+        format!("{} {}", MONTHS[(m - 1) as usize], d)
+    };
+    (
+        short,
+        format!("{} {}, {} {}", MONTHS[(m - 1) as usize], d, y, clock),
+    )
 }
 
 fn render(

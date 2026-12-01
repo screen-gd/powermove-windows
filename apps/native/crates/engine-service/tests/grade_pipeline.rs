@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 //! One graded composition read five ways: the paused viewer, the playing
 //! viewer, playback from the disk render cache (the stored frame, and the
 //! picture a playing frame presents from it), what the scopes count, and the
