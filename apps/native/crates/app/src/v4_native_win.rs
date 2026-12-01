@@ -75,26 +75,85 @@ pub fn effect_options(state: &pm_kernel::state::StateSnapshot) -> Vec<Value> {
     result
 }
 /// Show `options` as a context menu in `window`, calling `choose` with the
-/// picked index (none when dismissed). Pending until a Windows menu exists.
+/// picked flattened index (`menu_item` order), none when dismissed.
+/// Presented on the GPUI pop-up surface.
 pub fn menu(
-    _window: &mut Window,
+    window: &mut Window,
     options: &[Value],
     cx: &mut App,
     choose: impl FnOnce(Option<usize>, &mut App) + 'static,
 ) {
-    let _ = options;
-    pm_shell::pending("v4 menu");
-    choose(None, cx);
+    menu_at(window, options, Place::Pointer, cx, choose);
 }
 /// `menu` at an explicit placement.
 pub fn menu_at(
     window: &mut Window,
     options: &[Value],
-    _place: Place,
+    place: Place,
     cx: &mut App,
     choose: impl FnOnce(Option<usize>, &mut App) + 'static,
 ) {
-    menu(window, options, cx, choose);
+    use pm_shell::host_model::MenuEntry;
+    // The flattened option index (`menu_item`'s pre-order) rides the row's
+    // command as `pick:N`; the pop-up fulfils the choose closure from it.
+    fn build(options: &[Value], next: &mut usize) -> Vec<MenuEntry> {
+        options
+            .iter()
+            .map(|o| {
+                let index = *next;
+                *next += 1;
+                let label = o["label"].as_str().unwrap_or_default();
+                if label == "-" || o["separator"].as_bool().unwrap_or(false) {
+                    return MenuEntry::separator();
+                }
+                let kids = children(o);
+                let mut e = MenuEntry::item(label, format!("pick:{index}"));
+                if let Some(enabled) = o["enabled"].as_bool() {
+                    e.enabled = enabled;
+                }
+                if o["checked"].as_bool().unwrap_or(false) {
+                    e.checked = true;
+                }
+                if !kids.is_empty() {
+                    e.children = build(kids, next);
+                }
+                e
+            })
+            .collect()
+    }
+    let mut next = 0;
+    let items = build(options, &mut next);
+    let anchor = match place {
+        Place::Pointer => {
+            let p = window.mouse_position();
+            [f32::from(p.x), f32::from(p.y), 0., 0.]
+        }
+        Place::Below(b) => [
+            f32::from(b.origin.x),
+            f32::from(b.origin.y),
+            f32::from(b.size.width),
+            f32::from(b.size.height),
+        ],
+        Place::Above(b) => [
+            f32::from(b.origin.x),
+            f32::from(b.origin.y),
+            f32::from(b.size.width),
+            0.,
+        ],
+    };
+    let pick: pm_shell::popup::Pick = std::rc::Rc::new(std::cell::RefCell::new(Some(Box::new(
+        choose,
+    )
+        as Box<dyn FnOnce(Option<usize>, &mut App)>)));
+    if let Some(host) = pm_shell::host_for_window(window) {
+        host.borrow().popup_requests.borrow_mut().push(
+            pm_shell::popup::Request::MenuPick { items, at: anchor, pick },
+        );
+        window.refresh();
+    } else if let Some(choose) = pick.borrow_mut().take() {
+        // No installed host (a headless test window): close unchosen.
+        choose(None, cx);
+    }
 }
 /// A screen-reader announcement; VoiceOver is macOS-only for now.
 pub fn announce(_window: &Native, _message: &str) {
