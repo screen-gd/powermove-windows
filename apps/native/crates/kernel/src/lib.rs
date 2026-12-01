@@ -134,6 +134,7 @@ fn assert_thread_bounds() {
     send_sync::<Change>();
 }
 
+mod fsx;
 pub mod locks;
 pub mod persistence;
 pub mod session;

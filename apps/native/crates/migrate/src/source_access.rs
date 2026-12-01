@@ -486,6 +486,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("Downloads")).unwrap();
         install_with(choice, activity, roots(dir), timeout)
     }
+    #[cfg(unix)]
     fn allowed(dir: &Path) {
         remember(&BTreeMap::from([(dir.join("Downloads"), Outcome::Allowed)]));
     }
@@ -512,6 +513,8 @@ mod tests {
     }
 
     /// An alias whose ancestor links into Downloads is Downloads.
+    // Creating symlinks needs a privilege on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_ancestor_into_a_guarded_folder_is_that_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -560,11 +563,14 @@ mod tests {
     }
 
     /// A FIFO's open blocks until a writer comes, as an unanswered prompt does.
+    /// Windows has no FIFOs in the file system; the tests using one are Unix-only.
+    #[cfg(unix)]
     fn fifo(path: &Path) {
         let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_unanswered_prompt_is_skipped_by_the_person_and_never_waited_on_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -595,6 +601,7 @@ mod tests {
         assert!(started.elapsed() < PROMPT_SHOWN);
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_unanswered_prompt_times_out_and_is_recorded() {
         let dir = tempfile::tempdir().unwrap();

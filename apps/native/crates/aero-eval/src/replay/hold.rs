@@ -13,6 +13,10 @@
 //! appear while the run goes (a VPN coming up) or marks the hold broken when
 //! one cannot be held. Connections that reach a holder are dropped at once;
 //! only loopback peers reach the replay.
+//!
+//! On Windows `SO_REUSEADDR` lets a socket take a port another socket
+//! holds, so [`PortHold::prove`] finds the hold open there and the replay
+//! is refused, as it is anyway without an OS sandbox (`runner::sandbox`).
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +31,7 @@ const DROP_EVERY: Duration = Duration::from_millis(20);
 
 /// Every address of every interface of this machine, IPv6 link-local ones
 /// with their scope.
+#[cfg(unix)]
 pub fn local_addresses() -> Vec<SocketAddr> {
     let mut out = Vec::new();
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -80,6 +85,76 @@ pub fn local_addresses() -> Vec<SocketAddr> {
     out
 }
 
+/// Every address of every adapter of this machine (`GetAdaptersAddresses`),
+/// IPv6 link-local ones with their scope.
+#[cfg(windows)]
+pub fn local_addresses() -> Vec<SocketAddr> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6};
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut out = Vec::new();
+    // u64 storage keeps the adapter list aligned.
+    let mut buf = vec![0u64; 2048];
+    loop {
+        let mut size = (buf.len() * 8) as u32;
+        // SAFETY: a buffer of the stated size in bytes; the list it fills
+        // is read only while the buffer lives.
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC as u32,
+                flags,
+                std::ptr::null(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        match rc {
+            0 => break,
+            // ERROR_BUFFER_OVERFLOW: `size` is what it needs.
+            111 => buf.resize((size as usize).div_ceil(8), 0),
+            _ => return out,
+        }
+    }
+    let mut adapter = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    // SAFETY: walking the linked lists GetAdaptersAddresses wrote into buf;
+    // each sockaddr is of the family it names.
+    unsafe {
+        while !adapter.is_null() {
+            let mut unicast = (*adapter).FirstUnicastAddress;
+            while !unicast.is_null() {
+                let sa = (*unicast).Address.lpSockaddr;
+                if !sa.is_null() {
+                    match (*sa).sa_family {
+                        AF_INET => {
+                            let sa = &*(sa as *const SOCKADDR_IN);
+                            let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.S_un.S_addr));
+                            out.push(SocketAddr::new(IpAddr::V4(ip), 0));
+                        }
+                        AF_INET6 => {
+                            let sa = &*(sa as *const SOCKADDR_IN6);
+                            out.push(SocketAddr::V6(SocketAddrV6::new(
+                                Ipv6Addr::from(sa.sin6_addr.u.Byte),
+                                0,
+                                0,
+                                sa.Anonymous.sin6_scope_id,
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+                unicast = (*unicast).Next;
+            }
+            adapter = (*adapter).Next;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn with_port(a: SocketAddr, port: u16) -> SocketAddr {
     let mut a = a;
     a.set_port(port);
@@ -108,7 +183,18 @@ fn holder(addr: SocketAddr) -> std::io::Result<Socket> {
 }
 
 fn unusable(e: &std::io::Error) -> bool {
-    e.raw_os_error() == Some(libc::EADDRNOTAVAIL)
+    #[cfg(unix)]
+    return e.raw_os_error() == Some(libc::EADDRNOTAVAIL);
+    #[cfg(windows)]
+    return e.kind() == std::io::ErrorKind::AddrNotAvailable;
+}
+
+/// The address is taken (`EADDRINUSE`, Windows' `WSAEADDRINUSE`).
+fn in_use(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    return e.raw_os_error() == Some(libc::EADDRINUSE);
+    #[cfg(windows)]
+    return e.kind() == std::io::ErrorKind::AddrInUse;
 }
 
 struct Shared {
@@ -223,7 +309,7 @@ impl PortHold {
                             "another socket could take port {port} on {a} (SO_REUSEADDR {reuse_addr}, SO_REUSEPORT {reuse_port})"
                         ));
                     }
-                    Err(e) if e.raw_os_error() == Some(libc::EADDRINUSE) || unusable(&e) => {}
+                    Err(e) if in_use(&e) || unusable(&e) => {}
                     Err(e) => return Err(format!("{a}: {e}")),
                 }
             }
@@ -259,7 +345,14 @@ fn try_bind(
         s.set_only_v6(v6only)?;
     }
     s.set_reuse_address(reuse_addr)?;
+    #[cfg(unix)]
     s.set_reuse_port(reuse_port)?;
+    // Windows has no SO_REUSEPORT: that way of taking the port does not
+    // exist there, which is what a refusal proves.
+    #[cfg(windows)]
+    if reuse_port {
+        return Err(std::io::ErrorKind::AddrInUse.into());
+    }
     s.bind(&a.into())?;
     s.listen(1)
 }

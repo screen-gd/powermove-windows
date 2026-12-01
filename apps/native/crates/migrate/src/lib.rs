@@ -14,6 +14,7 @@ pub mod snapshot;
 pub mod source_access;
 pub mod storage_upgrade;
 pub mod structured_clone;
+pub mod platform;
 mod wire;
 pub mod workspace;
 

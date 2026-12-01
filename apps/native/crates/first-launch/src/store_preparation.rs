@@ -4,6 +4,7 @@
 //! projects/history and secret tombstones under its save/quit/import leases first.
 //! This API deliberately cannot certify media/Keychain/whole-app Restore proof.
 use crate::disk;
+use pm_native_migrate::platform::OpenOptionsPm;
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use pm_kernel::{
@@ -14,8 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
-    os::unix::fs::OpenOptionsExt,
+    fs::{self, OpenOptions},
     path::Path,
 };
 
@@ -140,8 +140,8 @@ pub fn prepare_store(
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .private()
+        .nofollow()
         .open(parent.join(format!(".{name}.restore.lock")))?;
     lease
         .try_lock_exclusive()
@@ -183,8 +183,8 @@ pub fn prepare_store(
     // Unknown keys are retained in restore-inputs/plan; do not teach the kernel
     // unregistered schemas or flatten extension storage to make a test pass.
     disk::atomic(&stage.join("restore-store-complete.json"), &true)?;
-    File::open(&stage)?.sync_all()?;
+    pm_native_migrate::platform::open_dir(&stage)?.sync_all()?;
     fs::rename(&stage, &destination)?;
-    File::open(destination.parent().unwrap())?.sync_all()?;
+    pm_native_migrate::platform::open_dir(destination.parent().unwrap())?.sync_all()?;
     Ok(plan)
 }

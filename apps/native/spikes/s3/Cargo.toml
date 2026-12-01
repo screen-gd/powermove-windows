@@ -17,7 +17,8 @@ required-features = ["ui"]
 name = "pm-native-s3-headless"
 path = "src/headless.rs"
 
-[dependencies]
+# A macOS spike: on other systems its binaries only say so.
+[target.'cfg(target_os = "macos")'.dependencies]
 anyhow = "1"
 gpui = { package = "gpui-ce", path = "../../vendor/gpui-ce/crates/gpui", default-features = false, optional = true }
 gpui_macos = { package = "gpui_ce_macos", path = "../../vendor/gpui-ce/crates/gpui_macos", optional = true }

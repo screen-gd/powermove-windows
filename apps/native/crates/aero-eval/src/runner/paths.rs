@@ -5,10 +5,21 @@
 //! by name, so a component swapped for a symlink between a check and an open
 //! is refused, never followed, and a path the host merely names is read only
 //! when it lies inside the run.
-use std::ffi::{CString, OsStr};
+//!
+//! On Windows an anchor is a folder handle that does not share deletion:
+//! while it is open neither that folder nor any folder above it can be
+//! renamed, removed or swapped for a link (Windows refuses to rename a
+//! folder with anything open below it). Each component is opened from the
+//! anchored folder's own resolved path, its link itself and never its
+//! target, and a link is refused.
+#[cfg(unix)]
+use std::ffi::CString;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -39,18 +50,30 @@ pub enum Kind {
 /// An open folder that every access below it goes through.
 #[derive(Debug)]
 pub struct Anchor {
+    #[cfg(unix)]
     fd: OwnedFd,
+    /// The open folder, pinned (see the module notes).
+    #[cfg(windows)]
+    handle: File,
+    /// Where the open folder is, as the system resolved it.
+    #[cfg(windows)]
+    real: PathBuf,
     /// The folder's path as given (for messages and for mapping paths the
     /// host names onto it).
     pub path: PathBuf,
 }
 
+#[cfg(unix)]
 fn cstr(name: &OsStr) -> Result<CString, String> {
     CString::new(name.as_bytes()).map_err(|_| format!("{} has a NUL byte", name.display()))
 }
 
 fn err(at: &Path, e: std::io::Error) -> String {
-    if e.raw_os_error() == Some(libc::ELOOP) || e.raw_os_error() == Some(libc::ENOTDIR) {
+    #[cfg(unix)]
+    let refused = e.raw_os_error() == Some(libc::ELOOP) || e.raw_os_error() == Some(libc::ENOTDIR);
+    #[cfg(windows)]
+    let refused = e.kind() == std::io::ErrorKind::NotADirectory;
+    if refused {
         format!(
             "{} is a symlink or not a folder; the runner does not follow links",
             at.display()
@@ -60,6 +83,7 @@ fn err(at: &Path, e: std::io::Error) -> String {
     }
 }
 
+#[cfg(unix)]
 fn openat(
     dir: libc::c_int,
     name: &CString,
@@ -84,6 +108,7 @@ fn openat(
     }
 }
 
+#[cfg(unix)]
 const DIR_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
 
 /// The plain components of a relative path (no `..`, no root, no `.`).
@@ -104,6 +129,7 @@ fn parts(rel: &Path) -> Result<Vec<&OsStr>, String> {
 
 impl Anchor {
     /// Open a folder (its last component must not be a symlink).
+    #[cfg(unix)]
     pub fn open(dir: &Path) -> Result<Self, String> {
         let c = cstr(dir.as_os_str())?;
         let fd = openat(libc::AT_FDCWD, &c, DIR_FLAGS, 0).map_err(|e| err(dir, e))?;
@@ -114,6 +140,7 @@ impl Anchor {
     }
 
     /// The open folder `rel` below this one, every component unfollowed.
+    #[cfg(unix)]
     pub fn dir(&self, rel: &Path) -> Result<Anchor, String> {
         let mut fd = self.fd.try_clone().map_err(|e| e.to_string())?;
         let mut at = self.path.clone();
@@ -135,6 +162,7 @@ impl Anchor {
     }
 
     /// Read the regular file `rel` (at most [`MAX_READ`] bytes).
+    #[cfg(unix)]
     pub fn read(&self, rel: &Path) -> Result<Vec<u8>, String> {
         let (dir, name) = self.parent_of(rel)?;
         let at = dir.path.join(name);
@@ -165,6 +193,7 @@ impl Anchor {
     }
 
     /// Create the file `rel`, which must not exist yet (nor be a link).
+    #[cfg(unix)]
     pub fn create_new(&self, rel: &Path) -> Result<File, String> {
         let (dir, name) = self.parent_of(rel)?;
         let at = dir.path.join(name);
@@ -188,6 +217,7 @@ impl Anchor {
 
     /// Replace the file `rel` with `bytes`: written to a new file beside it,
     /// then renamed over it (a link at `rel` is replaced, never followed).
+    #[cfg(unix)]
     pub fn replace(&self, rel: &Path, bytes: &[u8]) -> Result<(), String> {
         let (dir, name) = self.parent_of(rel)?;
         let mut tmp = name.to_os_string();
@@ -214,6 +244,7 @@ impl Anchor {
     }
 
     /// Make the folder `name` in this folder (a single component).
+    #[cfg(unix)]
     pub fn mkdir(&self, name: &OsStr) -> Result<(), String> {
         parts(Path::new(name))?;
         // SAFETY: a valid folder fd and a NUL-terminated name.
@@ -226,6 +257,7 @@ impl Anchor {
 
     /// The entries of this folder, sorted by name, each classified without
     /// following it.
+    #[cfg(unix)]
     pub fn entries(&self) -> Result<Vec<(String, Kind)>, String> {
         let dup = self.fd.try_clone().map_err(|e| e.to_string())?;
         // SAFETY: fdopendir takes ownership of the duplicated fd; closedir
@@ -338,5 +370,166 @@ impl Anchor {
             .map_err(|_| format!("{} is outside {}", path.display(), self.path.display()))?;
         parts(rel)?;
         Ok(rel.to_path_buf())
+    }
+}
+
+/// The anchored operations on Windows (see the module notes).
+#[cfg(windows)]
+impl Anchor {
+    /// Opens `path` as an anchor: a folder handle that does not share
+    /// deletion, its last component unfollowed. A link or a non-folder is
+    /// refused as `NotADirectory`.
+    fn pin(path: &Path) -> std::io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = handle.metadata()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
+        Ok(handle)
+    }
+
+    /// Where the open folder `handle` is (`GetFinalPathNameByHandleW`).
+    fn resolved(handle: &File) -> std::io::Result<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+        let mut buf = vec![0u16; 1024];
+        loop {
+            // SAFETY: a live handle and a buffer of the stated length.
+            let n = unsafe {
+                GetFinalPathNameByHandleW(handle.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+            } as usize;
+            if n == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if n < buf.len() {
+                return Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])));
+            }
+            buf.resize(n + 1, 0);
+        }
+    }
+
+    /// Open a folder (its last component must not be a symlink).
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        let handle = Self::pin(dir).map_err(|e| err(dir, e))?;
+        let real = Self::resolved(&handle).map_err(|e| err(dir, e))?;
+        Ok(Self {
+            handle,
+            real,
+            path: dir.to_path_buf(),
+        })
+    }
+
+    /// The open folder `rel` below this one, every component unfollowed.
+    /// Each opened folder pins every folder above it, so the path it was
+    /// reached by stays its path.
+    pub fn dir(&self, rel: &Path) -> Result<Anchor, String> {
+        let mut handle = self.handle.try_clone().map_err(|e| e.to_string())?;
+        let mut real = self.real.clone();
+        let mut at = self.path.clone();
+        for n in parts(rel)? {
+            at.push(n);
+            real.push(n);
+            handle = Self::pin(&real).map_err(|e| err(&at, e))?;
+        }
+        Ok(Anchor {
+            handle,
+            real,
+            path: at,
+        })
+    }
+
+    /// Read the regular file `rel` (at most [`MAX_READ`] bytes).
+    pub fn read(&self, rel: &Path) -> Result<Vec<u8>, String> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        let (dir, name) = self.parent_of(rel)?;
+        let at = dir.path.join(name);
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir.real.join(name))
+            .map_err(|e| err(&at, e))?;
+        let m = f.metadata().map_err(|e| err(&at, e))?;
+        if m.file_type().is_symlink() {
+            return Err(err(&at, std::io::ErrorKind::NotADirectory.into()));
+        }
+        if !m.is_file() {
+            return Err(format!("{} is not a regular file", at.display()));
+        }
+        if m.len() > MAX_READ {
+            return Err(format!("{} is larger than {MAX_READ} bytes", at.display()));
+        }
+        let mut out = Vec::with_capacity(m.len() as usize);
+        Read::by_ref(&mut f)
+            .take(MAX_READ + 1)
+            .read_to_end(&mut out)
+            .map_err(|e| err(&at, e))?;
+        if out.len() as u64 > MAX_READ {
+            return Err(format!("{} is larger than {MAX_READ} bytes", at.display()));
+        }
+        Ok(out)
+    }
+
+    /// Create the file `rel`, which must not exist yet (nor be a link:
+    /// exclusive creation fails on any name that exists, a link included).
+    pub fn create_new(&self, rel: &Path) -> Result<File, String> {
+        let (dir, name) = self.parent_of(rel)?;
+        let at = dir.path.join(name);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.real.join(name))
+            .map_err(|e| err(&at, e))
+    }
+
+    /// Replace the file `rel` with `bytes`: written to a new file beside it,
+    /// then renamed over it (a link at `rel` is replaced, never followed).
+    pub fn replace(&self, rel: &Path, bytes: &[u8]) -> Result<(), String> {
+        let (dir, name) = self.parent_of(rel)?;
+        let mut tmp = name.to_os_string();
+        tmp.push(format!(".{}.tmp", std::process::id()));
+        let tmp = PathBuf::from(tmp);
+        dir.write_new(&tmp, bytes)?;
+        std::fs::rename(dir.real.join(&tmp), dir.real.join(name))
+            .map_err(|e| format!("{}: {e}", dir.path.join(name).display()))
+    }
+
+    /// Make the folder `name` in this folder (a single component).
+    pub fn mkdir(&self, name: &OsStr) -> Result<(), String> {
+        parts(Path::new(name))?;
+        std::fs::create_dir(self.real.join(name)).map_err(|e| err(&self.path.join(name), e))
+    }
+
+    /// The entries of this folder, sorted by name, each classified without
+    /// following it (a directory listing's own type, not its target's).
+    pub fn entries(&self) -> Result<Vec<(String, Kind)>, String> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(&self.real).map_err(|e| err(&self.path, e))? {
+            // Gone between the listing and the look: skip it.
+            let Ok(e) = e else { continue };
+            let Ok(t) = e.file_type() else { continue };
+            let kind = if t.is_symlink() {
+                Kind::Symlink
+            } else if t.is_dir() {
+                Kind::Dir
+            } else if t.is_file() {
+                Kind::File
+            } else {
+                Kind::Other
+            };
+            out.push((e.file_name().to_string_lossy().into_owned(), kind));
+        }
+        out.sort();
+        Ok(out)
     }
 }

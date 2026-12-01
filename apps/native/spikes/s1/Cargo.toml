@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-[dependencies]
+# A macOS spike: on other systems its binaries only say so.
+[target.'cfg(target_os = "macos")'.dependencies]
 v8 = { version = "=152.2.0", features = ["v8_enable_sandbox"] }
 serde_json = "=1.0.150"
 sha2 = "=0.10.9"

@@ -16,3 +16,7 @@ require-core = []
 libc = "0.2"
 sha2 = "0.10"
 serde_json = "1"
+
+# aero_bench's process counters on Windows.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }

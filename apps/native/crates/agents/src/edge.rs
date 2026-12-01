@@ -117,15 +117,13 @@ impl FakeKeychain {
         format!("{service}\t{account}")
     }
     fn with<T>(&self, change: impl FnOnce(&mut Items) -> (T, bool)) -> Result<T, String> {
-        use std::os::fd::AsRawFd as _;
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.0.with_extension("json.lock"))
             .map_err(|e| e.to_string())?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        // SAFETY: flock on a descriptor this function owns.
-        while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        while !crate::platform::try_lock(&lock) {
             if std::time::Instant::now() >= deadline {
                 return Err("The fake keychain is busy.".into());
             }
@@ -307,6 +305,7 @@ impl Net for Loopback {
             .write_all(head.as_bytes())
             .and_then(|()| stream.write_all(request.body))
             .map_err(|e| e.to_string())?;
+        #[cfg(unix)]
         let fd = std::os::fd::AsRawFd::as_raw_fd(&stream);
         let mut reader = BufReader::new(stream);
         // A held answer must not outlast a stop (a sign-out, a cancelled turn).
@@ -315,14 +314,31 @@ impl Net for Loopback {
                 if stop.load(Ordering::Acquire) {
                     return Err("Stopped.".into());
                 }
-                let mut poll = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: one pollfd for a descriptor this function owns.
-                if unsafe { libc::poll(&mut poll, 1, 100) } != 0 {
-                    break;
+                #[cfg(unix)]
+                {
+                    let mut poll = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: one pollfd for a descriptor this function owns.
+                    if unsafe { libc::poll(&mut poll, 1, 100) } != 0 {
+                        break;
+                    }
+                }
+                // Windows: a 100 ms peek stands in for poll; the stream's
+                // own timeout is put back before anything reads.
+                #[cfg(windows)]
+                {
+                    let stream = reader.get_ref();
+                    let before = stream.read_timeout().map_err(|e| e.to_string())?;
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(100)));
+                    let peeked = stream.peek(&mut [0u8; 1]);
+                    let _ = stream.set_read_timeout(before);
+                    match peeked {
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                        _ => break,
+                    }
                 }
             }
             Ok(())

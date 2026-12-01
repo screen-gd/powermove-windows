@@ -13,13 +13,12 @@
 //! machine that stalls longer is no longer excluded by the lock. What then
 //! protects its save in progress is the save's own record
 //! ([`crate::project_io::Owner`]): another machine never settles it unasked.
+use crate::fsx;
 use pm_model::json::{Value, parse};
-use std::os::{
-    fd::AsRawFd,
-    unix::{
-        ffi::OsStrExt,
-        fs::{OpenOptionsExt, PermissionsExt},
-    },
+#[cfg(unix)]
+use std::os::unix::{
+    ffi::OsStrExt,
+    fs::{OpenOptionsExt, PermissionsExt},
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -41,10 +40,13 @@ pub fn pid_alive(pid: u32) -> bool {
         return false;
     }
     // EPERM means alive, owned by another user.
+    #[cfg(unix)]
     unsafe {
         libc::kill(pid as i32, 0) == 0
             || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
+    #[cfg(windows)]
+    fsx::pid_alive(pid)
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CopyReason {
@@ -98,13 +100,7 @@ impl Drop for LockedFile {
         }
         // Release only after the last heartbeat/record write, including failed
         // initialization and failed thread spawn. Never unlink the stable inode.
-        loop {
-            if unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) } == 0
-                || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
-            {
-                break;
-            }
-        }
+        fsx::unlock(&self.file);
     }
 }
 
@@ -117,9 +113,8 @@ pub struct FileLock {
 }
 /// Whether `path` still names the file open as `file`.
 fn names(path: &Path, file: &File) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (fs::symlink_metadata(path), file.metadata()) {
-        (Ok(at), Ok(held)) => at.dev() == held.dev() && at.ino() == held.ino(),
+    match (fsx::path_id(path), fsx::file_id(file)) {
+        (Ok(at), Ok(held)) => at == held,
         _ => false,
     }
 }
@@ -130,28 +125,18 @@ impl FileLock {
     /// [`Self::acquire`] on a volume that is (`local`) or is not one only
     /// this Mac writes.
     fn acquire_on(path: &Path, local: bool) -> io::Result<Self> {
-        let (file, created) = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-        {
+        let (file, created) = match fsx::open_nofollow(
+            OpenOptions::new().read(true).write(true).create_new(true),
+            path,
+        ) {
             Ok(file) => (file, true),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(path)?,
+                fsx::open_nofollow(OpenOptions::new().read(true).write(true), path)?,
                 false,
             ),
             Err(e) => return Err(e),
         };
-        // SAFETY: live file descriptor, non-blocking advisory exclusive lock.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        fsx::try_lock(&file)?;
         let mut file = LockedFile {
             file,
             owns_record: false,
@@ -252,18 +237,14 @@ impl FileLock {
             fs::create_dir_all(dir)?;
         }
         for _ in 0..32 {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(path)?;
-            // SAFETY: live file descriptor, non-blocking advisory exclusive lock.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create(true).truncate(false);
+            // On Windows the lock folder is in the user's own profile,
+            // already private to them.
+            #[cfg(unix)]
+            options.mode(0o600);
+            let file = fsx::open_nofollow(&mut options, path)?;
+            fsx::try_lock(&file)?;
             let mut locked = LockedFile {
                 file,
                 owns_record: false,
@@ -308,7 +289,9 @@ fn hide(path: &Path) {
         // SAFETY: a valid C path; a failure only leaves the file visible.
         unsafe { libc::chflags(c.as_ptr(), libc::UF_HIDDEN) };
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    fsx::hide(path);
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = path;
 }
 /// The flock carrier must keep its inode. Ownership is published atomically in
@@ -348,32 +331,48 @@ impl Drop for FileLock {
 /// or cache folder, which the system may clean under a held lock), found
 /// through the user's account, not the environment.
 pub fn user_lock_root() -> PathBuf {
-    // SAFETY: getpwuid returns a pointer to static storage or null; the
-    // directory is copied out before anything else is called.
-    let home = unsafe {
-        let entry = libc::getpwuid(libc::getuid());
-        (!entry.is_null() && !(*entry).pw_dir.is_null()).then(|| {
-            PathBuf::from(std::ffi::OsStr::from_bytes(
-                std::ffi::CStr::from_ptr((*entry).pw_dir).to_bytes(),
-            ))
-        })
-    }
-    .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-    match home {
-        Some(home) => home.join("Library/Application Support/Powermove Locks"),
+    // Windows: the user's local application data, also found through
+    // their account.
+    #[cfg(windows)]
+    return match fsx::local_app_data() {
+        Some(local) => local.join("Powermove Locks"),
         None => std::env::temp_dir().join("com.powermove.locks"),
+    };
+    #[cfg(unix)]
+    {
+        // SAFETY: getpwuid returns a pointer to static storage or null; the
+        // directory is copied out before anything else is called.
+        let home = unsafe {
+            let entry = libc::getpwuid(libc::getuid());
+            (!entry.is_null() && !(*entry).pw_dir.is_null()).then(|| {
+                PathBuf::from(std::ffi::OsStr::from_bytes(
+                    std::ffi::CStr::from_ptr((*entry).pw_dir).to_bytes(),
+                ))
+            })
+        }
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        match home {
+            Some(home) => home.join("Library/Application Support/Powermove Locks"),
+            None => std::env::temp_dir().join("com.powermove.locks"),
+        }
     }
 }
 /// A volume only this Mac writes (`MNT_LOCAL`), where flock is authoritative.
+/// On Windows: any volume that is not a network share.
 pub(crate) fn is_local_volume(path: &Path) -> bool {
-    let Ok(c) = std::ffi::CString::new(existing(path).as_os_str().as_bytes()) else {
-        return false;
-    };
-    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: valid path and output storage, read only on success.
-    unsafe {
-        libc::statfs(c.as_ptr(), stat.as_mut_ptr()) == 0
-            && stat.assume_init().f_flags & libc::MNT_LOCAL as u32 != 0
+    #[cfg(windows)]
+    return fsx::is_local_volume(existing(path));
+    #[cfg(unix)]
+    {
+        let Ok(c) = std::ffi::CString::new(existing(path).as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: valid path and output storage, read only on success.
+        unsafe {
+            libc::statfs(c.as_ptr(), stat.as_mut_ptr()) == 0
+                && stat.assume_init().f_flags & libc::MNT_LOCAL as u32 != 0
+        }
     }
 }
 /// The record lock beside a project on a volume other machines write.
@@ -385,6 +384,7 @@ pub fn project_lock_path(project: &Path) -> PathBuf {
 /// A save replaces the file's own inode every time; its place stays, and a
 /// rename or move is followed by taking the lock of the new place.
 pub fn local_lock_path(root: &Path, project: &Path) -> io::Result<PathBuf> {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     // The name as the volume stores it (case, normalization), if it exists.
     let project = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
@@ -395,9 +395,22 @@ pub fn local_lock_path(root: &Path, project: &Path) -> io::Result<PathBuf> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let folder = fs::metadata(folder)?;
-    let mut key = format!("{}:{}:", folder.dev(), folder.ino()).into_bytes();
-    key.extend_from_slice(name.as_bytes());
+    #[cfg(unix)]
+    let key = {
+        let folder = fs::metadata(folder)?;
+        let mut key = format!("{}:{}:", folder.dev(), folder.ino()).into_bytes();
+        key.extend_from_slice(name.as_bytes());
+        key
+    };
+    // Windows: the folder's volume serial and file index, and the name's
+    // platform encoding (stable on this platform; the key never leaves it).
+    #[cfg(windows)]
+    let key = {
+        let folder = fsx::path_info(folder, true)?;
+        let mut key = format!("{}:{}:", folder.dev, folder.ino).into_bytes();
+        key.extend_from_slice(name.as_encoded_bytes());
+        key
+    };
     Ok(root.join(format!("{}.lock", &pm_model::hash::sha256_hex(&key)[..32])))
 }
 /// Exclusive use of the project file `project` among the instances that can
@@ -441,6 +454,13 @@ pub fn is_synced(path: &Path) -> bool {
                 || s.starts_with("com~apple~clouddocs")
         })
     }
+    /// Windows: a cloud-files provider (OneDrive and the like) marks what it
+    /// keeps with cloud attributes.
+    #[cfg(windows)]
+    fn provided(path: &Path) -> bool {
+        fsx::is_cloud_file(path)
+    }
+    #[cfg(unix)]
     fn provided(path: &Path) -> bool {
         let Ok(p) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
             return false;
@@ -473,6 +493,20 @@ fn existing(path: &Path) -> &Path {
     }
     p
 }
+/// Windows: the file's read-only attribute, a read-only volume, or a
+/// read-only file in the way. A folder's read-only attribute only marks it
+/// customized in Explorer and is not a write permission, so folders are
+/// judged by their volume alone.
+#[cfg(windows)]
+pub fn is_read_only(path: &Path) -> bool {
+    let p = existing(path);
+    match fs::metadata(p) {
+        Ok(m) if !m.is_dir() && m.permissions().readonly() => true,
+        Ok(_) => fsx::volume_read_only(p),
+        Err(_) => true,
+    }
+}
+#[cfg(unix)]
 pub fn is_read_only(path: &Path) -> bool {
     let p = existing(path);
     if fs::metadata(p)
@@ -527,14 +561,9 @@ pub fn electron_owner(profile: &Path) -> ElectronOwner {
     let Some((host, pid)) = value.trim().rsplit_once('-') else {
         return ElectronOwner::Unknown;
     };
-    let mut hostname = [0i8; 256];
-    // SAFETY: writable hostname buffer; NUL ensured by final initialized byte.
-    unsafe {
-        if libc::gethostname(hostname.as_mut_ptr(), 255) != 0 {
-            return ElectronOwner::Unknown;
-        }
-    }
-    let local = unsafe { std::ffi::CStr::from_ptr(hostname.as_ptr()) }.to_string_lossy();
+    let Some(local) = fsx::hostname() else {
+        return ElectronOwner::Unknown;
+    };
     if host != local {
         return ElectronOwner::Unknown;
     }
@@ -649,7 +678,9 @@ mod record_tests {
     }
 }
 
-#[cfg(test)]
+// fork() and descriptor inheritance are Unix-only; Windows handles are
+// not inherited unless asked for.
+#[cfg(all(test, unix))]
 mod inheritance_tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Component, Path, PathBuf},
 };
 
@@ -101,6 +101,8 @@ pub trait Host {
 }
 pub struct Workspace<H: Host> {
     root: PathBuf,
+    // Read by the descriptor-confined writes, which are Unix only.
+    #[cfg_attr(not(unix), allow(dead_code))]
     archive: PathBuf,
     authority: Authority,
     host: H,
@@ -339,6 +341,7 @@ impl<H: Host> Workspace<H> {
         {
             use std::{
                 ffi::CString,
+                io::Write,
                 os::{
                     fd::{AsRawFd, FromRawFd},
                     unix::ffi::OsStrExt,
@@ -449,6 +452,7 @@ fn integer(v: &Value, key: &str, default: u64, min: u64, max: u64) -> io::Result
     Ok(n.clamp(min, max))
 }
 /// Lists an already-opened directory descriptor without re-resolving its path.
+#[cfg(unix)]
 fn list_dir(file: &File) -> io::Result<Vec<(String, bool)>> {
     use std::os::fd::AsRawFd;
     #[cfg(target_os = "linux")]
@@ -497,8 +501,106 @@ fn list_dir(file: &File) -> io::Result<Vec<(String, bool)>> {
         Ok(out)
     }
 }
+/// Lists an open folder by the path the system resolves for its handle. The
+/// handle pins that path ([`open_relative`]), so it is the folder's own.
+#[cfg(windows)]
+fn list_dir(file: &File) -> io::Result<Vec<(String, bool)>> {
+    fs::read_dir(final_path(file)?)?
+        .map(|v| {
+            v.map(|v| {
+                (
+                    v.file_name().to_string_lossy().into_owned(),
+                    v.file_type().is_ok_and(|t| t.is_dir()),
+                )
+            })
+        })
+        .collect()
+}
+
+/// Where the open `file` is (`GetFinalPathNameByHandleW`).
+#[cfg(windows)]
+fn final_path(file: &File) -> io::Result<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut buf = vec![0u16; 1024];
+    loop {
+        // SAFETY: a live handle and a buffer of the stated length.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+        } as usize;
+        if n == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n < buf.len() {
+            return Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])));
+        }
+        buf.resize(n + 1, 0);
+    }
+}
+
+/// Opens `path` itself, never a link's target: a folder without sharing
+/// deletion, which pins it and (Windows refuses to rename a folder with
+/// anything open below it) every folder above it; a file for reading. A
+/// link, or a file where a folder belongs, is refused.
+#[cfg(windows)]
+fn pin(path: &Path, directory: bool) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    if directory {
+        options
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    } else {
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || (directory && !meta.is_dir()) {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok(file)
+}
+
+/// [`open_relative`] on Windows: each component is opened from the path of
+/// the pinned folder above it, as itself and never through a link.
+#[cfg(windows)]
+pub(crate) fn open_relative(
+    root: &Path,
+    relative: &Path,
+    directory: bool,
+    create: bool,
+) -> io::Result<File> {
+    let mut current = pin(root, true)?;
+    let mut at = final_path(&current)?;
+    let parts = relative
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect::<Vec<_>>();
+    for (i, part) in parts.iter().enumerate() {
+        let Component::Normal(part) = part else {
+            return Err(error("Invalid workspace path"));
+        };
+        let is_dir = i + 1 < parts.len() || directory;
+        at.push(part);
+        if create && is_dir {
+            if let Err(e) = fs::create_dir(&at) {
+                if e.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(e);
+                }
+            }
+        }
+        current = pin(&at, is_dir)?;
+    }
+    Ok(current)
+}
+
 /// Every ancestor is opened relative to an owned directory descriptor. A rename
 /// or symlink swap cannot redirect later operations outside that directory.
+#[cfg(unix)]
 pub(crate) fn open_relative(
     root: &Path,
     relative: &Path,

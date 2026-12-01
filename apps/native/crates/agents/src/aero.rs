@@ -824,6 +824,14 @@ fn checkpoint_session(runtime: &mut Runtime, writer: &JournalWriter, deadline: I
     }
 }
 
+/// Windows: the core has no readiness descriptor there; the caller's loop
+/// polls again after the same 4 ms.
+#[cfg(windows)]
+fn wait_ready(_: &Runtime) {
+    std::thread::sleep(std::time::Duration::from_millis(4));
+}
+
+#[cfg(unix)]
 fn wait_ready(runtime: &Runtime) {
     use std::os::fd::AsRawFd;
     let Some(fd) = runtime.ready_fd() else {

@@ -72,6 +72,7 @@ fn allocations() -> u64 {
 // ---------------------------------------------------------------------------
 
 /// Instructions the process has retired.
+#[cfg(target_os = "macos")]
 fn instructions() -> u64 {
     // SAFETY: an all-zero rusage_info_v4 is valid; the call fills it.
     unsafe {
@@ -85,6 +86,7 @@ fn instructions() -> u64 {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn resident() -> u64 {
     // SAFETY: as instructions(); PROC_PIDTASKINFO writes a proc_taskinfo.
     unsafe {
@@ -101,6 +103,7 @@ fn resident() -> u64 {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn threads() -> i32 {
     // SAFETY: as resident().
     unsafe {
@@ -114,6 +117,59 @@ fn threads() -> i32 {
             size,
         );
         info.pti_threadnum
+    }
+}
+
+/// Windows has no retired-instruction count without a kernel profiling
+/// session: instruction rows read 0 there, and only wall time compares.
+#[cfg(windows)]
+fn instructions() -> u64 {
+    0
+}
+
+/// The process's working set (`GetProcessMemoryInfo`), Windows' resident size.
+#[cfg(windows)]
+fn resident() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain data of the stated size, filled by the call.
+    unsafe {
+        let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size);
+        counters.WorkingSetSize as u64
+    }
+}
+
+/// The process's thread count, from a Toolhelp snapshot of this process.
+#[cfg(windows)]
+fn threads() -> i32 {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let pid = std::process::id();
+    // SAFETY: the snapshot handle is checked and closed; entries are plain
+    // data with their size set as the calls require.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut count = 0;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32ProcessID == pid {
+                count = entry.cntThreads as i32;
+                break;
+            }
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+        count
     }
 }
 
@@ -283,6 +339,14 @@ fn session(tools: &[Tool<'static>], journaled: bool) -> Session {
     }
 }
 
+/// Windows: the core has no ready descriptor there; the pump polls after a
+/// millisecond's sleep.
+#[cfg(windows)]
+fn wait_ready(_: &Runtime, timeout_ms: i32) {
+    std::thread::sleep(Duration::from_millis(timeout_ms.clamp(0, 1) as u64));
+}
+
+#[cfg(unix)]
 fn wait_ready(runtime: &Runtime, timeout_ms: i32) {
     use std::os::fd::AsRawFd;
     let Some(fd) = runtime.ready_fd() else { return };

@@ -104,14 +104,14 @@ impl DiskMediaRecord {
     /// Open the exact bytes, refusing links and cloud placeholders before reading.
     /// Full verification deliberately ignores mtime as an identity shortcut.
     pub fn open_verified(&self) -> Result<File> {
-        use std::os::unix::fs::MetadataExt;
+        use crate::platform::MetadataExt;
         let path = self
             .owned_path
             .as_ref()
             .or(self.source_path.as_ref())
             .ok_or_else(|| anyhow::anyhow!("media has no payload"))?;
         let mut file = open_regular(path)?;
-        let before = file.metadata()?;
+        let before = crate::platform::fstat(&file)?;
         ensure!(before.len() == self.size, "media length changed");
         let mut hash = Sha256::new();
         let mut total = 0u64;
@@ -125,9 +125,9 @@ impl DiskMediaRecord {
             ensure!(total <= self.size, "media length changed");
             hash.update(&buffer[..n]);
         }
-        let after = file.metadata()?;
-        let current = fs::symlink_metadata(path)?;
-        let identity = |m: &fs::Metadata| {
+        let after = crate::platform::fstat(&file)?;
+        let current = crate::platform::lstat(path)?;
+        let identity = |m: &crate::platform::Meta| {
             (
                 m.dev(),
                 m.ino(),
@@ -207,6 +207,10 @@ pub fn is_resident(path: &Path) -> Result<bool> {
         if metadata.st_flags() & 0x4000_0000 != 0 {
             return Ok(false);
         }
+    }
+    #[cfg(windows)]
+    if crate::platform::dataless(&metadata) {
+        return Ok(false);
     }
     // A link that couldn't be resolved to a real file (dangling, or pointing
     // at a folder) is media that isn't here: the project keeps it offline.

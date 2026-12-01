@@ -36,13 +36,52 @@ pub struct Stat {
     pub len: u64,
 }
 
-fn stat(metadata: &std::fs::Metadata) -> Stat {
-    use std::os::unix::fs::MetadataExt;
-    Stat {
-        dev: metadata.dev(),
-        ino: metadata.ino(),
-        len: metadata.len(),
+/// The [`Stat`] of `path`, whose metadata is `metadata`. Windows keeps the
+/// identity (volume serial, file index) on the file's handle, so `path` is
+/// opened for its attributes; an identity that cannot be read is 0.
+fn stat(path: &Path, metadata: &std::fs::Metadata) -> Stat {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        Stat {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            len: metadata.len(),
+        }
     }
+    #[cfg(windows)]
+    {
+        let (dev, ino) = file_id(path).unwrap_or((0, 0));
+        Stat {
+            dev,
+            ino,
+            len: metadata.len(),
+        }
+    }
+}
+
+/// The volume serial number and file index of what `path` names.
+#[cfg(windows)]
+fn file_id(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+        GetFileInformationByHandle,
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    // SAFETY: plain data filled by the call on a live handle.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((
+        info.dwVolumeSerialNumber as u64,
+        (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64,
+    ))
 }
 
 /// What a linked folder holds on disk: its directories and media files,
@@ -74,7 +113,7 @@ impl Tree {
             root: root.to_path_buf(),
             ..Default::default()
         };
-        tree.dirs.insert(root.to_path_buf(), stat(&metadata));
+        tree.dirs.insert(root.to_path_buf(), stat(root, &metadata));
         tree.walk(root);
         Some(tree)
     }
@@ -93,10 +132,11 @@ impl Tree {
                 continue;
             };
             if metadata.is_dir() {
-                self.dirs.insert(path.clone(), stat(&metadata));
+                self.dirs.insert(path.clone(), stat(&path, &metadata));
                 self.walk(&path);
             } else if metadata.is_file() && media(&path) {
-                self.files.insert(path, stat(&metadata));
+                let s = stat(&path, &metadata);
+                self.files.insert(path, s);
             }
         }
     }
@@ -115,7 +155,7 @@ impl Tree {
                     self.files.retain(|p, _| !p.starts_with(dir));
                 }
                 Some(metadata) => {
-                    self.dirs.insert(dir.clone(), stat(&metadata));
+                    self.dirs.insert(dir.clone(), stat(dir, &metadata));
                     // Direct children are read again below.
                     let parent_is = |p: &Path| p.parent() == Some(dir.as_path());
                     self.files.retain(|p, _| !parent_is(p));
@@ -144,11 +184,12 @@ impl Tree {
                         };
                         if metadata.is_dir() {
                             if !self.dirs.contains_key(&path) {
-                                self.dirs.insert(path.clone(), stat(&metadata));
+                                self.dirs.insert(path.clone(), stat(&path, &metadata));
                                 self.walk(&path);
                             }
                         } else if metadata.is_file() && media(&path) {
-                            self.files.insert(path, stat(&metadata));
+                            let s = stat(&path, &metadata);
+                self.files.insert(path, s);
                         }
                     }
                 }

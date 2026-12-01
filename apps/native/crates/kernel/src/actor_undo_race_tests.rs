@@ -6,7 +6,6 @@
 //! the Undo was answered at once, inside the agent's edit.
 
 use std::path::PathBuf;
-use std::time::Instant;
 
 use crate::Origin;
 use crate::actor::{KernelActor, KernelHandle};
@@ -41,9 +40,9 @@ fn opacity(v: f64) -> Call {
 /// A project with the person's finished step (opacity 100 → 40).
 fn fixture(id: &str, undo_wait_limit: Option<Duration>) -> (Temp, KernelActor, KernelHandle) {
     let root = Temp(std::env::temp_dir().join(format!(
-        "pm-kernel-undo-race-{id}-{}-{:?}",
+        "pm-kernel-undo-race-{id}-{}-{}",
         std::process::id(),
-        Instant::now()
+        crate::new_id("t")
     )));
     std::fs::create_dir_all(&root.0).unwrap();
     let actor = KernelActor::spawn(KernelConfig {

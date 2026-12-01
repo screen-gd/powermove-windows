@@ -376,12 +376,24 @@ fn read_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Windows: the same loop over a positioned read, which threads sharing the
+/// file cannot disturb (a seek and a read could interleave with theirs).
 #[cfg(not(unix))]
 fn read_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-    use std::io::Read;
-    let mut f = file;
-    f.seek(SeekFrom::Start(offset))?;
-    f.read_exact(buf)
+    let mut done = 0;
+    while done < buf.len() {
+        let n = durable::read_retry(|| {
+            crate::fsx::read_at(file, &mut buf[done..], offset + done as u64)
+        })?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "The project container is truncated.",
+            ));
+        }
+        done += n;
+    }
+    Ok(())
 }
 
 /// `readIncrementalIndex` (footer, checksum, `validateProjectIndex`), media
@@ -810,7 +822,7 @@ impl SavePlan {
         let mut index: Option<Vec<Record>> = None;
         if let (Some(prev), true) = (previous, self.reuse_previous) {
             let file = File::open(dest).map_err(|e| io_err(dest, e))?;
-            let stat = durable::stat_of(&file.metadata().map_err(|e| io_err(dest, e))?);
+            let stat = durable::stat_file(&file).map_err(|e| io_err(dest, e))?;
             if !prev.stat.same_file(&stat) {
                 return Err(ProjectIoError::ChangedOnDisk);
             }
@@ -946,7 +958,7 @@ impl SavePlan {
                     record.offset = new_offset;
                     written_records.push(i);
                 }
-                let stat = durable::stat_of(&src.metadata().map_err(|e| io_err(dest, e))?);
+                let stat = durable::stat_file(&src).map_err(|e| io_err(dest, e))?;
                 if previous.is_some_and(|p| !p.stat.same_file(&stat)) {
                     return Err(ProjectIoError::ChangedOnDisk);
                 }
@@ -1399,8 +1411,8 @@ fn write_media(
             // until the copy ends: an item without a checksum (PMV3) has
             // nothing else to prove its bytes.
             let held = |src: &File| -> Result<bool, ProjectIoError> {
-                let meta = src.metadata().map_err(|e| io_err(&version.path, e))?;
-                Ok(durable::stat_of(&meta).same_file(&version.stat))
+                let now = durable::stat_file(src).map_err(|e| io_err(&version.path, e))?;
+                Ok(now.same_file(&version.stat))
             };
             if !held(&src)? {
                 return Err(changed());
