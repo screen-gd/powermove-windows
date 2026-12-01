@@ -214,6 +214,22 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "square.dashed" => g(drawn!("dashed")),
         "lightbulb" => g(pierre!("BulbFill")),
         "square.stack.3d.up" | "square.stack.3d.down.right" => g(pierre!("Layers")),
+        // The palette's leading row glyphs (`spotlight::row_symbol` names).
+        "doc.on.doc" => g(drawn!("copy")),
+        "arrow.uturn.backward" => g(drawn!("undo")),
+        "arrow.uturn.forward" => Some(Glyph {
+            svg: drawn!("undo"),
+            turns: 0,
+            mirror: true,
+            size: 1.,
+            color: None,
+            full_color: false,
+        }),
+        "keyboard" => g(drawn!("keyboard")),
+        "square.3.layers.3d" => g(pierre!("Layers")),
+        "sidebar.left" => g(drawn!("sidebar-left")),
+        "rectangle.3.group" => g(drawn!("blocks")),
+        "command" => g(drawn!("command")),
         // Agent provider marks in the composer model picker.
         "provider.openai" => g(drawn!("provider-openai")),
         "provider.claude" => g(drawn!("provider-claude")),

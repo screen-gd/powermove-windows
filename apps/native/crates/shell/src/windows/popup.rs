@@ -8,12 +8,13 @@
 //! Placement follows `transient::popup_frame`: below an anchor when it
 //! fits, above otherwise, kept inside the owning window's viewport.
 use gpui::{prelude::*, *};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::host_model::MenuEntry;
 use crate::menu;
+use crate::symbol::{self, Weight};
 use crate::text::{TextEvent, TextField, TextKind};
 use crate::transient::{Choice, Picker, PickerRow};
 use crate::win::host::Host;
@@ -26,6 +27,8 @@ const PALETTE_RADIUS: f32 = 20.;
 const ROW_INSET: f32 = 8.;
 /// The palette's search band (`spotlight::HEADER`).
 const PALETTE_HEADER: f32 = 52.;
+/// The palette's row height (`popup_shape` row for `Surface::Palette`).
+const PALETTE_ROW: f32 = 34.;
 /// The hint band under palette rows (`spotlight::FOOTER`).
 const PALETTE_FOOTER: f32 = 32.;
 /// `PALETTE_SEARCH_PAGE`: the most rows the palette lists.
@@ -42,6 +45,77 @@ const ANCHOR_GAP: f32 = 4.;
 const FIELD_PLACEHOLDER: &str = "Search fields";
 /// One type-ahead keystroke's lifetime inside the buffer.
 const TYPE_AHEAD: Duration = Duration::from_millis(900);
+
+/// The palette row's leading-glyph ink (`spotlight::Tone` on the Mac).
+#[derive(Clone, Copy)]
+enum Tone {
+    Neutral,
+    Danger,
+    Effect,
+    Layer,
+}
+
+/// The palette row's leading glyph by command and category — the Mac
+/// `spotlight::row_symbol` table.
+fn palette_row_symbol(command: &str, category: &str) -> (&'static str, Tone) {
+    let command = command.split('\u{1f}').next().unwrap_or_default();
+    match (command, category) {
+        (
+            "delete"
+            | "rippleDelete"
+            | "liftWorkArea"
+            | "extractWorkArea"
+            | "deleteWorkspace"
+            | "deleteKeyframes"
+            | "removeEffect"
+            | "viewer.deleteRendered",
+            _,
+        ) => ("trash", Tone::Danger),
+        ("duplicate" | "contextCopy", _) => ("doc.on.doc", Tone::Neutral),
+        (
+            "split" | "contextCut" | "splitTextWords" | "splitTextCharacters" | "splitTextLines",
+            _,
+        ) => ("scissors", Tone::Neutral),
+        ("undo" | "contextUndo", _) => ("arrow.uturn.backward", Tone::Neutral),
+        ("redo" | "contextRedo", _) => ("arrow.uturn.forward", Tone::Neutral),
+        ("deselect" | "contextSelectAll", _) => ("square.dashed", Tone::Neutral),
+        ("keyboardShortcuts", _) => ("keyboard", Tone::Neutral),
+        ("palette.addEffect", _) | (_, "Effect") => ("sparkles", Tone::Effect),
+        ("palette.selectLayer", _) | (_, "Layer") => ("square.3.layers.3d", Tone::Layer),
+        ("export" | "exportCaptions", _) | (_, "Export") => {
+            ("square.and.arrow.up", Tone::Neutral)
+        }
+        (_, "Panels") => ("sidebar.left", Tone::Neutral),
+        (_, "Workspace") => ("rectangle.3.group", Tone::Neutral),
+        (_, "View") => ("eye", Tone::Neutral),
+        _ => ("command", Tone::Neutral),
+    }
+}
+
+/// A tone's row ink (`spotlight::RowTheme::icon_ink`), lit-aware.
+fn tone_ink(tone: Tone, lit: bool, t: &pm_design::Tokens) -> u32 {
+    let c = &t.colors;
+    match (tone, lit) {
+        (Tone::Danger, true) => c.selected_danger,
+        (Tone::Danger, false) => c.danger,
+        (Tone::Effect, _) => {
+            if t.scheme == pm_design::Scheme::Light {
+                0x7052a5
+            } else {
+                0xbba4e7
+            }
+        }
+        (Tone::Layer, _) => {
+            if t.scheme == pm_design::Scheme::Light {
+                0x387064
+            } else {
+                0x8bc2b7
+            }
+        }
+        (Tone::Neutral, true) => c.text,
+        (Tone::Neutral, false) => c.secondary,
+    }
+}
 /// The Mac `fade` opening time (`motion.menu_fade` honours reduce-motion).
 fn fade_in(t: &pm_design::Tokens) -> Duration {
     let seconds = if t.accessibility.reduce_motion {
@@ -168,7 +242,9 @@ pub fn capture_open(path: &std::path::Path, cx: &mut App) {
                     i
                 );
                 let target = path.with_file_name(name);
-                if let Err(e) = crate::win::capture_window(hwnd, &target) {
+                // Screen capture, not PrintWindow: a transparent pop-up's
+                // un-painted pixels must show what sits behind it.
+                if let Err(e) = crate::win::capture_screen_region(hwnd, &target) {
                     eprintln!("popup capture failed: {e:#}");
                 }
             }
@@ -444,7 +520,9 @@ fn menu_rows(items: &[MenuEntry]) -> Vec<MenuRow> {
     let mut rows = Vec::new();
     for entry in items {
         let header = entry.header;
-        let separator = entry.label == "-" || entry.command == "-";
+        // `MenuEntry::separator()` is an empty entry (host_model: "an empty
+        // label is a separator"); older callers pass a literal dash.
+        let separator = entry.label.is_empty() || entry.label == "-" || entry.command == "-";
         rows.push(MenuRow {
             label: windows_label(&entry.label),
             shortcut: entry_shortcut(entry),
@@ -479,6 +557,12 @@ pub struct Popup {
     hover: Option<usize>,
     /// A menu's type-ahead buffer and when it was last appended to.
     typed: (String, Instant),
+    /// Vertical scroll inside a card whose rows pass `CARD_MAX_H`
+    /// (NSMenu scrolls tall menus; the clipped edges fade).
+    scroll: f32,
+    /// A card height change in flight: `(started, from, to)` — the Mac
+    /// resizes the palette to its rows over 0.15 s ease-out, top edge kept.
+    resizing: Option<(Instant, f32, f32)>,
     /// The search field, when the surface has one (palette, field picker).
     search: Option<Entity<TextField>>,
     /// `open_menu`'s dismiss command, sent when the card closes unused.
@@ -532,6 +616,8 @@ impl Popup {
             keyed: None,
             hover: None,
             typed: (String::new(), Instant::now() - TYPE_AHEAD),
+            scroll: 0.,
+            resizing: None,
             search,
             dismiss,
             completion,
@@ -611,15 +697,21 @@ impl Popup {
                 })
             },
         );
-        if let Ok(handle) = handle {
-            let any: AnyWindowHandle = handle.into();
-            if let Some(entity) = any.downcast::<Popup>().and_then(|h| h.entity(&*cx).ok()) {
-                note(Open { window: any, entity: entity.downgrade() });
+        match handle {
+            Ok(handle) => {
+                let any: AnyWindowHandle = handle.into();
+                if let Some(entity) = any
+                    .downcast::<Popup>()
+                    .and_then(|h| h.entity(&*cx).ok())
+                {
+                    note(Open { window: any, entity: entity.downgrade() });
+                }
+                // An unfocused pop-up isn't activated on show, so its first
+                // frame never schedules; ask for it explicitly.
+                let _ = any.update(cx, |_, window, _| window.refresh());
+                self.child = Some(any);
             }
-            // An unfocused pop-up isn't activated on show, so its first
-            // frame never schedules; ask for it explicitly.
-            let _ = any.update(cx, |_, window, _| window.refresh());
-            self.child = Some(any);
+            Err(_) => crate::win::host::pending("submenu window"),
         }
     }
 
@@ -891,6 +983,10 @@ impl Popup {
                 };
                 self.keyed = next;
                 self.hover = None;
+                if let Some(at) = next {
+                    let t = self.host.borrow().tokens.clone();
+                    self.scroll_row_into_view(at, window, &t);
+                }
                 cx.notify();
             }
             _ => {
@@ -934,10 +1030,14 @@ impl Popup {
         }
     }
 
-    /// The card's drawn row height (`t.metrics.row` for menus; the palette's
-    /// content row is the same step on the Mac).
+    /// The card's drawn row height (`t.metrics.row` for menus; the Mac
+    /// palette's `shape.row` is 34).
     fn row_h(&self, t: &pm_design::Tokens) -> f32 {
-        t.metrics.row
+        if self.surface == Surface::Palette {
+            PALETTE_ROW
+        } else {
+            t.metrics.row
+        }
     }
 
     /// The number of visible body rows (menu entries or picker rows).
@@ -948,13 +1048,107 @@ impl Popup {
         }
     }
 
+    /// The fixed chrome above/below the scrollable body: the search band,
+    /// its hairline, and the palette's footer.
+    fn body_chrome(&self, t: &pm_design::Tokens, has_search: bool) -> f32 {
+        let mut h = 0.;
+        if has_search {
+            h += if self.surface == Surface::Palette {
+                PALETTE_HEADER
+            } else {
+                t.metrics.control + t.metrics.gap
+            } + 1.;
+        }
+        if self.surface == Surface::Palette {
+            h += PALETTE_FOOTER + 1.;
+        }
+        h
+    }
+
+    /// The visible body height inside the card window.
+    fn view_h(&self, window: &Window, t: &pm_design::Tokens) -> f32 {
+        f32::from(window.bounds().size.height)
+            - self.body_chrome(t, self.search.is_some())
+            - ROW_INSET * 2.
+    }
+
+    /// How far the rows can scroll (0 when they all fit).
+    fn max_scroll(&self, window: &Window, t: &pm_design::Tokens) -> f32 {
+        (self.row_count() as f32 * self.row_h(t) - self.view_h(window, t)).max(0.)
+    }
+
+    /// The tallest the card grows: the palette's `palette_height` (360 on
+    /// the Mac), other surfaces `CARD_MAX_H`.
+    fn max_card_h(&self, t: &pm_design::Tokens) -> f32 {
+        if self.surface == Surface::Palette {
+            t.metrics.palette_height
+        } else {
+            CARD_MAX_H
+        }
+    }
+
+    /// The card fits its rows, animated to the new height over 0.15 s
+    /// ease-out with the top edge kept — the Mac popup's `layout_rows`
+    /// frame change on a new query.
+    fn fit_rows(&mut self, window: &mut Window) {
+        let t = self.host.borrow().tokens.clone();
+        let (_, h) = self.content_size(&t, self.search.is_some());
+        let h = h.min(self.max_card_h(&t));
+        let cur = window.bounds().size;
+        let cur_h = f32::from(cur.height);
+        if (cur_h - h).abs() <= 0.5 {
+            self.resizing = None;
+            return;
+        }
+        if t.accessibility.reduce_motion {
+            self.resizing = None;
+            window.resize(size(cur.width, px(h)));
+            return;
+        }
+        const DURATION: f32 = 0.15;
+        match self.resizing {
+            Some((t0, from, to)) => {
+                let to = if (to - h).abs() > 0.5 { h } else { to };
+                let p = (t0.elapsed().as_secs_f32() / DURATION).min(1.);
+                let eased = 1. - (1. - p).powi(3);
+                window.resize(size(cur.width, px(from + (to - from) * eased)));
+                if p >= 1. {
+                    self.resizing = None;
+                } else {
+                    self.resizing = Some((t0, from, to));
+                    window.on_next_frame(|w, _| w.refresh());
+                }
+            }
+            None => {
+                self.resizing = Some((Instant::now(), cur_h, h));
+                window.on_next_frame(|w, _| w.refresh());
+            }
+        }
+    }
+
+    /// Keep `index`'s row inside the clipped card (arrow-key scroll).
+    fn scroll_row_into_view(&mut self, index: usize, window: &Window, t: &pm_design::Tokens) {
+        let row_h = self.row_h(t);
+        let top = index as f32 * row_h;
+        let view = self.view_h(window, t);
+        if top < self.scroll {
+            self.scroll = top;
+        } else if top + row_h > self.scroll + view {
+            self.scroll = top + row_h - view;
+        }
+        self.scroll = self.scroll.clamp(0., self.max_scroll(window, t));
+    }
+
     /// Estimate the card's content size before opening: menus measure label
     /// text approximations; pickers size by their row count.
     fn content_size(&self, t: &pm_design::Tokens, has_search: bool) -> (f32, f32) {
         let m = t.metrics;
         let row = self.row_h(t);
         match self.surface {
-            Surface::Palette => (PALETTE_W, PALETTE_HEADER + PALETTE_FOOTER + self.row_count() as f32 * row + ROW_INSET * 2.),
+            Surface::Palette => (
+                PALETTE_W,
+                self.body_chrome(t, has_search) + self.row_count() as f32 * row + ROW_INSET * 2.,
+            ),
             Surface::Menu => {
                 let w = self
                     .menu_list()
@@ -974,9 +1168,7 @@ impl Popup {
                 let w = self
                     .menu_choices_width(t)
                     .clamp(200., PALETTE_W);
-                (w, (if has_search { m.control + m.gap } else { 0. })
-                    + self.row_count() as f32 * row
-                    + ROW_INSET * 2.)
+                (w, self.body_chrome(t, has_search) + self.row_count() as f32 * row + ROW_INSET * 2.)
             }
         }
     }
@@ -1039,7 +1231,7 @@ impl Popup {
                 let choice = &picker.choices[index];
                 let base = div()
                     .id(("cat", index))
-                    .h(px(m.row))
+                    .h(px(self.row_h(t)))
                     .px(px(m.inset))
                     .flex()
                     .items_center()
@@ -1066,7 +1258,7 @@ impl Popup {
                 Some(
                     div()
                         .id(("prov", index))
-                        .h(px(m.row))
+                        .h(px(self.row_h(t)))
                         .px(px(m.inset))
                         .flex()
                         .items_center()
@@ -1081,7 +1273,7 @@ impl Popup {
                 let lit_row = lit || picker.lit() == Some(place);
                 let mut row = div()
                     .id(("row", index))
-                    .h(px(m.row))
+                    .h(px(self.row_h(t)))
                     .px(px(m.inset))
                     .flex()
                     .items_center()
@@ -1090,15 +1282,62 @@ impl Popup {
                     .text_size(px(t.typography.body))
                     .text_color(rgb(c.text))
                     .when(lit_row, |d| d.bg(rgb(c.hover)));
-                if let Some(checked) = choice.checked {
+                let is_palette = self.surface == Surface::Palette;
+                if is_palette {
+                    // The palette's leading icon: `row_symbol`'s glyph in
+                    // its tone ink in a 20 pt square, like the Mac's
+                    // `spotlight::RowDecoration`.
+                    let (name, tone) =
+                        palette_row_symbol(&choice.command, &choice.category);
                     row = row.child(
                         div()
-                            .w(px(16.))
-                            .text_color(rgb(if checked { c.accent } else { c.text }))
-                            .child(if checked { "✓" } else { "" }),
+                            .w(px(20.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(symbol::symbol(
+                                name,
+                                14.,
+                                Weight::Regular,
+                                tone_ink(tone, lit_row, t),
+                                w,
+                            )),
                     );
                 } else {
-                    row = row.child(div().w(px(16.)));
+                    // The check/icon column only exists when some row uses
+                    // it (the Mac's `checks` lead).
+                    let checks = picker.choices.iter().any(|c| {
+                        c.checked.is_some() || c.menu_icon.is_some()
+                    });
+                    if checks {
+                        if let Some(checked) = choice.checked {
+                            row = row.child(
+                                div()
+                                    .w(px(16.))
+                                    .text_color(rgb(if checked {
+                                        c.accent
+                                    } else {
+                                        c.text
+                                    }))
+                                    .child(if checked { "✓" } else { "" }),
+                            );
+                        } else if let Some(name) = choice.menu_icon {
+                            row = row.child(
+                                div().w(px(16.)).flex_none().flex().items_center().child(
+                                    symbol::symbol(
+                                        name,
+                                        m.symbol_inline - 2.,
+                                        Weight::Medium,
+                                        c.secondary,
+                                        w,
+                                    ),
+                                ),
+                            );
+                        } else {
+                            row = row.child(div().w(px(16.)));
+                        }
+                    }
                 }
                 if let Some(rgbv) = choice.swatch {
                     row = row.child(
@@ -1285,6 +1524,14 @@ impl Render for Popup {
             .track_focus(&self.focus)
             .key_context("Popup")
             .on_key_down(cx.listener(Self::key))
+            .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, window, cx| {
+                let t = this.host.borrow().tokens.clone();
+                let delta = e.delta.pixel_delta(px(this.row_h(&t))).y;
+                this.scroll = (this.scroll - f32::from(delta))
+                    .clamp(0., this.max_scroll(window, &t));
+                cx.notify();
+            }))
+            .relative()
             .w_full()
             .h_full()
             .overflow_hidden()
@@ -1311,20 +1558,32 @@ impl Render for Popup {
                     .flex()
                     .items_center()
                     .gap(px(m.gap))
-                    .child(div().text_color(rgb(c.muted)).child("🔍"))
+                    .child(div().child(symbol::symbol(
+                        "magnifyingglass",
+                        12.,
+                        Weight::Regular,
+                        c.muted,
+                        window,
+                    )))
                     .child(field.clone().into_any_element()),
             );
             card = card.child(div().h(px(1.)).mx(px(m.inset)).bg(rgb(c.separator)));
         }
+        let scroll = self.scroll;
         let body = div()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
             .px(px(row_inset))
             .py(px(row_inset))
-            .flex()
-            .flex_col()
-            .children(rows);
+            .child(
+                div()
+                    .relative()
+                    .top(px(-scroll))
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            );
         card = card.child(body);
         // The palette's hint footer (recents count lives on the Mac here).
         if self.surface == Surface::Palette {
@@ -1347,6 +1606,70 @@ impl Render for Popup {
                     ),
             );
         }
+        // NSMenu's clipped-edge affordance: rows scroll under a fade with a
+        // scroll arrow — top once scrolled, bottom while more rows follow.
+        let max_scroll = self.max_scroll(window, &t);
+        if max_scroll > 0. {
+            let fade = 20.;
+            let tone = rgb_to_hsla(rgb(c.floating));
+            let solid = linear_color_stop(tone, 0.);
+            let clear = linear_color_stop(tone.opacity(0.), 0.);
+            let chrome_top = if self.search.is_some() {
+                if self.surface == Surface::Palette {
+                    PALETTE_HEADER + 1.
+                } else {
+                    m.control + m.gap + 1.
+                }
+            } else {
+                0.
+            };
+            let chrome_bottom = if self.surface == Surface::Palette {
+                PALETTE_FOOTER + 1.
+            } else {
+                0.
+            };
+            if self.scroll > 0. {
+                card = card.child(
+                    div()
+                        .absolute()
+                        .top(px(chrome_top))
+                        .left_0()
+                        .right_0()
+                        .h(px(fade))
+                        .bg(linear_gradient(180., solid, clear))
+                        .flex()
+                        .items_start()
+                        .justify_center()
+                        .text_size(px(t.typography.minimum))
+                        .text_color(rgb(c.muted))
+                        .child(symbol::symbol("chevron.up", 8., Weight::Semibold, c.muted, window)),
+                );
+            }
+            if self.scroll < max_scroll {
+                card = card.child(
+                    div()
+                        .absolute()
+                        .bottom(px(chrome_bottom))
+                        .left_0()
+                        .right_0()
+                        .h(px(fade))
+                        .bg(linear_gradient(180., clear, solid))
+                        .flex()
+                        .items_end()
+                        .justify_center()
+                        .text_size(px(t.typography.minimum))
+                        .text_color(rgb(c.muted))
+                        .child(symbol::symbol(
+                            "chevron.down",
+                            8.,
+                            Weight::Semibold,
+                            c.muted,
+                            window,
+                        )),
+                );
+            }
+        }
+        self.fit_rows(window);
         card
     }
 }
@@ -1502,6 +1825,8 @@ fn open(
         keyed: None,
         hover: None,
         typed: (String::new(), Instant::now()),
+        scroll: 0.,
+        resizing: None,
         search: None,
         dismiss: None,
         completion: None,
@@ -1527,7 +1852,7 @@ fn open(
     if matches!(surface, Surface::Menu) && w == MENU_W.0 {
         w = w.max(180.);
     }
-    h = h.min(CARD_MAX_H);
+    h = h.min(probe.max_card_h(&tokens));
     let (x, y) = anchored(anchor, (w, h), viewport, surface);
     let origin = owner.bounds().origin;
     let bounds = Bounds {

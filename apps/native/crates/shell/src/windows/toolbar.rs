@@ -173,6 +173,20 @@ pub fn chrome(
     }
 
     // --- Centre: the tools capsule and the Add capsule --------------------
+    // While the Alt/F10 menubar shows it covers the centre capsules: they
+    // fade out over `menu_fade` and back in when it hides (reduce-motion
+    // snaps), so nothing overlaps.
+    let menubar_armed = host.borrow().menubar_open.get();
+    let capsules_fade = animate(
+        values,
+        kit::key("chrome-menubar-capsules"),
+        if menubar_armed { 0. } else { 1. },
+        if t.accessibility.reduce_motion {
+            pm_design::motion::Spring::SNAP
+        } else {
+            pm_design::motion::Spring::settling(t.motion.menu_fade)
+        },
+    );
     let capsule = |d: Stateful<Div>| {
         d.h(px(control))
             .flex_none()
@@ -268,7 +282,7 @@ pub fn chrome(
                 ),
         );
     }
-    let tools_capsule = capsule(tools.id("chrome-tools"));
+    let tools_capsule = capsule(tools.id("chrome-tools").opacity(capsules_fade));
     let add_host = host.clone();
     let add = capsule(
         div()
@@ -306,7 +320,8 @@ pub fn chrome(
                 Weight::Medium,
                 c.muted,
                 w,
-            )),
+            ))
+            .opacity(capsules_fade),
     );
 
     // --- Right: tasks, Agent, Export, Panels, Settings, caption buttons --
@@ -442,7 +457,6 @@ pub fn chrome(
         t,
         if zoomed { "Restore" } else { "Maximize" },
     ));
-    let menubar_armed = host.borrow().menubar_open.get();
     right = right.child(caption_button(
         "chrome-close",
         WindowControlArea::Close,
