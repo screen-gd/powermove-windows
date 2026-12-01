@@ -1997,16 +1997,6 @@ const SHAPE_SEGMENT: isize = 2;
 const SELECT_SEGMENT: isize = 0;
 /// Segments with a variants menu and its chevron.
 const VARIANT_SEGMENTS: [isize; 2] = [SELECT_SEGMENT, SHAPE_SEGMENT];
-/// A toolbar tool segment's width, before its optional menu indicator.
-const TOOL_SEGMENT: f64 = 34.;
-/// The toolbar's symbol buttons: name (a `TOOLBAR` slot, whose index is the
-/// item's tag), symbol, label.
-const TOOLBAR_BUTTONS: [(&str, &str, &str); 4] = [
-    ("agent", "sparkles", "Agent"),
-    ("export", "square.and.arrow.up", "Export"),
-    ("panelLibrary", "square.grid.2x2", "Panels"),
-    ("settings", "gearshape", "Settings"),
-];
 #[cfg(test)]
 mod strip_page_tests {
     /// Two tabs with the Store open: one Store cell, the front tab's (lit
@@ -2097,17 +2087,6 @@ mod toolbar_tag_tests {
         assert_eq!(shown, slots);
     }
 }
-const TOOLBAR: [&str; 9] = [
-    "home",
-    "title",
-    "tools",
-    "add",
-    "tasks",
-    "agent",
-    "export",
-    "panelLibrary",
-    "settings",
-];
 
 const ADD_3D_TAG: isize = 3001;
 /// One open project in the toolbar's tab strip.
@@ -3272,40 +3251,8 @@ fn move_tab(window: &NSWindow, by: isize) {
         route(tab.windowNumber(), "persistSession".into());
     }
 }
-/// The tab spec shared with panel stacks (`pm_design::tab`), in AppKit's units.
-/// Widest a project tab grows; its title truncates in the middle.
-const TAB_MAX: f64 = pm_design::tab::MAX as f64;
-/// How far above or below the strip a dragged tab tears off into a window.
-const TAB_TEAR: f64 = 36.;
-/// How far down from a window's top edge its tab strip takes a dropped tab:
-/// the toolbar's height.
-const STRIP_REACH: f64 = 52.;
-/// Narrowest a long title's tab gets: enough of a name to tell projects apart.
-const TAB_MIN: f64 = pm_design::tab::MIN as f64;
-/// Between the strip's cells.
-const TAB_GAP: f64 = pm_design::tab::GAP as f64;
-/// A cell's corner, concentric with the toolbar's glass.
-const TAB_RADIUS: f64 = 8.;
-/// A title stands this far inside each end of its tab.
-const TAB_PAD: f64 = pm_design::tab::PAD as f64;
-/// An edited project's dot before its title, and the space after the dot.
-const TAB_DOT: f64 = 6.;
-const TAB_DOT_GAP: f64 = 6.;
-/// The close button: its side, how far it stands from the tab's trailing
-/// end, how far it slides in, and how much of the title fades out before it.
-const TAB_CLOSE: f64 = pm_design::tab::CLOSE as f64;
-const TAB_CLOSE_PAD: f64 = pm_design::tab::CLOSE_PAD as f64;
-const TAB_CLOSE_SLIDE: f64 = pm_design::tab::CLOSE_SLIDE as f64;
-const TAB_FADE: f64 = pm_design::tab::FADE as f64;
-/// Where the strip starts before the toolbar has laid it out (after the
-/// window buttons), the tools' width before they exist, and the clear space
-/// kept between the strip and the tools.
-const TAB_LEADING: f64 = 92.;
 const TAB_TOOLS: f64 =
     TOOL_SEGMENT * STOCK_TOOLS as f64 + SEGMENT_MENU_INDICATOR * VARIANT_SEGMENTS.len() as f64;
-const TAB_CLEAR: f64 = 16.;
-/// How far the pointer travels on a tab before it is a drag, not a click.
-const TAB_DRAG_SLOP: f64 = 4.;
 struct ToolbarState {
     target: Retained<Target>,
     tokens: Tokens,
@@ -3370,28 +3317,12 @@ define_class!(
 /// keeps the pill its own capsule (side by side, the system joins two
 /// items' glass into one); while the pill is hidden the flexible space
 /// before it takes that room, so nothing else moves.
-const TOOLBAR_ORDER: [&str; 12] = [
-    "title",
-    FLEXIBLE,
-    "tools",
-    "add",
-    FLEXIBLE,
-    "tasks",
-    SPACE,
-    "agent",
-    "export",
-    SPACE,
-    "panelLibrary",
-    "settings",
-];
 const EXT_TOOLBAR_ZONES: [(&str, &str); 4] = [
     ("extToolbarLeading", "leading"),
     ("extToolbarCenter", "center"),
     ("extToolbar", "after-add"),
     ("extToolbarTrailing", "trailing"),
 ];
-const FLEXIBLE: &str = "\u{0}flexible";
-const SPACE: &str = "\u{0}space";
 fn toolbar_ids() -> Retained<NSArray<NSString>> {
     let v: Vec<_> = TOOLBAR_ORDER
         .iter()

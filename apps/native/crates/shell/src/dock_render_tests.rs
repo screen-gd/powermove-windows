@@ -241,11 +241,7 @@ fn dock_render_follows_wheel_and_momentum() {
                 gpui_parley::SystemFonts::Load,
             )),
             Arc::new(()),
-            || {
-                Some(Box::new(
-                    gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                ))
-            },
+            crate::headless_renderer,
         );
         let tokens = Tokens::new(scheme, Accessibility::default());
         let header = tokens.metrics.header;
@@ -404,11 +400,7 @@ fn dock_render_body_fades_only_edges_with_more_content() {
             gpui_parley::SystemFonts::Load,
         )),
         Arc::new(()),
-        || {
-            Some(Box::new(
-                gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-            ))
-        },
+        crate::headless_renderer,
     );
     let scroll = ScrollHandle::new();
     let fade = Rc::new(Cell::new([0., 0.]));
@@ -519,11 +511,7 @@ fn dock_render_bounds_a_tall_extension_body_above_the_status_bar() {
                     gpui_parley::SystemFonts::Load,
                 )),
                 Arc::new(()),
-                || {
-                    Some(Box::new(
-                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                    ))
-                },
+                crate::headless_renderer,
             );
             let tokens = Tokens::new(scheme, Accessibility::default());
             let m = tokens.metrics;

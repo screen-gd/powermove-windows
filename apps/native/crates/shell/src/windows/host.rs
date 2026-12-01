@@ -99,6 +99,14 @@ pub struct Host {
     /// 1 the engine hands frames to the app as CPU pictures
     /// (`PresentedFrame`), which the shell view paints in the viewer hole.
     pub presented_frame: RefCell<Option<std::sync::Arc<gpui::RenderImage>>>,
+    /// The toolbar's export pill (a `set_export_progress`), if one runs.
+    pub export_activity: RefCell<Option<ExportActivity>>,
+    /// The toolbar's task pill (a `set_task`), if one runs.
+    pub task: RefCell<Option<TaskStatus>>,
+    /// The agent button's status (a `set_agent_status`).
+    pub agent_status: RefCell<crate::host_model::AgentStatus>,
+    /// Whether the agent button shows (project open, panel visible).
+    pub agent_button_context: Cell<(bool, bool)>,
 }
 
 impl Host {
@@ -148,6 +156,10 @@ impl Host {
             native_present: None,
             native_accessibility: Vec::new(),
             presented_frame: RefCell::new(None),
+            export_activity: RefCell::new(None),
+            task: RefCell::new(None),
+            agent_status: RefCell::new(crate::host_model::AgentStatus::default()),
+            agent_button_context: Cell::new((false, false)),
         }));
         (host, rx)
     }
@@ -188,6 +200,11 @@ impl Host {
 
     pub fn is_key(&self) -> bool {
         unsafe { GetForegroundWindow() == self.hwnd }
+    }
+
+    /// Whether the window is maximised (the caption button shows Restore).
+    pub fn is_zoomed(&self) -> bool {
+        unsafe { IsZoomed(self.hwnd).as_bool() }
     }
 
     /// Fullscreen when the window covers its monitor's full bounds.
@@ -249,6 +266,11 @@ impl Host {
     pub fn shown_project_name(&self) -> Option<String> {
         let title = self.document.borrow().0.clone();
         (!title.is_empty() && title != "Untitled" && title != "Home").then_some(title)
+    }
+
+    /// The strip's pages and the one showing (as `set_pages` stored them).
+    pub fn pages(&self) -> (Vec<(String, String)>, Option<usize>) {
+        self.pages.borrow().clone()
     }
 
     pub fn page_ids(&self) -> Vec<String> {
@@ -324,11 +346,11 @@ impl Host {
         0.
     }
 
-    /// The space the host's toolbar takes at the top of the content (none
-    /// while the system title bar serves).
+    /// The space the GPUI toolbar takes at the top of the content: the
+    /// bar's height windowed (it keeps its room fullscreen, as the Mac bar
+    /// floats there too).
     pub fn toolbar_inset(&self) -> f32 {
-        pending("toolbar_inset");
-        0.
+        self.tokens.metrics.toolbar
     }
 
     /// Handles a system command name (quit, closeWindow, tabs); false while
@@ -485,7 +507,9 @@ impl Host {
     /// The model picker reads the profile's provider state.
     pub fn set_model_picker_profile(&mut self, _profile: &std::path::Path) {}
     /// The composer button's status (idle, working, done...).
-    pub fn set_agent_status(&mut self, _status: crate::host_model::AgentStatus) {}
+    pub fn set_agent_status(&mut self, status: crate::host_model::AgentStatus) {
+        *self.agent_status.borrow_mut() = status;
+    }
     /// The viewer's drawn transform: canvas size, zoom and pan.
     pub fn viewer_transform(
         &mut self,
@@ -495,7 +519,9 @@ impl Host {
     ) {
     }
     /// Whether the composer button shows (project open, panel visible).
-    pub fn set_agent_button_context(&self, _has_project: bool, _panel_visible: bool) {}
+    pub fn set_agent_button_context(&self, has_project: bool, panel_visible: bool) {
+        self.agent_button_context.set((has_project, panel_visible));
+    }
     /// The agent launcher popover's data snapshot.
     pub fn set_agent_launcher(&mut self, _snapshot: crate::agent_launcher::Snapshot) {}
     /// The viewer's maximum zoom for `dimensions` (a fit limit).
@@ -612,9 +638,9 @@ impl Host {
     ) {
         pending("context menu");
     }
-    /// The running-task status the toolbar shows; pending.
-    pub fn set_task(&mut self, _status: Option<TaskStatus>) {
-        pending("task status");
+    /// The running-task status the toolbar's pill shows.
+    pub fn set_task(&mut self, status: Option<TaskStatus>) {
+        *self.task.borrow_mut() = status;
     }
     /// Sync the window's tab strip; no tab groups yet.
     pub fn sync_tabs(&self) {}
@@ -656,9 +682,9 @@ impl Host {
     pub fn select_shape(&self, _variant: &str) {
         pending("select shape");
     }
-    /// Export progress shown in the toolbar; pending.
-    pub fn set_export_progress(&mut self, _activity: Option<ExportActivity>) {
-        pending("export progress");
+    /// Export progress shown in the toolbar's pill.
+    pub fn set_export_progress(&mut self, activity: Option<ExportActivity>) {
+        *self.export_activity.borrow_mut() = activity;
     }
     /// Extension toolbar items; pending.
     pub fn set_extension_toolbar(&mut self, _items: &[crate::host_model::ExtensionToolbarItem]) {
