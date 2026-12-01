@@ -1,10 +1,10 @@
 //! Private, durable migration files. Never opens a source for writing.
+use pm_native_migrate::platform::{MetadataExt, OpenOptionsPm};
 use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -61,7 +61,7 @@ pub fn private_dir(path: &Path) -> Result<()> {
         !fs::symlink_metadata(path)?.file_type().is_symlink(),
         "symlink destination"
     );
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    pm_native_migrate::platform::set_mode(path, 0o700)?;
     Ok(())
 }
 pub fn regular(path: &Path) -> Result<File> {
@@ -77,7 +77,7 @@ pub fn regular(path: &Path) -> Result<File> {
     }
     let f = pm_native_migrate::source_access::open(
         path,
-        OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW),
+        OpenOptions::new().read(true).nofollow(),
     )?;
     ensure!(f.metadata()?.is_file(), "expected a regular file");
     Ok(f)
@@ -122,14 +122,14 @@ pub fn bytes(path: &Path, value: &[u8]) -> Result<()> {
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .private()
+        .nofollow()
         .open(&tmp)?;
     f.write_all(value)?;
     f.sync_all()?;
     drop(f);
     fs::rename(tmp, path)?;
-    File::open(path.parent().context("missing parent")?)?.sync_all()?;
+    pm_native_migrate::platform::open_dir(path.parent().context("missing parent")?)?.sync_all()?;
     Ok(())
 }
 #[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -179,9 +179,9 @@ fn walk_with(
         links: Links,
     ) -> Result<()> {
         let m = if links == Links::Skip && p == base {
-            fs::metadata(p)?
+            pm_native_migrate::platform::stat(p)?
         } else {
-            fs::symlink_metadata(p)?
+            pm_native_migrate::platform::lstat(p)?
         };
         if m.file_type().is_symlink() {
             ensure!(
@@ -234,12 +234,8 @@ pub(crate) fn copy_staged(source: &Path, target: &Path) -> Result<FileEntry> {
     copy_with_sync(source, target, false)
 }
 pub(crate) fn sync_staged(file: &File) -> Result<()> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: the descriptor is live and borrowed for this filesystem flush.
-    if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
+    // A filesystem flush, without the drive-cache barrier.
+    Ok(pm_native_migrate::platform::fsync(file)?)
 }
 fn copy_with_sync(source: &Path, target: &Path, full: bool) -> Result<FileEntry> {
     let sync = |file: &File| -> Result<()> {
@@ -274,7 +270,7 @@ fn copy_with_sync(source: &Path, target: &Path, full: bool) -> Result<FileEntry>
         let mut output = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .private()
             .open(target)?;
         ensure!(
             std::io::copy(&mut input, &mut output)? == size,
@@ -282,14 +278,23 @@ fn copy_with_sync(source: &Path, target: &Path, full: bool) -> Result<FileEntry>
         );
         sync(&output)?;
     }
-    let mode = fs::metadata(source)?.permissions().mode() & 0o777;
-    fs::set_permissions(target, fs::Permissions::from_mode(mode & 0o700))?;
+    // The source's owner bits, kept private. Windows has none to copy:
+    // the recorded mode follows the read-only attribute.
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(source)?.permissions().mode() & 0o777;
+        fs::set_permissions(target, fs::Permissions::from_mode(mode & 0o700))?;
+        mode
+    };
+    #[cfg(windows)]
+    let mode = if fs::metadata(source)?.permissions().readonly() { 0o400 } else { 0o600 };
     sync(&File::open(target)?)?;
     ensure!(
         hash(target)? == (expected.clone(), size),
         "checkpoint content mismatch"
     );
-    sync(&File::open(target.parent().unwrap())?)?;
+    sync(&pm_native_migrate::platform::open_dir(target.parent().unwrap())?)?;
     Ok(FileEntry {
         hash: expected,
         bytes: size,
@@ -330,7 +335,7 @@ pub fn archive(path: &Path) -> Result<PathBuf> {
             continue;
         }
         fs::rename(path, &archived)?;
-        File::open(parent)?.sync_all()?;
+        pm_native_migrate::platform::open_dir(parent)?.sync_all()?;
         return Ok(archived);
     }
     unreachable!()

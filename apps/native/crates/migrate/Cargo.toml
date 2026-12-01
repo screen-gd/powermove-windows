@@ -16,6 +16,10 @@ serde_json = "1"
 sha2 = "0.10"
 snap = "1"
 
+# File identity on Windows (crate::platform).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc", "block-padding"] }

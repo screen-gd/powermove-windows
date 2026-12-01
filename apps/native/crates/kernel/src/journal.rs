@@ -196,7 +196,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
             log.push(dir.to_path_buf());
         }
     });
-    full_sync(&File::open(dir)?)
+    full_sync(&crate::fsx::open_dir(dir)?)
 }
 
 // Test-only: the folders synced on this thread, in order, while recording.
@@ -903,6 +903,13 @@ impl Journal {
                 revision: initial.revision,
             },
         )?;
+        #[cfg(windows)]
+        let (file, target) = {
+            release(durability, file, target);
+            rename_dir(&staging, &dir)?;
+            reopen_segment(durability, &dir, 0, project)?
+        };
+        #[cfg(not(windows))]
         fs::rename(&staging, &dir)?;
         sync_dir(project_dir)?;
         let checkpoint_bytes = Arc::new(AtomicU64::new(0));
@@ -1143,10 +1150,90 @@ impl Journal {
     /// Sets this session aside with the sessions it continues from. No
     /// checkpoint writer may still reference these paths: the actor must
     /// pass its barrier first.
-    pub(crate) fn archive(&mut self) -> io::Result<()> {
+    /// `durability` is the one this journal was created with (Windows
+    /// needs it to close and reopen the segment around the move).
+    pub(crate) fn archive(&mut self, durability: Option<&Durability>) -> io::Result<()> {
         archive_predecessors(&self.dir)?;
+        #[cfg(windows)]
+        if let Some(durability) = durability {
+            return self.archive_released(durability);
+        }
+        #[cfg(not(windows))]
+        let _ = durability;
         archive_path(&mut self.dir)
     }
+
+    /// [`Self::archive`] on Windows, which cannot rename a folder while a
+    /// file in it is open: the segment is synced and closed, the folder
+    /// moved, and the segment reopened where the folder is now (moved or
+    /// not). Meanwhile its stand-ins are read-only, so a write fails rather
+    /// than vanishing.
+    #[cfg(windows)]
+    fn archive_released(&mut self, durability: &Durability) -> io::Result<()> {
+        self.target.sync()?;
+        let stand_in = Arc::new(SyncTarget {
+            project: self.project.clone(),
+            file: File::open("NUL")?,
+            dirty: AtomicBool::new(false),
+            syncing: Mutex::new(()),
+        });
+        let file = std::mem::replace(&mut self.file, File::open("NUL")?);
+        let target = std::mem::replace(&mut self.target, stand_in);
+        release(durability, file, target);
+        let moved = archive_path(&mut self.dir);
+        let (file, target) = reopen_segment(durability, &self.dir, self.segment, &self.project)?;
+        self.file = file;
+        self.target = target;
+        moved
+    }
+}
+
+/// Closes segment `file` and its sync `target`, taken out of the flusher's
+/// list (Windows: a folder with an open file in it cannot be renamed).
+#[cfg(windows)]
+fn release(durability: &Durability, file: File, target: Arc<SyncTarget>) {
+    durability
+        .shared
+        .targets
+        .lock()
+        .expect("targets")
+        .retain(|t| !Arc::ptr_eq(t, &target));
+    drop((file, target));
+}
+
+/// Reopens segment `n` of `dir` for appending, registered for syncing.
+#[cfg(windows)]
+fn reopen_segment(
+    durability: &Durability,
+    dir: &Path,
+    n: u64,
+    project: &str,
+) -> io::Result<(File, Arc<SyncTarget>)> {
+    let file = OpenOptions::new()
+        .append(true)
+        .open(dir.join(segment_name(n)))?;
+    let target = durability.register(&file, project)?;
+    Ok((file, target))
+}
+
+/// Renames folder `from` to `to`. Windows refuses while any file in it is
+/// open, and the fsync thread (one cycle) or an indexer or virus scanner
+/// can hold one briefly, so a refusal is retried for up to two seconds.
+fn rename_dir(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match fs::rename(from, to) {
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                result => return result,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    fs::rename(from, to)
 }
 
 fn archive_path(path: &mut PathBuf) -> io::Result<()> {
@@ -1163,7 +1250,7 @@ fn archive_path(path: &mut PathBuf) -> io::Result<()> {
                 "Journal archive exists",
             ));
         }
-        fs::rename(&*path, &destination)?;
+        rename_dir(path, &destination)?;
         // Keep a live journal's path correct even if directory syncing fails;
         // retrying DiscardClose can finish the barrier without another move.
         *path = destination;
@@ -2178,7 +2265,7 @@ mod durability_tests {
     #[test]
     fn barrier_waits_for_a_flush_that_already_claimed_dirty() {
         let d = Arc::new(Durability::new(JournalConfig::default()));
-        let target = d.register(&File::open("/dev/null").unwrap(), "P").unwrap();
+        let target = d.register(&File::open(if cfg!(windows) { "NUL" } else { "/dev/null" }).unwrap(), "P").unwrap();
         // Model the flusher between dirty.swap(false) and fsync completion.
         let flushing = target.syncing.lock().unwrap();
         assert!(!target.dirty.load(Ordering::Acquire));
@@ -2206,6 +2293,9 @@ mod durability_tests {
 
     /// One failing and one stalled journal never keep the others from being
     /// synced; each is reported, and the whole is bounded.
+    // A Unix socket stands in for a journal fsync refuses; Windows has no
+    // such file handle.
+    #[cfg(unix)]
     #[test]
     fn every_journal_is_tried_when_one_fails_or_stalls() {
         use std::os::{fd::OwnedFd, unix::net::UnixStream};
@@ -2250,6 +2340,7 @@ mod durability_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn failed_fsync_keeps_the_target_dirty_for_retry() {
         use std::os::{fd::OwnedFd, unix::net::UnixStream};
@@ -2407,7 +2498,7 @@ fn profile_hygiene_discards_expired_journals_but_keeps_the_active_one() {
         fs::write(path.join(checkpoint_name(0)), [0; 1024]).unwrap();
     }
     let now = SystemTime::now();
-    fs::File::open(&old)
+    crate::fsx::open_dir(&old)
         .unwrap()
         .set_modified(now - Duration::from_secs(8 * 86400))
         .unwrap();

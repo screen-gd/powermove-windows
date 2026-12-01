@@ -4,8 +4,7 @@
 use crate::Result;
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use crate::platform::MetadataExt;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -125,8 +124,7 @@ impl Snapshot {
                 .context("snapshot size overflow")?,
         )?;
         fs::create_dir(&target)?;
-        #[cfg(unix)]
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o700))?;
+        crate::platform::set_mode(&target, 0o700)?;
         // On failure retain this attempt for inspection/recovery (N4). A failed
         // capture has no valid snapshot.json and cannot be opened as complete.
         (|| {
@@ -170,7 +168,7 @@ impl Snapshot {
                                 let retained = target.join("unreadable-partials").join(relative);
                                 fs::create_dir_all(retained.parent().unwrap())?;
                                 fs::rename(&out, &retained)?;
-                                File::open(retained.parent().unwrap())?.sync_all()?;
+                                crate::platform::open_dir(retained.parent().unwrap())?.sync_all()?;
                             }
                             continue;
                         }
@@ -333,7 +331,7 @@ impl Snapshot {
             return Ok(None);
         };
         let path = root.join(relative);
-        let unchanged = fs::symlink_metadata(&path).is_ok_and(|m| {
+        let unchanged = crate::platform::lstat(&path).is_ok_and(|m| {
             m.is_file()
                 && m.len() == stamp.size
                 && m.ino() == stamp.inode
@@ -383,7 +381,7 @@ impl Snapshot {
             .get(1)
             .context("missing captured blob root")?
             .join(relative);
-        let stamp = |m: std::fs::Metadata| -> Result<Stamp> {
+        let stamp = |m: crate::platform::Meta| -> Result<Stamp> {
             Ok(Stamp {
                 size: m.len(),
                 modified: m
@@ -406,7 +404,7 @@ impl Snapshot {
         .context("disk_floor: deferred payload reserve required")?;
         let before = open_regular(&source)?;
         ensure!(
-            &stamp(before.metadata()?)? == expected,
+            &stamp(crate::platform::fstat(&before)?)? == expected,
             "deferred blob source changed since snapshot"
         );
         ensure!(
@@ -421,7 +419,7 @@ impl Snapshot {
                 BlobCopy::CloneAll { min_free },
             )?;
             ensure!(
-                &stamp(open_regular(&source)?.metadata()?)? == expected,
+                &stamp(crate::platform::fstat(&open_regular(&source)?)?)? == expected,
                 "deferred blob source changed during copy"
             );
             ensure!(
@@ -486,7 +484,7 @@ fn inventory(root: &Path, recursive: bool) -> Result<BTreeMap<PathBuf, Stamp>> {
         for entry in fs::read_dir(path)? {
             let entry = entry?;
             let p = entry.path();
-            let m = fs::symlink_metadata(&p)?;
+            let m = crate::platform::lstat(&p)?;
             ensure!(!m.file_type().is_symlink(), "symlink in snapshot source");
             if m.is_dir() {
                 if recurse {
@@ -579,9 +577,15 @@ pub(crate) fn open_regular(path: &Path) -> Result<File> {
         // Check before opening or clonefile: either can hydrate cloud data.
         require_local_flags(fs::symlink_metadata(path)?.st_flags())?;
     }
+    // Windows: a cloud placeholder is refused before opening, too.
+    #[cfg(windows)]
+    ensure!(
+        !crate::platform::dataless(&fs::symlink_metadata(path)?),
+        "source_not_local: dataless file"
+    );
     let f = crate::source_access::open(
         path,
-        OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW),
+        crate::platform::nofollow(OpenOptions::new().read(true)),
     )?;
     ensure!(f.metadata()?.is_file(), "not a regular file");
     Ok(f)
@@ -621,10 +625,7 @@ pub(crate) fn copy_verified_length(source: &Path, destination: &Path, size: u64)
     ensure!(input.metadata()?.len() == size, "source length changed");
     if !try_clone(source, destination)? {
         check_space(destination.parent().context("copy needs a parent")?, size)?;
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        let mut out = crate::platform::private(OpenOptions::new().write(true).create_new(true))
             .open(destination)?;
         let copied = std::io::copy(&mut input, &mut out)?;
         ensure!(copied == size, "source length changed during copy");
@@ -706,11 +707,8 @@ fn atomic_json_sync(path: &Path, value: &impl Serialize, full: bool) -> Result<(
         if full {
             file.sync_all()?;
         } else {
-            use std::os::fd::AsRawFd;
-            // SAFETY: live borrowed descriptor, flushed before the final barrier.
-            if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
+            // Flushed before the final barrier.
+            crate::platform::fsync(file)?;
         }
         Ok(())
     };
@@ -718,18 +716,16 @@ fn atomic_json_sync(path: &Path, value: &impl Serialize, full: bool) -> Result<(
     if fs::symlink_metadata(&tmp).is_ok() {
         archive_attempt(&tmp)?;
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)?;
+    let mut file = crate::platform::open_nofollow(
+        crate::platform::private(OpenOptions::new().write(true).create_new(true)),
+        &tmp,
+    )?;
     serde_json::to_writer(&mut file, value)?;
     file.write_all(b"\n")?;
     sync(&file)?;
     drop(file);
     fs::rename(&tmp, path)?;
-    sync(&File::open(path.parent().unwrap())?)?;
+    sync(&crate::platform::open_dir(path.parent().unwrap())?)?;
     Ok(())
 }
 
@@ -819,7 +815,7 @@ pub(crate) fn archive_attempt(path: &Path) -> Result<()> {
             continue;
         }
         fs::rename(path, target)?;
-        File::open(parent)?.sync_all()?;
+        crate::platform::open_dir(parent)?.sync_all()?;
         return Ok(());
     }
     unreachable!()

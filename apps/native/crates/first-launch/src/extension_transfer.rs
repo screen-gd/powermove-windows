@@ -1,5 +1,6 @@
 //! Extension-only startup transfer. No kernel/library writer or credential API.
 use crate::{Config, State, checkpoint::Checkpoint, disk, extension_import};
+use pm_native_migrate::platform::OpenOptionsPm;
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,6 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -277,8 +277,8 @@ pub fn run(
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .private()
+        .nofollow()
         .open(native.join("first-launch.lock"))?;
     lock.try_lock_exclusive()
         .context("Another extension import is running")?;

@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -267,9 +266,8 @@ impl Environment {
     }
     fn home(&self, name: &str) -> Result<PathBuf, String> {
         let home = self.profile.join(name);
-        fs::DirBuilder::new()
+        crate::platform::private_dirs()
             .recursive(true)
-            .mode(0o700)
             .create(&home)
             .map_err(|e| e.to_string())?;
         Ok(home)
@@ -323,15 +321,13 @@ struct FileLock {
 }
 impl FileLock {
     fn take(path: &Path) -> Result<Self, String> {
-        use std::os::fd::AsRawFd as _;
         let file = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
             .map_err(|e| e.to_string())?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        // SAFETY: flock on a descriptor this lock owns.
-        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        while !crate::platform::try_lock(&file) {
             if std::time::Instant::now() >= deadline {
                 return Err("Codex's credential store is busy. Try again.".into());
             }
@@ -357,13 +353,13 @@ fn private_store(config: &Path) -> std::io::Result<()> {
     if next != current {
         let part = config.with_extension("toml.powermove-part");
         fs::write(&part, next)?;
-        fs::set_permissions(&part, fs::Permissions::from_mode(0o600))?;
+        crate::platform::set_private(&part)?;
         fs::rename(&part, config)?;
     }
-    fs::set_permissions(config, fs::Permissions::from_mode(0o600))
+    crate::platform::set_private(config)
 }
 fn executable(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    crate::platform::executable(path)
 }
 /// The shape both providers' model ids share.
 pub fn is_valid_model_id(id: &str) -> bool {
@@ -796,7 +792,7 @@ fn reply_files(workspace: &Path) -> std::io::Result<ReplyFiles> {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        match fs::DirBuilder::new().mode(0o700).create(&directory) {
+        match crate::platform::private_dirs().create(&directory) {
             Ok(()) => return Ok(ReplyFiles(directory)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -869,6 +865,8 @@ mod tests {
 #[cfg(test)]
 mod exec_reply_tests {
     use super::*;
+    // A Python-script stand-in for Codex: Unix only.
+    #[cfg(unix)]
     #[test]
     fn exec_restart_never_reuses_an_earlier_reply_file() {
         let directory =
@@ -888,7 +886,10 @@ mod exec_reply_tests {
         let executable = resources.join("codex/bin/codex");
         fs::create_dir_all(executable.parent().unwrap()).unwrap();
         fs::write(&executable, "#!/usr/bin/python3\nimport json\nfor value in [{'type':'thread.started','thread_id':'synthetic'}, {'type':'turn.started'}, {'type':'item.completed','item':{'id':'answer','type':'agent_message','text':'New answer'}}]:\n print(json.dumps(value), flush=True)\n").unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let environment = Environment {
             profile: directory.clone(),
             resources: Some(resources),

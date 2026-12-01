@@ -15,5 +15,9 @@ base64 = "0.22"
 libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
 
+# Job objects, anchored folders and adapter addresses on Windows.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security"] }
+
 [dev-dependencies]
 tempfile = "3"

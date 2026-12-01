@@ -1051,6 +1051,7 @@ impl Kernel {
     /// Preserve rejected work after finishing every writer that uses its path.
     pub(crate) fn archive_journal(&mut self, id: &str) -> Result<(), KernelFailure> {
         self.flush_project(id)?;
+        let durability = self.durability.as_ref();
         let journal = self
             .slots
             .get_mut(id)
@@ -1063,7 +1064,7 @@ impl Kernel {
                 )
             })?;
         journal
-            .archive()
+            .archive(durability)
             .map_err(|e| KernelFailure::Journal(e.to_string()))
     }
 

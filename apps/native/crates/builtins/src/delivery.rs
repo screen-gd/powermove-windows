@@ -525,7 +525,6 @@ pub fn portable_capability(snapshot: &Snapshot, originals: &BTreeMap<String, Pat
 
 /// Actual worker-side planner + encoder initialization, never an OS-name flag.
 /// No frames are fabricated or delivered; codec-init failure remains unavailable.
-#[cfg(target_os = "macos")]
 /// The encoders [`capabilities`] checks (the portable project is `json`).
 pub const FORMATS: &[&str] = &["prores", "mp4", "webm", "png", "still"];
 
@@ -602,7 +601,6 @@ pub fn capabilities(
 /// extension layers against the built-in and installed definitions (a missing
 /// one stops the job with its name and the choice to export without it), so
 /// only the rest (media, image sequences, ...) can make a format unavailable.
-#[cfg(target_os = "macos")]
 fn probe_check(
     document: &pm_model::Document,
     composition: &str,

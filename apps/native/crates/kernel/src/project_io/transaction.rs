@@ -133,14 +133,7 @@ fn host_id() -> String {
 }
 
 fn computer_name() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: a buffer of the stated length; the name is NUL-terminated
-    // when it fits.
-    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
-        return String::new();
-    }
-    let len = buf.iter().position(|b| *b == 0).unwrap_or(0);
-    let name = String::from_utf8_lossy(&buf[..len]).into_owned();
+    let name = crate::fsx::hostname().unwrap_or_default();
     name.strip_suffix(".local").unwrap_or(&name).to_owned()
 }
 
@@ -165,7 +158,13 @@ fn started_of(pid: u32) -> Option<u64> {
     };
     Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
 }
-#[cfg(not(target_os = "macos"))]
+/// Windows: the process's creation time (`GetProcessTimes`), so a reused
+/// pid is not mistaken for the owner.
+#[cfg(windows)]
+fn started_of(pid: u32) -> Option<u64> {
+    crate::fsx::process_started(pid)
+}
+#[cfg(not(any(target_os = "macos", windows)))]
 fn started_of(pid: u32) -> Option<u64> {
     crate::locks::pid_alive(pid).then_some(1)
 }

@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -100,12 +99,10 @@ fn read<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> Result<Option
 
 fn store(dir: &Path, name: &str, value: &impl serde::Serialize) -> Result<(), String> {
     let pending = dir.join("pending");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&pending)
+    let mut file = crate::platform::private_file(
+        OpenOptions::new().write(true).create(true).truncate(true),
+    )
+    .open(&pending)
         .map_err(show)?;
     serde_json::to_writer(&mut file, value).map_err(show)?;
     file.flush().map_err(show)?;

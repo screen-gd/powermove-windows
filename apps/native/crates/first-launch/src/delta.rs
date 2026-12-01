@@ -8,6 +8,7 @@ use crate::{
     imported_key, media, place_file, project_key, publish, read_batches, require_supported_media,
     seal_shared, summary, to_kernel, validate, validate_native_paths,
 };
+use pm_native_migrate::platform::OpenOptionsPm;
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use pm_kernel::{
@@ -24,7 +25,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -179,7 +179,7 @@ pub(crate) fn lease(native: &Path) -> Result<File> {
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .nofollow()
         .open(native.join("first-launch.lock"))?;
     lock.try_lock_exclusive()
         .context("first launch already running")?;
@@ -322,7 +322,7 @@ pub fn delta_media(config: &Config, mut hook: impl FnMut(Event) -> Result<()>) -
     let stamp = fs::read_to_string(pending.join("source-stamp")).ok();
     if retained {
         fs::rename(&pending, destination)?;
-        File::open(&deltas)?.sync_all()?;
+        pm_native_migrate::platform::open_dir(&deltas)?.sync_all()?;
     }
     if moved {
         state.delta_base = Some(name);
@@ -707,7 +707,7 @@ impl Merge<'_> {
 }
 /// Extension copies stay read-only; only a merge opens the path it writes.
 fn unseal(shared: &Path, target: &Path) -> Result<()> {
-    let open = |dir: &Path| fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    let open = |dir: &Path| pm_native_migrate::platform::set_mode(dir, 0o700);
     open(shared)?;
     let mut dir = shared.to_path_buf();
     for part in target.strip_prefix(shared)?.parent().into_iter().flatten() {

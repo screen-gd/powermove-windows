@@ -1,14 +1,26 @@
+#[cfg(target_os = "macos")]
 mod contract;
+#[cfg(target_os = "macos")]
 mod design;
+#[cfg(target_os = "macos")]
 mod glass;
+#[cfg(target_os = "macos")]
 mod native;
+#[cfg(target_os = "macos")]
 mod onscreen;
+#[cfg(target_os = "macos")]
 mod p120;
+#[cfg(target_os = "macos")]
 mod slot_view;
+#[cfg(target_os = "macos")]
 mod tab_bar;
+#[cfg(target_os = "macos")]
 mod verify;
+#[cfg(target_os = "macos")]
 use gpui::{prelude::*, *};
+#[cfg(target_os = "macos")]
 use std::{cell::RefCell, rc::Rc};
+#[cfg(target_os = "macos")]
 struct Demo {
     host: Rc<RefCell<native::Host>>,
     fixture: Option<Rc<RefCell<onscreen::Fixture>>>,
@@ -18,6 +30,7 @@ struct Demo {
     frame: usize,
     text: Vec<Entity<pm_shell::text::TextField>>,
 }
+#[cfg(target_os = "macos")]
 impl Render for Demo {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frame += 1;
@@ -163,6 +176,7 @@ impl Render for Demo {
             )
     }
 }
+#[cfg(target_os = "macos")]
 fn main() -> anyhow::Result<()> {
     if std::env::args().any(|a| a == "--verify-tab-bar") {
         return tab_bar::run();
@@ -287,4 +301,11 @@ fn main() -> anyhow::Result<()> {
             cx.activate(true);
         });
     Ok(())
+}
+
+/// A macOS spike (AppKit, Metal, WebKit or Seatbelt): elsewhere it only
+/// says so.
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("{} runs on macOS only", env!("CARGO_BIN_NAME"));
 }

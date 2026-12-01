@@ -253,7 +253,11 @@ impl Host {
                 if self.has_marker("[saved-symlink]") {
                     let real = self.exports.join("real.pmv");
                     std::fs::write(&real, &doc).unwrap();
+                    #[cfg(unix)]
                     std::os::unix::fs::symlink(&real, &path).unwrap();
+                    // Needs Developer Mode or the symlink privilege.
+                    #[cfg(windows)]
+                    std::os::windows::fs::symlink_file(&real, &path).unwrap();
                 } else {
                     std::fs::write(&path, doc).unwrap();
                 }
@@ -587,7 +591,10 @@ fn fake_cli(args: &[String], cli: Cli) {
         if prompt.contains("[ext-symlink]") {
             let ext = Path::new(profile).join("extensions");
             std::fs::create_dir_all(&ext).unwrap();
+            #[cfg(unix)]
             std::os::unix::fs::symlink("/etc", ext.join("evil")).unwrap();
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_dir(r"C:\Windows", ext.join("evil")).unwrap();
         }
     }
     let edit = |commands: &Value| {

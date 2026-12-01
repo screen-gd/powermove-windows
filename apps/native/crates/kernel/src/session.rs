@@ -3093,7 +3093,9 @@ fn is_copy_source(record: &Value, path: &std::path::Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    let now = crate::project_io::durable_stat_of(&meta);
+    let Ok(now) = crate::project_io::durable_stat_named(path, &meta, true) else {
+        return false;
+    };
     let untouched = text("dev") == Some(&now.dev.to_string())
         && text("ino") == Some(&now.ino.to_string())
         && text("size") == Some(&now.size.to_string())

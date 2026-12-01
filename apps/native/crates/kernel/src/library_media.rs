@@ -175,12 +175,24 @@ pub(crate) fn is_stored(entry: &MediaEntry, store: &Path) -> bool {
     if path.starts_with(store.join("objects")) {
         return true;
     }
-    use std::os::unix::fs::MetadataExt;
     let keys = store.join("keys");
-    let Ok(stamp) = std::fs::metadata(&keys) else {
-        return false;
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(stamp) = std::fs::metadata(&keys) else {
+            return false;
+        };
+        (stamp.ino(), stamp.mtime(), stamp.mtime_nsec())
     };
-    let identity = (stamp.ino(), stamp.mtime(), stamp.mtime_nsec());
+    // Windows: the folder's file index and last write time.
+    #[cfg(windows)]
+    let identity = {
+        let Ok(stamp) = crate::fsx::path_info(&keys, true) else {
+            return false;
+        };
+        let (s, ns) = (stamp.mtime_ns.div_euclid(1_000_000_000), stamp.mtime_ns.rem_euclid(1_000_000_000));
+        (stamp.ino, s as i64, ns as i64)
+    };
     /// The key folder, its stamp, and the (source, length) keys it held.
     type LinkIndex = (PathBuf, (u64, i64, i64), HashSet<(PathBuf, u64)>);
     thread_local! {

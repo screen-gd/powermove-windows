@@ -22,6 +22,7 @@ pub mod monitor;
 pub mod stats;
 pub mod orchestration;
 pub mod persistence;
+mod platform;
 pub mod protocol;
 pub mod refresh_broker;
 pub mod runtime;

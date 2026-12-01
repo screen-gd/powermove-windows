@@ -107,17 +107,19 @@ pub fn adopt_linked(
     media_root: &Path,
     mut progress: impl FnMut(u64, u64) -> Result<()>,
 ) -> Result<AdoptReport> {
+    use crate::platform::{open_nofollow, private};
     use fs2::FileExt;
-    use std::os::unix::fs::OpenOptionsExt;
     prepare_root(media_root)?;
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(media_root.join("migration.lock"))?;
+    let lock = open_nofollow(
+        private(
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+        ),
+        &media_root.join("migration.lock"),
+    )?;
     lock.try_lock_exclusive()
         .context("migration already running")?;
     let entries = keys(media_root)?;
@@ -202,8 +204,8 @@ fn make_key(
     sha256: Option<String>,
 ) -> KeyRecord {
     // This is a metadata identity, never a claim that a payload was hashed.
-    use std::os::unix::fs::MetadataExt;
-    let identity = fs::symlink_metadata(&path)
+    use crate::platform::MetadataExt;
+    let identity = crate::platform::lstat(&path)
         .ok()
         .map(|m| (m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.len()));
     let hash = blake3::hash(format!("{path:?}:{identity:?}:{sha256:?}").as_bytes())
@@ -230,8 +232,8 @@ pub fn link_many_with_disk(
     root: &Path,
     mut hook: impl FnMut(Checkpoint) -> Result<()>,
 ) -> Result<Pass> {
+    use crate::platform::{open_nofollow, private};
     use fs2::FileExt;
-    use std::os::unix::fs::OpenOptionsExt;
     ensure!(
         batches
             .iter()
@@ -242,14 +244,16 @@ pub fn link_many_with_disk(
         snapshot.ensure_destination(root)?;
     }
     prepare_root(root)?;
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(root.join("migration.lock"))?;
+    let lock = open_nofollow(
+        private(
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+        ),
+        &root.join("migration.lock"),
+    )?;
     lock.try_lock_exclusive()?;
     let mut available = BTreeMap::new();
     let mut pass = Pass {
@@ -536,8 +540,12 @@ mod tests {
         let base = temp.path().canonicalize().unwrap();
         let source = base.join("original.bin");
         fs::write(&source, b"synthetic payload").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+        // Mode bits are Unix-only; the check is that adoption keeps them.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+        }
         let root = base.join("media");
         fs::create_dir_all(root.join("keys")).unwrap();
         let key = make_key("item", source.clone(), 17, "video/mp4", Some("v1"), None);
@@ -607,10 +615,14 @@ mod tests {
             .unwrap(),
             fs::read(&source).unwrap()
         );
-        assert_eq!(
-            fs::metadata(&source).unwrap().permissions().mode() & 0o777,
-            0o640
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&source).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
         fs::remove_file(&source).unwrap();
         let record = crate::library_media::DiskMediaRecord {
             key: "item".into(),

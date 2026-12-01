@@ -23,7 +23,6 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -129,8 +128,7 @@ impl SessionFolder {
             OpenOptions::new().truncate(false).write(true),
             &dir.join("writer.lock"),
         )?;
-        // SAFETY: a valid descriptor; flock has no other preconditions.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if !try_lock(&lock) {
             return Err(StoreError::Fenced);
         }
         let scan = scan(dir).map_err(|error| match error.kind() {
@@ -253,7 +251,7 @@ impl SessionFolder {
         file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&temp, self.dir.join("checkpoint"))?;
-        File::open(&self.dir)?.sync_all()?;
+        open_dir(&self.dir)?.sync_all()?;
         head.tail_bytes = 0;
         head.tail_records = 0;
         Ok(true)
@@ -531,19 +529,63 @@ impl JournalWriter {
 }
 
 /// Makes `dir` (and its parents) and leaves it readable by its owner only.
+/// On Windows the folder is under the user's profile, already private to
+/// them.
 fn private_dir(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(windows)]
+    std::fs::create_dir_all(dir)
 }
 
-/// Opens or creates `path` readable by its owner only.
+/// Opens or creates `path` readable by its owner only (on Windows, private
+/// as the profile folder it is in).
 fn private_file(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let file = options.create(true).mode(0o600).open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    Ok(file)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = options.create(true).mode(0o600).open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+    #[cfg(windows)]
+    options.create(true).open(path)
+}
+
+/// Takes the writer lock on `file`, exclusive and non-blocking: `flock` on
+/// Unix, `LockFileEx` (std's `try_lock`) on Windows. False when another
+/// writer holds it.
+fn try_lock(file: &File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a valid descriptor; flock has no other preconditions.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    }
+    #[cfg(windows)]
+    file.try_lock().is_ok()
+}
+
+/// Opens folder `dir` so that `sync_all` makes its entries durable. Windows
+/// flushes a folder only through a handle opened for writing, with backup
+/// semantics.
+fn open_dir(dir: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    return File::open(dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS
+        OpenOptions::new()
+            .write(true)
+            .custom_flags(0x0200_0000)
+            .open(dir)
+    }
 }

@@ -53,7 +53,7 @@ use pm_model::{JsString, Map, Value};
 use sha2::{Digest, Sha256};
 
 pub use crate::error::kept_beside;
-pub(crate) use durable::stat_of as durable_stat_of;
+pub(crate) use durable::{stat_file as durable_stat_file, stat_named as durable_stat_named};
 pub use durable::{
     BackupPolicy, FileStat, FileVersion, Publish, check_version, hash_file, is_recovery_stage,
     list_backups, local_time, temporary_sibling, tidy_backups,
@@ -429,13 +429,8 @@ fn read_range(
         let n = durable::read_retry(|| file.read_at(&mut buf[..want], position))
             .map_err(|e| io_err(path, e))?;
         #[cfg(not(unix))]
-        let n = {
-            use std::io::{Read, Seek, SeekFrom};
-            let mut f = file;
-            f.seek(SeekFrom::Start(position))
-                .map_err(|e| io_err(path, e))?;
-            f.read(&mut buf[..want]).map_err(|e| io_err(path, e))?
-        };
+        let n = durable::read_retry(|| crate::fsx::read_at(file, &mut buf[..want], position))
+            .map_err(|e| io_err(path, e))?;
         if n == 0 {
             return Err(ProjectIoError::Container(
                 pm_model::container::ContainerError::Invalid("The project container is truncated."),
@@ -492,6 +487,7 @@ pub fn open_project(path: &Path, options: OpenOptions) -> Result<OpenedProject, 
     // Non-blocking open: a named pipe or device would otherwise block the
     // kernel thread forever before the regular-file check below can refuse
     // it. The flag changes nothing for reads of a regular file.
+    #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
@@ -500,13 +496,19 @@ pub fn open_project(path: &Path, options: OpenOptions) -> Result<OpenedProject, 
             .open(path)
             .map_err(|e| io_err(path, e))?
     };
+    // Windows has no FIFOs in the file system: an ordinary open cannot block.
+    #[cfg(windows)]
+    let file = std::fs::File::open(path).map_err(|e| io_err(path, e))?;
     let meta = file.metadata().map_err(|e| io_err(path, e))?;
     if !meta.is_file() {
         return Err(ProjectIoError::Invalid(
             "This is not a readable project file.".into(),
         ));
     }
+    #[cfg(not(windows))]
     let before = durable::stat_of(&meta);
+    #[cfg(windows)]
+    let before = durable::stat_file(&file).map_err(|e| io_err(path, e))?;
     // The start of a copy (a sync client's, another computer's save) is
     // not a damaged project: it is refused as one still arriving.
     if durable::file_head_held_back(&file) {
@@ -545,7 +547,7 @@ pub fn open_project(path: &Path, options: OpenOptions) -> Result<OpenedProject, 
             .collect();
         verify_media(&file, path, &records)?;
     }
-    let after = durable::stat_of(&file.metadata().map_err(|e| io_err(path, e))?);
+    let after = durable::stat_file(&file).map_err(|e| io_err(path, e))?;
     if before.size != after.size
         || before.mtime_ns != after.mtime_ns
         || before.ctime_ns != after.ctime_ns

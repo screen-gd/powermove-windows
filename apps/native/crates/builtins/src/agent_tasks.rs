@@ -112,6 +112,9 @@ impl orchestration::Host for Disk<'_> {
         }
     }
     fn save(&mut self, path: &Path, expected: Option<&Value>, archive: &Value) -> io::Result<()> {
+        // Private (0700 / 0600) on Unix; on Windows the profile folder
+        // already is.
+        #[cfg(unix)]
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         if self.load(path)?.as_ref() != expected {
             return Err(io::Error::other(
@@ -120,19 +123,19 @@ impl orchestration::Host for Disk<'_> {
         }
         let file = self.profile.join(path);
         let parent = file.parent().ok_or_else(|| io::Error::other("task path"))?;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
+        let mut dirs = std::fs::DirBuilder::new();
+        dirs.recursive(true);
+        #[cfg(unix)]
+        dirs.mode(0o700);
+        dirs.create(parent)?;
         let staged = file.with_extension("json.tmp");
         {
             use std::io::Write;
-            let mut out = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&staged)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut out = options.open(&staged)?;
             out.write_all(archive.to_string().as_bytes())?;
             out.sync_all()?;
         }

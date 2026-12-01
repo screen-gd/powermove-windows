@@ -49,7 +49,6 @@ mod data;
 pub mod delivery;
 pub mod figma;
 pub mod media_import;
-#[cfg(target_os = "macos")]
 pub mod svg_import;
 mod models;
 mod properties;
@@ -135,7 +134,7 @@ const SOURCES: &str = include_str!(concat!(env!("OUT_DIR"), "/builtin-sources.js
 /// The shipped built-in sources as folders under `root`, written once per build
 /// and never changed after, so forks always copy what this app runs.
 pub fn builtin_sources(root: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
     let stamp = {
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -155,7 +154,13 @@ pub fn builtin_sources(root: &std::path::Path) -> std::io::Result<std::path::Pat
             let file = scratch.join(&id).join(path);
             fs::create_dir_all(file.parent().unwrap())?;
             fs::write(&file, text)?;
-            fs::set_permissions(&file, fs::Permissions::from_mode(0o444))?;
+            // Read-only on Unix. Not on Windows, where the attribute would
+            // stop the app from removing a failed or outdated copy.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o444))?;
+            }
         }
     }
     fs::write(scratch.join(".complete"), stamp.as_bytes())?;

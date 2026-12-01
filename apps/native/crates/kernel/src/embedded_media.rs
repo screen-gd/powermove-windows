@@ -232,9 +232,7 @@ fn sampled_fingerprint(entry: &MediaEntry) -> Option<String> {
     let mut input = std::fs::File::open(&file.path).ok()?;
     // The handle read must be the file as verified, not one put in its place.
     let held = |input: &std::fs::File| {
-        input
-            .metadata()
-            .is_ok_and(|m| project_io::durable_stat_of(&m).same_file(&file.stat))
+        project_io::durable_stat_file(input).is_ok_and(|now| now.same_file(&file.stat))
     };
     if !held(&input) {
         return None;

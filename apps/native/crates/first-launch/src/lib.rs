@@ -21,6 +21,7 @@ pub use delta::{
 };
 pub use disk::LowDisk;
 
+use pm_native_migrate::platform::OpenOptionsPm;
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use pm_kernel::{
@@ -42,7 +43,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -471,8 +471,8 @@ fn run_inner(
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .private()
+        .nofollow()
         .open(native.join("first-launch.lock"))?;
     lock.try_lock_exclusive()
         .context("first launch already running")?;
@@ -790,7 +790,7 @@ fn may_lend(path: &Path, wanted: &BTreeSet<String>, stored: &BTreeSet<String>) -
     (|| -> Result<bool> {
         let file = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .nonblocking()
             .open(path)?;
         ensure!(file.metadata()?.is_file(), "not a regular project file");
         let container = pm_model::container::read_container(
@@ -1002,11 +1002,17 @@ fn seal_shared(shared: &Path) -> Result<()> {
             if m.is_dir() {
                 seal(&p)?;
             } else {
-                let exec = m.permissions().mode() & 0o100;
-                fs::set_permissions(&p, fs::Permissions::from_mode(0o400 | exec))?;
+                // Windows: sealing is a no-op (set_mode); a read-only
+                // attribute would stop the app removing the folder later.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let exec = m.permissions().mode() & 0o100;
+                    fs::set_permissions(&p, fs::Permissions::from_mode(0o400 | exec))?;
+                }
             }
         }
-        fs::set_permissions(p, fs::Permissions::from_mode(0o500))?;
+        pm_native_migrate::platform::set_mode(p, 0o500)?;
         Ok(())
     }
     if shared.is_dir() {
@@ -1265,7 +1271,7 @@ pub fn retry_secret_consent_in_library(
     let lease = OpenOptions::new()
         .read(true)
         .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .nofollow()
         .open(native.join("first-launch.lock"))?;
     lease
         .try_lock_exclusive()
