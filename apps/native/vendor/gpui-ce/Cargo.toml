@@ -15,6 +15,7 @@ members = [
   "./crates/gpui_sum_tree/",
   "./crates/gpui_media/",
   "./crates/gpui_ce_util/",
+  "./crates/gpui_windows/",
 ]
 default-members = ["./crates/gpui/"]
 resolver = "3"
@@ -146,6 +147,8 @@ mach2 = "0.5"
 metal = "0.33"
 windows-capture = "1.5.0"
 windows-061 = { package = "windows", version = "0.61.3" }
+windows-numerics = "0.3.1"
+windows-registry = "0.6.1"
 env_logger = "0.11"
 unicode-segmentation = "1.10"
 
@@ -233,6 +236,7 @@ gpui_render = { path = "./crates/gpui_render/", version = "0.1.0", package = "gp
 gpui_macos = { path = "./crates/gpui_macos/", version = "0.1.0", package = "gpui_ce_macos" }
 gpui_apple = { path = "./crates/gpui_apple/", version = "0.1.0", package = "gpui_ce_apple" }
 gpui_parley = { path = "./crates/gpui_ce_parley/", version = "0.1.0", package = "gpui_ce_parley", default-features = false }
+gpui_windows = { path = "./crates/gpui_windows/", version = "0.1.0", package = "gpui_ce_windows" }
 
 
 gpui_macros = { path = "./crates/gpui_macros/", version = "0.1.0", package = "gpui_ce_macros" }
@@ -269,6 +273,7 @@ features = [
   "Win32_Security_Credentials",
   "Win32_Security_Cryptography",
   "Win32_Storage_FileSystem",
+  "Win32_Storage_Xps",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_Console",
