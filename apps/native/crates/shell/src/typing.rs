@@ -13,6 +13,10 @@ thread_local! {
     static EXPECTED: Cell<Option<Instant>> = const { Cell::new(None) };
     #[cfg(target_os = "macos")]
     static HELD: RefCell<Vec<objc2::rc::Retained<objc2_app_kit::NSEvent>>> = const { RefCell::new(Vec::new()) };
+    #[cfg(windows)]
+    static HELD_WIN: RefCell<Vec<gpui::Keystroke>> = const { RefCell::new(Vec::new()) };
+    #[cfg(windows)]
+    static TYPED: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// How long typing waits for a field the person just opened.
@@ -128,10 +132,58 @@ pub fn field_ready() {
     }
 }
 
-/// Windows has no held-key funnel yet; a ready field gets the keyboard.
+/// Windows holds keystrokes typed before a field had the keyboard: the key
+/// path that sees them (the editor's top-level key handler) pushes them
+/// here, and the field drains them in order once focused.
+#[cfg(windows)]
+pub(crate) fn hold(key: gpui::Keystroke) {
+    HELD_WIN.with(|h| h.borrow_mut().push(key));
+}
+
+#[cfg(windows)]
+pub(crate) fn held() -> bool {
+    HELD_WIN.with(|h| !h.borrow().is_empty())
+}
+
+/// The keys held for a field, taken in order to replay into it. The wait is
+/// over.
+#[cfg(windows)]
+pub(crate) fn take_held() -> Vec<gpui::Keystroke> {
+    EXPECTED.with(|e| e.set(None));
+    HELD_WIN.with(|h| std::mem::take(&mut *h.borrow_mut()))
+}
+
+/// The field the person opened has the keyboard: the held keys stay queued
+/// for it to drain through [`take_held`] (the platform has no key reposting
+/// the way macOS does, so the field replays them itself).
 #[cfg(windows)]
 pub fn field_ready() {
-    EXPECTED.with(|e| e.set(None));
+    if !held() {
+        EXPECTED.with(|e| e.set(None));
+    }
+}
+
+/// The wait ran out with keys still held: they were typed for a field that
+/// never came, so they go nowhere.
+#[cfg(windows)]
+pub(crate) fn drop_expired() {
+    if !expecting() {
+        HELD_WIN.with(|h| h.borrow_mut().clear());
+    }
+}
+
+/// Development `type:` review action: text queued for whichever field has
+/// the keyboard next, delivered through the same insert path as real input
+/// (the platform's `replace_text_in_range` is not injectable from outside).
+#[cfg(windows)]
+pub(crate) fn push_typed(text: &str) {
+    TYPED.with(|t| t.borrow_mut().push_str(text));
+}
+
+/// The queued `type:` text, taken by the focused field.
+#[cfg(windows)]
+pub(crate) fn take_typed() -> String {
+    TYPED.with(|t| std::mem::take(&mut *t.borrow_mut()))
 }
 
 /// The wait ran out with keys still held: they were typed for a field that

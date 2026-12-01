@@ -1,8 +1,10 @@
 //! Windows application host. Mirrors `macos.rs`; the Win32 chrome behind
 //! `Host` is pending (`windows/host.rs`).
+pub mod canvas_text;
 pub mod host;
 pub mod native_control;
 pub mod text;
+mod text_model;
 pub mod toolbar;
 /// The `crate::native` surface the portable shell code uses.
 pub(crate) mod native {
@@ -543,6 +545,12 @@ fn review_open(editor: WeakEntity<view::Editor>, handle: AnyWindowHandle, cx: &m
                     .timer(std::time::Duration::from_secs(wait))
                     .await;
                 wait = 3;
+                // `type:<text>` queues text for the focused field.
+                if let Some(text) = name.strip_prefix("type:") {
+                    crate::typing::push_typed(text);
+                    wait = 1;
+                    continue;
+                }
                 if handle
                     .update(cx, |_, window, cx| review_pointer(name, window, cx))
                     .unwrap_or(false)
@@ -695,9 +703,11 @@ pub fn popover_frame(_w: &gpui::Window, _t: &pm_design::Tokens) {
 // returns the neutral answer until the Win32 chrome behind it is built.
 // ---------------------------------------------------------------------------
 
-/// Finish an in-flight field edit before a state read; pending.
+/// Finish an in-flight field edit before a state read: on Windows the field
+/// drains held keys itself (`typing::take_held`), so this only drops keys
+/// whose wait ran out.
 pub fn flush_typing() {
-    host::pending("flush typing");
+    crate::typing::drop_expired();
 }
 /// Activate a menu item by its command name; pending.
 pub fn send_menu_command(_name: &str) {

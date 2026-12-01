@@ -4237,6 +4237,13 @@ impl Render for GizmoSurface {
             .size_full()
             .track_focus(&focus)
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
+                // A canvas text session owns the keyboard on Windows; on
+                // macOS its slot gets the keys inside AppKit instead.
+                #[cfg(windows)]
+                if s.text_session_input(e, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if matches!(e.keystroke.key.as_str(), "backspace" | "delete") && s.effects_delete(cx) { cx.stop_propagation(); }
                 if e.keystroke.key=="escape" && s.effect_picker.is_some() {s.cancel(cx);cx.stop_propagation();}
             }))
@@ -4367,7 +4374,7 @@ impl Render for GizmoSurface {
                                 s.pen_paint(frame, window, cx);
                                 s.marquee_paint(frame, window);
                                 s.guides_paint(frame, window);
-                                s.text_paint(frame, window);
+                                s.text_paint(frame, window, cx);
                                 s.rulers_paint(frame, window, cx);
                             }
                         });

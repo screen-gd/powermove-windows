@@ -66,6 +66,17 @@ pub trait TextInput {
     /// in the window, or held while it took the keyboard) reach it now, in
     /// order: read before the edit ends, its value holds every key typed.
     fn take_pending(&self);
+    /// (Windows) The session's surface paint registers the input handler
+    /// while the surface's focus owns the keyboard. macOS slots stage
+    /// themselves and need nothing.
+    fn register(&self, _window: &mut Window, _cx: &mut App) {}
+    /// (Windows) A key the surface's focus saw while the session edits.
+    /// macOS slots own their keys inside AppKit and never get here.
+    fn forward_key(&self, _e: &KeyDownEvent, _cx: &mut App) -> bool {
+        false
+    }
+    /// (Windows) The surface focus handle the input handler rides on.
+    fn set_focus_handle(&self, _handle: &FocusHandle) {}
 }
 
 /// A press this close to the frame (display points) still edits.
@@ -595,6 +606,16 @@ impl GizmoSurface {
     pub fn text_session(&self) -> Option<&TextSession> {
         self.text.as_ref().filter(|s| s.active())
     }
+    /// (Windows) A key on the surface's focus while a text session edits
+    /// goes to the session's input; whether one took it.
+    #[cfg(windows)]
+    pub(crate) fn text_session_input(&self, e: &KeyDownEvent, cx: &mut App) -> bool {
+        self.text
+            .as_ref()
+            .filter(|s| s.active())
+            .and_then(|s| s.input.as_ref())
+            .is_some_and(|i| i.forward_key(e, cx))
+    }
     /// Begins editing `layer` (existing text). The pose is read first so the
     /// editor starts with the layer's own text.
     pub fn edit_text(
@@ -689,6 +710,9 @@ impl GizmoSurface {
         }
         let input = self.host.text_input(&initial, window, cx);
         if let Some(input) = &input {
+            // On Windows the session's input handler rides on the surface's
+            // focus; on macOS the slot owns its responder and ignores this.
+            input.set_focus_handle(&self.focus.get_or_insert_with(|| cx.focus_handle()).clone());
             let (tx, rx) = async_channel::unbounded::<()>();
             input.on_event(Rc::new(move || {
                 let _ = tx.try_send(());
@@ -1113,7 +1137,12 @@ impl GizmoSurface {
     }
     /// Frame, selection or caret, and misspellings, in window points; then
     /// the editor is placed over the text for input method candidates.
-    pub(super) fn text_paint(&self, frame: super::ViewFrame, window: &mut Window) {
+    pub(super) fn text_paint(
+        &self,
+        frame: super::ViewFrame,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let Some(s) = self.text.as_ref().filter(|s| s.active()) else {
             return;
         };
@@ -1231,6 +1260,7 @@ impl GizmoSurface {
             }
         }
         if let Some(input) = &s.input {
+            input.register(window, cx);
             input.place(window_box(&corners), self.bounds);
             input.set_font(&pose.font, layout.size * frame.scale * linear);
         }
@@ -1665,11 +1695,91 @@ impl TextInput for NativeInput {
         pm_shell::flush_typing();
     }
 }
-/// No native text slot exists on Windows yet.
+/// The P-TEXT canvas input on Windows: a GPUI-side editing core
+/// (`pm_shell::CanvasTextInput`) registered from the surface's paint; the
+/// host draws text, caret and selection as on macOS.
 #[cfg(windows)]
-pub fn native_input(_initial: &str, _window: &Window) -> Option<Rc<dyn TextInput>> {
-    pm_shell::pending("native text input");
-    None
+struct NativeInput(pm_shell::CanvasTextInput);
+#[cfg(windows)]
+impl TextInput for NativeInput {
+    fn value(&self) -> String {
+        self.0.value()
+    }
+    fn selection(&self) -> (usize, usize) {
+        self.0.selection()
+    }
+    fn set_selection(&self, start: usize, end: usize) {
+        self.0.set_selection(start, end);
+    }
+    fn replace_value(&self, value: &str) {
+        self.0.replace_value(value);
+    }
+    fn composing(&self) -> bool {
+        self.0.composing()
+    }
+    fn focused(&self) -> bool {
+        self.0.focused()
+    }
+    fn focus(&self) {
+        self.0.focus();
+    }
+    fn set_font(&self, family: &str, points: f64) {
+        self.0.set_font(family, points);
+    }
+    fn misspelled(&self) -> Vec<(usize, usize)> {
+        self.0.misspelled()
+    }
+    fn context_menu(&self, word: (usize, usize)) {
+        self.0.context_menu(word);
+    }
+    fn place(&self, bounds: Bounds<Pixels>, clip: Bounds<Pixels>) {
+        self.0.place(bounds, clip);
+    }
+    fn stage_caret(&self, caret: Option<(Bounds<Pixels>, Bounds<Pixels>)>) {
+        self.0.stage_caret(caret);
+    }
+    fn marked_range(&self) -> Option<(usize, usize)> {
+        self.0.marked_range()
+    }
+    fn stage_input_rect(&self, rect: Option<Bounds<Pixels>>) {
+        self.0.stage_input_rect(rect);
+    }
+    fn take_events(&self) -> Vec<TextEvent> {
+        use pm_shell::text::TextEvent as E;
+        self.0
+            .take_events()
+            .into_iter()
+            .map(|e| match e {
+                E::Changed(v) => TextEvent::Changed(v),
+                E::Committed(v) => TextEvent::Committed(v),
+                E::Cancelled => TextEvent::Cancelled,
+                E::Selection { start, end } => TextEvent::Selection { start, end },
+                E::Key(k) => TextEvent::Key(k),
+                E::Blurred => TextEvent::Blurred,
+                E::Submitted(v) => TextEvent::Submitted(v),
+            })
+            .collect()
+    }
+    fn on_event(&self, wake: Rc<dyn Fn()>) {
+        self.0.on_event(wake);
+    }
+    fn take_pending(&self) {
+        self.0.take_pending();
+    }
+    fn register(&self, window: &mut Window, cx: &mut App) {
+        self.0.register(window, cx);
+    }
+    fn forward_key(&self, e: &KeyDownEvent, cx: &mut App) -> bool {
+        self.0.forward_key(e, cx)
+    }
+    fn set_focus_handle(&self, handle: &FocusHandle) {
+        self.0.set_focus_handle(handle);
+    }
+}
+/// See the Windows variant.
+#[cfg(windows)]
+pub fn native_input(initial: &str, _window: &Window) -> Option<Rc<dyn TextInput>> {
+    Some(Rc::new(NativeInput(pm_shell::CanvasTextInput::new(initial))))
 }
 /// See the Windows variant.
 #[cfg(target_os = "macos")]

@@ -3679,7 +3679,19 @@ impl Editor {
                                     let _ = window.paint_image(
                                         bounds,
                                         image_bounds,
-                                        Corners::all(px(0.)),
+                                        // The hole's bottom corners are
+                                        // rounded; a square clip lets the
+                                        // frame bleed past the arc.
+                                        Corners {
+                                            top_left: px(0.),
+                                            top_right: px(0.),
+                                            bottom_right: viewer_corners[1]
+                                                .then(|| px(viewer_radius))
+                                                .unwrap_or(px(0.)),
+                                            bottom_left: viewer_corners[0]
+                                                .then(|| px(viewer_radius))
+                                                .unwrap_or(px(0.)),
+                                        },
                                         0.,
                                         image,
                                         0,
@@ -3920,6 +3932,38 @@ impl Editor {
                 }
             })
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                // Keys for a field that is still taking the keyboard wait
+                // for it (PM-402); they replay once it has focus.
+                #[cfg(windows)]
+                {
+                    let chars = e.keystroke.key_char.clone().unwrap_or_default();
+                    let chord = {
+                        let m = &e.keystroke.modifiers;
+                        let mut s = String::new();
+                        if m.control {
+                            s.push_str("ctrl+");
+                        }
+                        if m.shift {
+                            s.push_str("shift+");
+                        }
+                        s.push_str(&e.keystroke.key);
+                        s
+                    };
+                    let for_field = crate::typing::for_field(
+                        &chars,
+                        e.keystroke.modifiers.control,
+                        &chord,
+                    ) || matches!(
+                        chord.as_str(),
+                        "ctrl+a" | "ctrl+c" | "ctrl+v" | "ctrl+x" | "ctrl+z" | "ctrl+shift+z"
+                    );
+                    if for_field && crate::typing::expecting() {
+                        crate::typing::hold(e.keystroke.clone());
+                        cx.stop_propagation();
+                        return;
+                    }
+                    crate::typing::drop_expired();
+                }
                 if e.keystroke.key == "escape" {
                     this.cancel_gesture(cx);
                     return;
