@@ -1,0 +1,30 @@
+hevc_mf: HEVC Main10 from P010 input.
+
+Media Foundation HEVC encoders (hardware MFTs) take P010 and code Main10
+when the output type asks for eAVEncH265VProfile_Main_420_10. FFmpeg's
+wrapper lists only 8-bit input formats; Powermove's Windows export encodes
+HEVC Main10 through it (pm-export win module).
+
+--- a/libavcodec/mfenc.c
++++ b/libavcodec/mfenc.c
+@@ -835,6 +835,10 @@
+         IMFAttributes_SetUINT32(type, &MF_MT_MPEG2_PROFILE, profile);
+     }
+ 
++    // HEVC Main10 from P010 input (eAVEncH265VProfile_Main_420_10).
++    if (avctx->codec_id == AV_CODEC_ID_HEVC && avctx->pix_fmt == AV_PIX_FMT_P010)
++        IMFAttributes_SetUINT32(type, &MF_MT_MPEG2_PROFILE, 2);
++
+     IMFAttributes_SetUINT32(type, &MF_MT_AVG_BITRATE, avctx->bit_rate);
+ 
+     // Note that some of the ICodecAPI options must be set before SetOutputType.
+@@ -1487,5 +1491,8 @@
+                           AV_CODEC_CAP_DR1,
+ 
+ MF_ENCODER(VIDEO, h264,        H264, venc_opts, VFMTS, VCAPS, defaults);
+-MF_ENCODER(VIDEO, hevc,        HEVC, venc_opts, VFMTS, VCAPS, defaults);
++#define VFMTS_HEVC \
++        CODEC_PIXFMTS(AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P, AV_PIX_FMT_P010, AV_PIX_FMT_D3D11),
++
++MF_ENCODER(VIDEO, hevc,        HEVC, venc_opts, VFMTS_HEVC, VCAPS, defaults);
+ MF_ENCODER(VIDEO, av1,         AV1,  venc_opts, VFMTS, VCAPS, defaults);

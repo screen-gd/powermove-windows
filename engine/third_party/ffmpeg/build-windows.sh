@@ -8,12 +8,13 @@
 # dependency statically into its DLLs, and with MSVC's lib.exe on PATH it also
 # writes MSVC import libraries (avcodec.lib, ...) that Rust's MSVC target links.
 # LGPL components only, as on macOS: no --enable-gpl, no --enable-nonfree, no
-# x264 or x265, no FFmpeg ProRes encoders.
+# x264 or x265. ProRes export has no VideoToolbox here, so FFmpeg's LGPL prores_ks
+# encoder is enabled (the other two FFmpeg ProRes encoders stay out).
 #
 # Windows differences from build.sh: Media Foundation (h264_mf/hevc_mf encoders,
-# the counterpart of VideoToolbox encode), D3D11VA and DXVA2 (hardware decode),
-# Win32 threads instead of pthreads, and iconv/bzlib from MSYS2's static
-# packages (macOS links its system copies).
+# the counterpart of VideoToolbox encode; patches/windows adds HEVC Main10 from P010),
+# D3D11VA and DXVA2 (hardware decode), Win32 threads instead of pthreads, and
+# iconv/bzlib from MSYS2's static packages (macOS links its system copies).
 #
 # Output, default $PM_FFMPEG_DIR or <here>/out-windows:
 #   bin/       av*.dll, sw*.dll, ffmpeg.exe, ffprobe.exe
@@ -39,7 +40,7 @@ log() { printf '\n==> %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 [[ "${MSYSTEM:-}" == UCRT64 ]] || die "run from MSYS2's UCRT64 environment (build-windows.ps1 does this)"
-for tool in gcc g++ make cmake ninja pkg-config python3 curl sha256sum tar xz autoconf automake libtoolize nasm lib.exe; do
+for tool in gcc g++ make cmake ninja pkg-config python3 curl sha256sum tar xz autoconf automake libtoolize nasm patch lib.exe; do
   command -v "$tool" >/dev/null 2>&1 || die "missing build tool: $tool"
 done
 PYTHON="$(command -v python3)"
@@ -221,7 +222,7 @@ CONFIGURE_FLAGS=(
   --enable-zlib --enable-bzlib --enable-iconv
   --enable-libvpx --enable-libopus --enable-libdav1d --enable-libsvtav1
   --enable-libfreetype --enable-libharfbuzz --enable-libzimg
-  --disable-encoder=prores,prores_aw,prores_ks
+  --disable-encoder=prores,prores_aw
   --disable-decoder=prores_raw
   --disable-ffplay --disable-doc --disable-debug
   --pkg-config=pkg-config --pkg-config-flags=--static
@@ -233,8 +234,14 @@ CONFIGURE_FLAGS=(
 )
 
 if [[ -z "$RESUME" || "${PM_FFMPEG_ASSEMBLE_ONLY:-0}" != 1 ]]; then
-log "configure FFmpeg $(version_of ffmpeg)"
 cd "$(src_of ffmpeg)"
+# Windows-only FFmpeg patches (patches/windows), on the freshly extracted source.
+for p in "$HERE"/patches/windows/*.patch; do
+  [[ -f "$p" ]] || continue
+  log "patch $(basename "$p")"
+  patch -p1 --forward --batch < "$p" || die "patch failed: $p"
+done
+log "configure FFmpeg $(version_of ffmpeg)"
 if ! ./configure "${CONFIGURE_FLAGS[@]}" > "$WORK/ffmpeg-configure.log" 2>&1; then
   tail -n 40 ffbuild/config.log >&2 || true
   die "FFmpeg configure failed (log: $WORK/ffmpeg-configure.log, ffbuild/config.log)"

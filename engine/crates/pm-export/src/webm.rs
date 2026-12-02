@@ -38,27 +38,27 @@ use crate::verify::{self, AudioReport, BlockSample, FrameSignature, PixelCheck, 
 const MS: ff::AVRational = ff::AVRational { num: 1, den: 1000 };
 /// POSIX EAGAIN on Darwin and Linux (`AVERROR(EAGAIN)`).
 #[cfg(target_os = "macos")]
-const EAGAIN: c_int = 35;
+pub(crate) const EAGAIN: c_int = 35;
 #[cfg(not(target_os = "macos"))]
-const EAGAIN: c_int = 11;
+pub(crate) const EAGAIN: c_int = 11;
 
-fn err(what: &str, e: c_int) -> Error {
+pub(crate) fn err(what: &str, e: c_int) -> Error {
     Error::Encode(format!("{what}: {}", pm_media::ff::err_str(e)))
 }
 
-fn check(what: &str, e: c_int) -> Result<c_int, Error> {
+pub(crate) fn check(what: &str, e: c_int) -> Result<c_int, Error> {
     if e < 0 { Err(err(what, e)) } else { Ok(e) }
 }
 
-fn cstr(s: &str) -> CString {
+pub(crate) fn cstr(s: &str) -> CString {
     CString::new(s).expect("no NUL in FFmpeg option strings")
 }
 
 /// An FFmpeg option dictionary, freed on drop.
-struct Dict(*mut ff::AVDictionary);
+pub(crate) struct Dict(pub(crate) *mut ff::AVDictionary);
 
 impl Dict {
-    fn new(pairs: &[(&str, String)]) -> Dict {
+    pub(crate) fn new(pairs: &[(&str, String)]) -> Dict {
         let mut d = Dict(ptr::null_mut());
         for (k, v) in pairs {
             let (k, v) = (cstr(k), cstr(v));
@@ -75,9 +75,9 @@ impl Drop for Dict {
 }
 
 /// An encoder context, freed on drop.
-struct Encoder {
-    ctx: *mut ff::AVCodecContext,
-    stream: c_int,
+pub(crate) struct Encoder {
+    pub(crate) ctx: *mut ff::AVCodecContext,
+    pub(crate) stream: c_int,
 }
 
 impl Drop for Encoder {
@@ -86,7 +86,7 @@ impl Drop for Encoder {
     }
 }
 
-fn rational(num: i64, den: i64) -> ff::AVRational {
+pub(crate) fn rational(num: i64, den: i64) -> ff::AVRational {
     ff::AVRational {
         num: num as c_int,
         den: den as c_int,
@@ -709,7 +709,7 @@ impl Sink for WebmSink {
 // ---------------------------------------------------------------------------
 
 /// An open input, freed on drop.
-struct Demuxer(*mut ff::AVFormatContext);
+pub(crate) struct Demuxer(pub(crate) *mut ff::AVFormatContext);
 
 impl Drop for Demuxer {
     fn drop(&mut self) {
@@ -717,7 +717,7 @@ impl Drop for Demuxer {
     }
 }
 
-struct Decoder(*mut ff::AVCodecContext);
+pub(crate) struct Decoder(pub(crate) *mut ff::AVCodecContext);
 
 impl Drop for Decoder {
     fn drop(&mut self) {
@@ -725,7 +725,7 @@ impl Drop for Decoder {
     }
 }
 
-fn open_decoder(st: *mut ff::AVStream, name: Option<&str>) -> Result<Decoder, Error> {
+pub(crate) fn open_decoder(st: *mut ff::AVStream, name: Option<&str>) -> Result<Decoder, Error> {
     unsafe {
         let par = (*st).codecpar;
         let codec = match name {
@@ -922,7 +922,7 @@ fn frame_blocks(
     Ok(blocks)
 }
 
-fn pix_name(f: c_int) -> String {
+pub(crate) fn pix_name(f: c_int) -> String {
     unsafe {
         let p = ff::av_get_pix_fmt_name(f);
         if p.is_null() {
