@@ -5633,6 +5633,18 @@ impl Controller {
             "saveAs" => self.save_dialog(cx),
             "renderPending" => self.render_pending(cx),
             "export" => self.show_builtin("export", window, cx),
+            // Development review command: `exportRun:<format>:<path>` runs a
+            // real export with the project's own options, no sheet/picker.
+            "exportRun" => {
+                let format = cmd.args.first().and_then(|a| a.as_str()).unwrap_or("mp4");
+                let path = cmd
+                    .args
+                    .get(1)
+                    .and_then(|a| a.as_str())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::env::temp_dir().join(format!("powermove-review.{format}")));
+                self.review_export_run(format, &path, cx);
+            }
             "undo" | "contextUndo" => {
                 let seal_left_open = self.not_editing(cx);
                 self.call(

@@ -267,6 +267,50 @@ impl Controller {
             });
         }).detach();
     }
+    /// Development builds: an `exportRun` review command runs a real export
+    /// with no sheet and no save panel — `format` and `path` name the
+    /// delivery, the options are the project's own (as the sheet opens them).
+    pub fn review_export_run(&mut self, format: &str, path: &std::path::Path, cx: &mut Context<Self>) {
+        let Some(p) = self.published.clone() else {
+            eprintln!("exportRun: no project open");
+            return;
+        };
+        let comp = p
+            .snapshot
+            .root()
+            .and_then(|r| pm_kernel::model::comp_node(r, p.snapshot.open_comp().as_deref()));
+        let Some(comp) = comp else {
+            eprintln!("exportRun: no open composition");
+            return;
+        };
+        let n = |key: &str, default: f64| {
+            comp.get(key)
+                .and_then(|n| match n.kind() {
+                    pm_model::NodeKind::Number(v) => Some(*v),
+                    _ => None,
+                })
+                .unwrap_or(default)
+        };
+        let mut options = serde_json::to_value(pm_promedia::export_panel::Options::new(
+            n("w", 1920.) as u32,
+            n("h", 1080.) as u32,
+            n("fps", 30.),
+        ))
+        .unwrap_or_default();
+        options["format"] = json!(format);
+        let Ok(typed) = pm_builtins::delivery::options(&options) else {
+            eprintln!("exportRun: unsupported format {format}");
+            return;
+        };
+        self.builtins.export_destination = Some(Destination {
+            document: p.snapshot.doc_id,
+            format: typed.format,
+            path: path.to_path_buf(),
+            replace_confirmed: false,
+        });
+        self.begin_builtin_export(options, false, false, cx);
+    }
+
     /// `without`: the person chose Export Without Them after a refusal naming
     /// offline clips; the same frozen export runs again, leaving them out.
     pub fn begin_builtin_export(

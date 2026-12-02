@@ -661,10 +661,30 @@ fn compile(
                 .items_center()
                 .justify_center()
                 .px(px(t.metrics.gap)),
-            Some(Component::FormGroup) => sheet
-                .bg(rgb(recipe.background))
-                .rounded(px(t.metrics.group_radius))
-                .overflow_hidden(),
+            Some(Component::FormGroup) => {
+                // In the Settings form the card is one step over the page
+                // ground with a hairline edge (the AppKit NSBox).
+                let settings_card = node
+                    .parent
+                    .and_then(|p| surface.node(p))
+                    .and_then(|p| p.props.get("metadata"))
+                    .and_then(|m| m.get("settingsLayout"))
+                    .and_then(Value::as_str)
+                    == Some("group");
+                if settings_card {
+                    sheet
+                        .bg(rgb(t.colors.panel))
+                        .border(px(t.metrics.border))
+                        .border_color(rgb(t.colors.separator))
+                        .rounded(px(t.metrics.group_radius))
+                        .overflow_hidden()
+                } else {
+                    sheet
+                        .bg(rgb(recipe.background))
+                        .rounded(px(t.metrics.group_radius))
+                        .overflow_hidden()
+                }
+            }
             Some(Component::FormRow) => sheet
                 .flex_row()
                 .items_center()
@@ -715,6 +735,109 @@ fn compile(
             }
             _ => sheet,
         };
+    }
+    // The settings form's layout markers (`metadata.settingsLayout`): the
+    // anatomy the AppKit form lays out (settings_window/form.rs), measured
+    // in `t.settings` — group stacks, card rows and their copy line.
+    let settings_layout = node
+        .props
+        .get("metadata")
+        .and_then(|m| m.get("settingsLayout"))
+        .and_then(Value::as_str);
+    if settings_layout.is_some() {
+        match settings_layout {
+            // Groups stand `section_gap` apart in the section's column.
+            Some("section") => sheet = sheet.gap(px(t.settings.section_gap)),
+            // A heading line over its group card.
+            Some("group") => sheet = sheet.gap(px(t.space.md)),
+            Some("header") => {
+                sheet = sheet
+                    .flex_row()
+                    .items_center()
+                    .p(px(t.settings.row_inset))
+                    .gap(px(t.settings.row_inset))
+            }
+            Some("headingLine") => {
+                sheet = sheet
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(t.settings.row_inset))
+                    .gap(px(t.settings.row_inset))
+            }
+            Some("line") => sheet = sheet.flex_row().items_center().gap(px(t.space.sm)),
+            // A card row: the copy leads, controls trail on the same line;
+            // extras (meter, chart, plans, errors) wrap to a full line.
+            Some("row") | Some("disclosureRow") => {
+                sheet = sheet
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(t.space.md))
+                    .px(px(t.settings.row_inset))
+                    .py(px(t.settings.row_padding))
+                    .min_h(px(t.settings.row))
+            }
+            Some("copy") => {
+                sheet = sheet
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex_col()
+                    .gap(px(t.space.hair))
+            }
+            Some("column") => sheet = sheet.flex_col().gap(px(t.space.md)),
+            Some("meter") | Some("chart") | Some("error") => sheet = sheet.w_full(),
+            Some("cell") => sheet = sheet.flex_none(),
+            Some("glyph") => {
+                sheet = sheet
+                    .w(px(t.settings.sidebar_tile))
+                    .h(px(t.settings.sidebar_tile))
+                    .flex_none()
+            }
+            _ => {}
+        }
+        // The markers also name the ink of the text they mark.
+        match settings_layout {
+            Some("heading") => {
+                sheet = sheet
+                    .text_size(px(t.typography.body))
+                    .font_weight(FontWeight(t.settings.heading_weight))
+                    .text_color(rgb(t.colors.secondary))
+            }
+            Some("mutedHeading") => {
+                sheet = sheet
+                    .text_size(px(t.typography.body))
+                    .font_weight(FontWeight(t.settings.heading_weight))
+                    .text_color(rgb(t.colors.muted))
+            }
+            Some("secondary") | Some("footer") | Some("path") | Some("help") => {
+                sheet = sheet
+                    .text_size(px(t.typography.label))
+                    .text_color(rgb(t.colors.muted))
+            }
+            Some("label") => sheet = sheet.text_color(rgb(t.colors.secondary)),
+            Some("error") => {
+                sheet = sheet
+                    .text_size(px(t.typography.label))
+                    .text_color(rgb(t.colors.danger))
+            }
+            _ => {}
+        }
+        // Card rows inside a Settings group share the card's hairline
+        // separators (AppKit's row separator, inset the row's margin).
+        let parent = node.parent.and_then(|p| surface.node(p));
+        let in_group_card = parent.is_some_and(|p| {
+            Component::of(p) == Some(Component::FormGroup)
+        });
+        let is_first = parent.is_some_and(|p| p.children.first() == Some(&node.id));
+        if in_group_card
+            && !is_first
+            && matches!(settings_layout, Some("row") | Some("disclosureRow"))
+        {
+            sheet = sheet
+                .border_t(px(1.))
+                .border_color(rgb(t.colors.separator));
+        }
     }
     let mut compiled = apply(sheet, &style, table);
     // Wells in an inspector value column share it equally (Position X | Y)

@@ -1121,13 +1121,51 @@ impl CoreTextRegistry {
     fn match_font_family(&mut self, family: &str, desc: &FontDesc) -> Option<IDWriteFont> {
         let family = if family == "system-ui" {
             SYSTEM_UI
-        } else if family.eq_ignore_ascii_case("ui-monospace") || family.eq_ignore_ascii_case("SF Mono") {
+        } else if family.eq_ignore_ascii_case("ui-monospace") {
             // An installed family of that name takes precedence over the alias.
             if self.family_fonts(family).is_empty() { MONOSPACE } else { family }
+        } else if self.family_fonts(family).is_empty() {
+            // A family the system doesn't have: Apple system families get a
+            // Windows stand-in; anything else falls through to PostScript
+            // and full-name matching (a PostScript name is not a family, so
+            // `family_fonts` is empty for those too).
+            self.apple_family_alias(family).unwrap_or(family)
         } else {
             family
         };
         self.match_installed_family(family, desc)
+    }
+
+    /// The Windows family that stands in for an Apple system family the
+    /// system doesn't have, or `None` when `family` isn't one of them. The
+    /// first installed candidate wins.
+    fn apple_family_alias(&self, family: &str) -> Option<&'static str> {
+        const ALIASES: &[(&[&str], &[&str])] = &[
+            (
+                &["sf pro", "sf pro text", "sf ui"],
+                &["Segoe UI Variable Text", SYSTEM_UI],
+            ),
+            (
+                &["sf pro display", "sf pro rounded"],
+                &["Segoe UI Variable Display", SYSTEM_UI],
+            ),
+            (&["sf mono", "menlo"], &["Cascadia Mono", MONOSPACE]),
+            (&["new york"], &["Georgia", "Cambria"]),
+            (&["helvetica neue"], &["Arial"]),
+        ];
+        let lower = family.to_lowercase();
+        for (apples, candidates) in ALIASES {
+            if apples.contains(&lower.as_str()) {
+                return Some(
+                    candidates
+                        .iter()
+                        .copied()
+                        .find(|c| !self.family_fonts(c).is_empty())
+                        .unwrap_or(candidates[0]),
+                );
+            }
+        }
+        None
     }
 
     /// `MatchFontFamily` on Windows: DirectWrite's family matching, then the
@@ -1540,5 +1578,31 @@ mod tests {
         assert_ne!(cjk, arial);
         let emoji = r.fallback_for_char(&desc(400.0, false), 0x1F600, arial, true).unwrap();
         assert!(r.face(emoji).postscript_name.contains("Emoji"), "{}", r.face(emoji).postscript_name);
+    }
+
+    #[test]
+    fn apple_system_families_substitute_installed_windows_ones() {
+        let mut r = CoreTextRegistry::new();
+        for (apple, windows) in [
+            ("SF Pro Display", "Segoe"),
+            ("SF Pro", "Segoe"),
+            ("Helvetica Neue", "Arial"),
+            ("New York", "Georg"),
+            ("SF Mono", ""),
+            ("Menlo", ""),
+        ] {
+            if !r.family_fonts(apple).is_empty() {
+                continue; // the real family is installed: no substitution
+            }
+            let id = r
+                .family(apple, &desc(400.0, false))
+                .unwrap_or_else(|| panic!("{apple} substitutes"));
+            let fam = r.face(id).postscript_name.clone();
+            if !windows.is_empty() {
+                assert!(fam.contains(windows), "{apple} -> {fam}");
+            }
+        }
+        // A family that isn't an Apple alias and isn't installed stays missing.
+        assert!(r.family("No Such Family 7f3a", &desc(400.0, false)).is_none());
     }
 }

@@ -45,6 +45,10 @@ pub use win::native_control;
 #[cfg(windows)]
 pub(crate) use win::toolbar as win_toolbar;
 #[cfg(windows)]
+pub use win::toolbar::{
+    CAPTION, CLOSE_HOVER, caption_button, caption_max, caption_min,
+};
+#[cfg(windows)]
 pub use win::text;
 #[cfg(windows)]
 pub use win::host::{for_native as host_for_native, for_window as host_for_window};

@@ -3096,7 +3096,7 @@ impl Controller {
                     // Settings uses AppKit chrome under its toolbar.
                     .titlebar(settings.then(|| TitlebarOptions {
                         title: Some("Settings".into()),
-                        appears_transparent: false,
+                        appears_transparent: true,
                         ..Default::default()
                     }))
                     .window_bounds(Some(WindowBounds::Windowed(Bounds::new(
@@ -5646,8 +5646,15 @@ impl SurfaceWindow {
                     .children(rows_el),
             );
         // The page: memory status over the mounted surface, or a quiet
-        // placeholder until the first publication arrives.
-        let mut page = div().flex_1().min_w(px(0.)).h_full().flex().flex_col();
+        // placeholder until the first publication arrives. The form sits on
+        // `window` (the AppKit page ground), the group cards rise a step.
+        let mut page = div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(c.window));
         if let Some((message, _retry)) = memory {
             page = page.child(
                 div()
@@ -5664,7 +5671,25 @@ impl SurfaceWindow {
         }
         if let Some(view) = view {
             view.update(cx, |v, cx| v.attach(window, cx));
-            page = page.child(div().flex_1().min_h(px(0.)).child(view));
+            // The form's centred column: `settings.column` wide at most,
+            // the page's insets around it (form.rs's scroll document).
+            page = page.child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .h_full()
+                            .w_full()
+                            .max_w(px(t.settings.column + 2. * t.settings.page_inset))
+                            .px(px(t.settings.page_inset))
+                            .pt(px(t.settings.page_top))
+                            .pb(px(t.settings.page_bottom))
+                            .child(view),
+                    ),
+            );
         } else {
             page = page.child(
                 div()
@@ -5677,6 +5702,58 @@ impl SurfaceWindow {
                     .child("Loading…"),
             );
         }
+        // The title bar the editor's GPUI chrome draws: a drag band with the
+        // window title centred and the Win32 caption buttons at the right
+        // (`appears_transparent` hides the system bar).
+        let band = m.toolbar;
+        let zoomed = window.is_maximized();
+        let title_bar = div()
+            .h(px(band))
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .window_control_area(WindowControlArea::Drag)
+            .child(div().flex_none().w(px(3. * pm_shell::CAPTION)))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(t.typography.title))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(c.text))
+                    .child("Settings"),
+            )
+            .child(div().flex_1())
+            .child(pm_shell::caption_button(
+                "settings-chrome-min",
+                WindowControlArea::Min,
+                pm_shell::caption_min(c.secondary),
+                pm_shell::kit::ink(c.text, t.translucency.hover),
+                t,
+                "Minimize",
+            ))
+            .child(pm_shell::caption_button(
+                "settings-chrome-max",
+                WindowControlArea::Max,
+                pm_shell::caption_max(zoomed, c.secondary),
+                pm_shell::kit::ink(c.text, t.translucency.hover),
+                t,
+                if zoomed { "Restore" } else { "Maximize" },
+            ))
+            .child(pm_shell::caption_button(
+                "settings-chrome-close",
+                WindowControlArea::Close,
+                pm_shell::symbol::symbol(
+                    "xmark",
+                    10.,
+                    pm_shell::symbol::Weight::Regular,
+                    c.secondary,
+                    window,
+                ),
+                rgb(pm_shell::CLOSE_HOVER).into(),
+                t,
+                "Close",
+            ));
         div()
             .track_focus(&self.keys.focus)
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _w, _cx| {
@@ -5688,10 +5765,18 @@ impl SurfaceWindow {
             }))
             .size_full()
             .flex()
+            .flex_col()
             .bg(rgb(c.panel))
-            .child(sidebar)
-            .child(div().w(px(m.border.max(1.))).h_full().bg(rgb(c.separator)))
-            .child(page)
+            .child(title_bar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .child(sidebar)
+                    .child(div().w(px(m.border.max(1.))).h_full().bg(rgb(c.separator)))
+                    .child(page),
+            )
             .into_any_element()
     }
     /// A press on the popover's header: a drag begins once the pointer

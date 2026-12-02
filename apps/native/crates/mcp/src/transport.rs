@@ -117,15 +117,42 @@ impl Listener {
     }
 }
 
+/// How long a starter waits for the descriptor publication lock. A live
+/// holder finishes in milliseconds; a holder that cannot release promptly is
+/// a deadlocked process, and waiting for it forever stalls the whole launch
+/// before any window opens.
+const PUBLICATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn descriptor_lock(directory: &Path) -> std::io::Result<std::fs::File> {
+    descriptor_lock_within(directory, PUBLICATION_LOCK_TIMEOUT)
+}
+
+fn descriptor_lock_within(
+    directory: &Path,
+    timeout: Duration,
+) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(false);
     crate::platform::private_file(&mut options);
     let lock = options.open(directory.join("connection.lock"))?;
     // Serialize recovery and publication across processes. The OS releases this
     // lock on a crash; leave the lock file in place so all starters lock one inode.
-    lock.lock()?;
-    Ok(lock)
+    let deadline = Instant::now() + timeout;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the MCP descriptor lock is held by an unresponsive process",
+            ));
+        }
+        std::thread::sleep(left.min(Duration::from_millis(25)));
+    }
 }
 
 fn pid_is_dead(pid: i32) -> bool {
@@ -185,7 +212,7 @@ fn recover_descriptor(file: &Path) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
-    std::fs::File::open(directory)?.sync_all()?;
+    crate::platform::open_dir(directory)?.sync_all()?;
     std::fs::remove_file(file)?;
     Ok(())
 }
@@ -1250,5 +1277,62 @@ mod teardown_tests {
         assert!(bridge.channel.is_some());
         assert_eq!(bridge.list().unwrap(), json!({"ok":true}));
         worker.join().unwrap();
+    }
+
+    /// A crashed host's descriptor is archived and removed, then the profile
+    /// reports no running host. On Windows this regressed through a plain
+    /// `File::open` on the directory (Access is denied), which left every
+    /// relaunch after a kill treating the stale record as live.
+    #[test]
+    fn dead_host_descriptor_is_recovered() {
+        let profile = tempfile::tempdir().unwrap();
+        let directory = profile.path().join("mcp");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("connection.json"),
+            json!({
+                "version": 1,
+                "role": HostRole::App.as_str(),
+                "instanceId": "mcp-instancesynthetic",
+                "token": "0000000000000000000000000000000000000000000000000000000000000000",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!has_running_host(profile.path()).unwrap());
+        assert!(!directory.join("connection.json").exists());
+        assert_eq!(
+            std::fs::read_dir(&directory)
+                .unwrap()
+                .filter(|e| e
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("connection.stale-"))
+                .count(),
+            1
+        );
+        // And the recovered profile accepts a fresh publication.
+        let server = LoopbackServer::start_with(profile.path(), || Failing {
+            closed: Arc::new(AtomicUsize::new(0)),
+        });
+        assert!(server.is_ok());
+    }
+
+    /// A wedged process holding `connection.lock` must not park a launch
+    /// forever: the publication lock waits briefly, then times out so the
+    /// launch can surface a failure instead of sitting windowless.
+    #[test]
+    fn held_publication_lock_times_out_instead_of_stalling() {
+        let profile = tempfile::tempdir().unwrap();
+        let directory = profile.path().join("mcp");
+        std::fs::create_dir_all(&directory).unwrap();
+        let _held = descriptor_lock(&directory).unwrap();
+        let start = Instant::now();
+        let error = descriptor_lock_within(&directory, Duration::from_millis(200))
+            .expect_err("a held lock must not be taken");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 }

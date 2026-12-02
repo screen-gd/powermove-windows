@@ -654,6 +654,24 @@ fn review_open(editor: WeakEntity<view::Editor>, handle: AnyWindowHandle, cx: &m
                     wait = 4;
                     continue;
                 }
+                // `exportRun:<format>:<path>` runs a real export with the
+                // project's own options — no sheet, no save panel.
+                if let Some(spec) = name.strip_prefix("exportRun:") {
+                    let (format, path) = spec.split_once(':').unwrap_or((spec, ""));
+                    let cmd = native::Command {
+                        name: "exportRun".into(),
+                        args: vec![
+                            serde_json::Value::String(format.into()),
+                            serde_json::Value::String(path.into()),
+                        ],
+                        token: None,
+                    };
+                    let _ = handle.update(cx, |_, window, cx| {
+                        editor.update(cx, |v, cx| v.command(cmd, window, cx))
+                    });
+                    wait = 6;
+                    continue;
+                }
                 // `settings:<id>` leaves Settings on section `id`.
                 if let Some(page) = name.strip_prefix("settings:") {
                     // Set before the panel's first read, on the review thread.
