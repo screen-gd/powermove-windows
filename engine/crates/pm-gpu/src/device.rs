@@ -184,27 +184,67 @@ fn metal_registry_id(_device: &wgpu::Device) -> Option<u64> {
     None
 }
 
+/// A key that tells devices apart across wgpu `Instance`s: `wgpu::Device`
+/// equality is its per-instance id, which repeats for devices made by
+/// different instances, so keying on it can hand out another instance's
+/// queue whose `Global` does not know this device's resources. The raw
+/// backend device's address is unique per device and stays alive because
+/// [`QUEUES`] holds a `wgpu::Device` clone of each entry.
+#[cfg(not(target_os = "macos"))]
+fn device_key(device: &wgpu::Device) -> Option<usize> {
+    #[cfg(windows)]
+    // SAFETY: the raw device is only read for its address, which identifies it.
+    unsafe {
+        device
+            .as_hal::<wgpu_hal::api::Dx12>()
+            .map(|hal| hal.raw_device() as *const _ as usize)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = device;
+        None
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn same_device(
+    key: &Option<usize>,
+    device: &wgpu::Device,
+    entry: &(Option<usize>, wgpu::Device, wgpu::Queue),
+) -> bool {
+    match (key, &entry.0) {
+        (Some(a), Some(b)) => a == b,
+        _ => *device == entry.1,
+    }
+}
+
 /// Queues of the devices pm-gpu made, for code that holds only a device and
 /// must upload (Windows decode import, which cannot alias decoder memory).
 #[cfg(not(target_os = "macos"))]
-static QUEUES: std::sync::Mutex<Vec<(wgpu::Device, wgpu::Queue)>> = std::sync::Mutex::new(Vec::new());
+static QUEUES: std::sync::Mutex<Vec<(Option<usize>, wgpu::Device, wgpu::Queue)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Registers `queue` as `device`'s, for [`queue_for`]. [`Gpu`] registers
 /// its own; other code that makes a device and imports decoded frames calls
 /// this.
 #[cfg(not(target_os = "macos"))]
 pub fn register_queue(device: &wgpu::Device, queue: &wgpu::Queue) {
+    let key = device_key(device);
     let mut queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
-    if !queues.iter().any(|(d, _)| d == device) {
-        queues.push((device.clone(), queue.clone()));
+    if !queues.iter().any(|entry| same_device(&key, device, entry)) {
+        queues.push((key, device.clone(), queue.clone()));
     }
 }
 
 /// The queue registered for `device`.
 #[cfg(not(target_os = "macos"))]
 pub fn queue_for(device: &wgpu::Device) -> Option<wgpu::Queue> {
+    let key = device_key(device);
     let queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
-    queues.iter().find(|(d, _)| d == device).map(|(_, q)| q.clone())
+    queues
+        .iter()
+        .find(|entry| same_device(&key, device, entry))
+        .map(|(_, _, q)| q.clone())
 }
 
 /// The bytes the Metal device has allocated for this process's buffers,
@@ -296,6 +336,35 @@ pub fn metal_texture_allocation(texture: &wgpu::Texture) -> Option<MetalTextureA
 #[cfg(not(target_os = "macos"))]
 pub fn metal_texture_allocation(_texture: &wgpu::Texture) -> Option<MetalTextureAllocation> {
     None
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// Devices of two `Gpu`s (two wgpu `Instance`s) carry the same
+    /// per-instance ids, so keying `queue_for` on `wgpu::Device` equality
+    /// handed the second `Gpu` the first's queue: writes to its textures
+    /// then resolved in the wrong `Global` and wgpu panicked with
+    /// "Cannot get non-existent resource". Queues are keyed on the raw
+    /// Direct3D 12 device now, which is unique per device.
+    #[test]
+    fn queue_for_returns_each_devices_own_queue_across_instances() {
+        let a = Gpu::new("queue key a").unwrap();
+        let b = Gpu::new("queue key b").unwrap();
+        // SAFETY: the raw queue is only read for its address, which
+        // identifies the device it belongs to.
+        let key = |queue: &wgpu::Queue| unsafe {
+            queue
+                .as_hal::<wgpu_hal::api::Dx12>()
+                .map(|hal| hal.as_raw() as *const _ as usize)
+        };
+        let qa = queue_for(&a.device).unwrap();
+        let qb = queue_for(&b.device).unwrap();
+        assert_eq!(key(&qa), key(&a.queue));
+        assert_eq!(key(&qb), key(&b.queue));
+        assert_ne!(key(&qa), key(&qb));
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
