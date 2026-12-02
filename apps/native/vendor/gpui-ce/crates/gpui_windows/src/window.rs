@@ -1665,11 +1665,37 @@ fn retrieve_window_placement(
     };
     unsafe { GetWindowPlacement(hwnd, &mut placement)? };
     // the bounds may be not inside the display
-    let bounds = if display.check_given_bounds(initial_bounds) {
+    let mut bounds = if display.check_given_bounds(initial_bounds) {
         initial_bounds
     } else {
         display.default_bounds()
     };
+    // `check_given_bounds` only checks the center point, so a window larger than
+    // the monitor in logical pixels (e.g. at a >100% scale factor) would spill
+    // off-screen. Clamp it to the display's visible bounds.
+    let visible = display.visible_bounds();
+    bounds.size.width = bounds.size.width.min(visible.size.width);
+    bounds.size.height = bounds.size.height.min(visible.size.height);
+    bounds.origin.x = px(
+        bounds
+            .origin
+            .x
+            .as_f32()
+            .clamp(
+                visible.origin.x.as_f32(),
+                (visible.origin.x + visible.size.width - bounds.size.width).as_f32(),
+            ),
+    );
+    bounds.origin.y = px(
+        bounds
+            .origin
+            .y
+            .as_f32()
+            .clamp(
+                visible.origin.y.as_f32(),
+                (visible.origin.y + visible.size.height - bounds.size.height).as_f32(),
+            ),
+    );
     // `bounds` is expressed in logical pixels for `display`, so it must be converted
     // to device pixels using that display's own scale factor. The window's current
     // scale factor can't be used here: `CreateWindowExW` was called with
