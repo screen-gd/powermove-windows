@@ -118,9 +118,9 @@ pub struct Pipelines {
     pub source_layout: wgpu::BindGroupLayout,
     pub depth_layout: wgpu::BindGroupLayout,
     pub linear: wgpu::Sampler,
-    id_draw: LazyRenderPipeline,
-    id_solid: LazyRenderPipeline,
-    id_3d: LazyRenderPipeline,
+    id_draw: Arc<LazyRenderPipeline>,
+    id_solid: Arc<LazyRenderPipeline>,
+    id_3d: Arc<LazyRenderPipeline>,
     /// The compositing passes (`crate::composite`).
     pub(crate) ops: crate::composite::gpu::OpPipelines,
     draw: [Arc<LazyRenderPipeline>; 3],
@@ -134,7 +134,7 @@ pub struct Pipelines {
     solid_add: [Arc<LazyRenderPipeline>; 3],
     background: [Arc<LazyRenderPipeline>; 3],
     flip: [Arc<LazyRenderPipeline>; 3],
-    source: [LazyComputePipeline; 3],
+    source: [Arc<LazyComputePipeline>; 3],
     /// Level 2 sampling (`crate::sampling`).
     pub(crate) resample: crate::sampling::gpu::Resampler,
 }
@@ -613,13 +613,13 @@ impl Pipelines {
             &layout_with(&[&quad_layout, &texture_layout, &depth_layout]),
             "fs_id_3d",
         );
-        Pipelines {
+        let out = Pipelines {
             ops: crate::composite::gpu::OpPipelines::new(device),
             resample,
             depth_layout,
-            id_draw,
-            id_solid,
-            id_3d,
+            id_draw: Arc::new(id_draw),
+            id_solid: Arc::new(id_solid),
+            id_3d: Arc::new(id_3d),
             quad_layout,
             texture_layout,
             fill_layout,
@@ -641,8 +641,31 @@ impl Pipelines {
             solid_add: solid_add.map(Arc::new),
             background: background.map(Arc::new),
             flip: flip.map(Arc::new),
-            source,
+            source: source.map(Arc::new),
+        };
+        // Every `create_*_pipeline` runs the shader compiler on the calling
+        // thread — on DX12 that's a serial DXC pass that used to sit inside
+        // engine init. Compile the eager set in the background instead; a
+        // first use still waits on the one it needs (`get`).
+        #[cfg(windows)]
+        for pipeline in [&out.id_draw, &out.id_solid, &out.id_3d] {
+            let pipeline = pipeline.clone();
+            let _ = std::thread::Builder::new()
+                .name("pm-id-warm".into())
+                .spawn(move || {
+                    pipeline.get();
+                });
         }
+        #[cfg(windows)]
+        for pipeline in &out.source {
+            let pipeline = pipeline.clone();
+            let _ = std::thread::Builder::new()
+                .name("pm-source-warm".into())
+                .spawn(move || {
+                    pipeline.get();
+                });
+        }
+        out
     }
 
     pub fn draw(&self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
