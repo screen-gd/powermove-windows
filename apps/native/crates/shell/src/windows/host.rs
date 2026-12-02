@@ -180,6 +180,15 @@ pub struct Host {
     /// The sheet overlay currently presented on this window (a Mac sheet:
     /// one at a time, attached under the toolbar).
     pub sheet: RefCell<Option<crate::win::sheet::Open>>,
+    /// The canvas/timeline overlays' shared state (playhead, trail, marks,
+    /// skimmer, gizmo, frame outline), painted by the shell view.
+    pub overlay: Rc<RefCell<super::overlay::Overlay>>,
+    /// The toolbar's Edit-Points mode (`toolEditPoints`/`toolBend`/`toolCut`).
+    pub vector_points: Cell<bool>,
+    /// The shape tool variant the toolbar's shape segment shows.
+    pub shape_variant: RefCell<String>,
+    /// The viewer's caption label (`set_viewer_label`).
+    pub viewer_label: RefCell<String>,
 }
 
 impl Host {
@@ -238,6 +247,10 @@ impl Host {
             palette_recents: RefCell::new(Vec::new()),
             menu_state: RefCell::new(None),
             menubar_open: Cell::new(false),
+            overlay: Rc::new(RefCell::new(super::overlay::Overlay::default())),
+            vector_points: Cell::new(false),
+            shape_variant: RefCell::new(String::new()),
+            viewer_label: RefCell::new(String::new()),
             receiving_drops: 1,
             menubar_anchors: RefCell::new(vec![]),
             sheet: RefCell::new(None),
@@ -427,7 +440,9 @@ impl Host {
     // --- Win32 chrome pending ------------------------------------------------
 
     pub fn focus_canvas(&mut self) {
-        pending("focus_canvas");
+        self.canvas_focus.set(true);
+        self.keyboard_control_focus.set(false);
+        self.splitter_focus = false;
     }
 
     /// Whether the toolbar took the keyboard.
@@ -642,8 +657,11 @@ impl Host {
         }
     }
 
-    pub fn select_tool(&self, _command: &str) {
-        pending("select_tool");
+    pub fn select_tool(&self, command: &str) {
+        // The Edit-Points switch, as on macOS (`native.rs`): the toolbar's
+        // own selected state already follows `tool` in the view.
+        self.vector_points
+            .set(matches!(command, "toolEditPoints" | "toolBend" | "toolCut"));
     }
 
     /// A sheet asking for a workspace's name.
@@ -966,17 +984,18 @@ impl Host {
     }
     /// The viewer's native layer; pending (raster host).
     pub fn replace_viewer_layer<T>(&mut self, _layer: T) {}
-    /// The viewer's caption label; pending.
-    pub fn set_viewer_label(&self, _label: &str) {
-        pending("viewer label");
+    /// The viewer's caption label; painted by the shell's overlay.
+    pub fn set_viewer_label(&self, label: &str) {
+        *self.viewer_label.borrow_mut() = label.to_owned();
     }
     /// `(index, selected)` of this window's tab; single-window for now.
     pub fn tab_info(&self) -> (usize, bool) {
         (0, true)
     }
-    /// Select a shape tool by variant; pending.
-    pub fn select_shape(&self, _variant: &str) {
-        pending("select shape");
+    /// Select a shape tool by variant: the toolbar's shape segment shows
+    /// its glyph.
+    pub fn select_shape(&self, variant: &str) {
+        *self.shape_variant.borrow_mut() = variant.to_owned();
     }
     /// Export progress shown in the toolbar's pill.
     pub fn set_export_progress(&mut self, activity: Option<ExportActivity>) {

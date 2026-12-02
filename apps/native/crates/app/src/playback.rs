@@ -891,15 +891,15 @@ pub fn timecode_slot(t: &pm_design::Tokens) -> Slot {
 }
 
 /// A `width` pt outline just outside the composition frame, shown only when
-/// the comp cannot be told from the surround. Nothing is drawn on Windows
-/// (the live-overlay layers are pending).
+/// the comp cannot be told from the surround. On Windows it is drawn by the
+/// shell's overlay around the fitted picture.
 #[cfg(windows)]
 #[derive(Default)]
 pub struct FrameOutline;
 #[cfg(windows)]
 impl FrameOutline {
-    pub fn show(&mut self, _host: &pm_shell::Host, _visible: bool, _color: u32, _width: f32) {
-        pm_shell::pending("FrameOutline");
+    pub fn show(&mut self, host: &pm_shell::Host, visible: bool, color: u32, width: f32) {
+        host.overlay.borrow_mut().frame = visible.then_some((color, width));
     }
 }
 
@@ -908,7 +908,7 @@ impl FrameOutline {
 /// the engine then skips its CPU readback — the `RenderImage` otherwise),
 /// and returns whether playback is running, which drives the tick cadence.
 #[cfg(windows)]
-fn tick(v: &mut Controller, cx: &mut Context<Controller>) -> bool {
+fn tick(v: &mut Controller, cx: &mut Context<Controller>, feed: &mut FeedLoop) -> bool {
     let Some(viewer) = &v.viewer else {
         return false;
     };
@@ -959,6 +959,117 @@ fn tick(v: &mut Controller, cx: &mut Context<Controller>) -> bool {
     }
     v.tell_presented(status.frame.as_ref());
     v.watch_still(status.frame.as_ref(), cx);
+    // The overlays: playhead (with trail and graph marks) and skimmer live
+    // in the window's shared overlay state the shell view paints, as the
+    // CALayers of the macOS feed do. Playing, the head shows the time at
+    // this tick; a ruler scrub shows the time the pointer asked (PM-310).
+    if let Some(clock) = status.clock.clone() {
+        let playing = status.wants_display
+            && clock.state != pm_protocol::clock::TransportState::Stopped;
+        let clock = scrub_shown(
+            clock,
+            playing,
+            v.builtins
+                .scrubbing
+                .then_some(v.builtins.scrub_time)
+                .flatten(),
+        );
+        let at = shown_at(&clock, None, playing);
+        let head_time = clock.media_time_at(at);
+        let seconds =
+            head_time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64;
+        // Playing, the timeline pages to keep its head in sight (v1).
+        if playing && let Some(t) = &v.builtins.timeline {
+            t.update(cx, |t, cx| t.follow_playhead(seconds, cx));
+        }
+        let (pps, scroll_time, column) = v
+            .builtins
+            .timeline
+            .as_ref()
+            .map_or((100., 0., 0.), |t| t.read(cx).time_mapping());
+        // The playhead ends where the tracks do, above the bottom bar.
+        let bar = v
+            .builtins
+            .timeline
+            .as_ref()
+            .map_or(0., |t| t.read(cx).bar_height()) as f32;
+        let offset = column + (seconds - scroll_time) * pps;
+        let geometry = v.builtins.timeline_place;
+        let (overlay, tokens, metrics) = {
+            let host = v.host.borrow();
+            (
+                host.overlay.clone(),
+                host.tokens.clone(),
+                host.tokens.metrics,
+            )
+        };
+        let playhead = feed
+            .playhead
+            .get_or_insert_with(|| crate::playhead::Playhead::new(overlay.clone(), ()));
+        let skimmer = feed
+            .skimmer
+            .get_or_insert_with(|| crate::playhead::Skimmer::new(overlay.clone(), &tokens));
+        let head_shown =
+            geometry.is_some_and(|(r, _)| offset >= column && offset <= r.w as f64);
+        if let Some((r, y)) = geometry {
+            let foot = bar.max(metrics.inset);
+            let tall = (r.h - y - foot).max(0.) as f64;
+            if head_shown {
+                playhead.place(
+                    r.x as f64 + offset,
+                    seconds * pps,
+                    r.x as f64 + column,
+                    (r.y + y) as f64,
+                    metrics.playhead as f64,
+                    tall,
+                    metrics.ruler as f64,
+                    playing,
+                    &tokens,
+                );
+                // The Value Graph's readouts ride on the head (v1).
+                let marks = v
+                    .builtins
+                    .timeline
+                    .as_ref()
+                    .map(|t| t.read(cx).graph_marks(seconds))
+                    .unwrap_or_default();
+                playhead.marks(&marks, 0., 1., &tokens);
+            } else {
+                playhead.hide();
+            }
+        } else {
+            playhead.hide();
+        }
+        // The skimmer, as the head: outside the panel, so a scroll under a
+        // resting pointer moves the time under it with no panel draw.
+        let skim = v
+            .builtins
+            .timeline
+            .as_ref()
+            .and_then(|t| t.read(cx).skimmer_mark());
+        match (geometry, skim) {
+            (Some((r, y)), Some((x, code))) => skimmer.place(
+                r.x as f64 + x,
+                (r.y + y) as f64,
+                (r.y + r.h) as f64,
+                &code,
+                0.,
+                1.,
+                &tokens,
+            ),
+            _ => skimmer.hide(),
+        }
+        cx.notify();
+    } else if v.builtins.timeline_place.is_none() {
+        // No clock yet (or none any more): nothing of a timeline that is
+        // not on screen.
+        if let Some(p) = &mut feed.playhead {
+            p.hide();
+        }
+        if let Some(s) = &mut feed.skimmer {
+            s.hide();
+        }
+    }
     if status.frame.is_some() {
         cx.notify();
     }
@@ -973,6 +1084,9 @@ struct FeedLoop {
     luid_reported: bool,
     /// An `on_next_frame` chain is live; re-armed each frame while playing.
     armed: bool,
+    /// The playhead and skimmer, placed each tick on the window's overlay.
+    playhead: Option<crate::playhead::Playhead>,
+    skimmer: Option<crate::playhead::Skimmer>,
 }
 
 /// The `on_next_frame` link of `install`'s frame chain: one status tick per
@@ -985,7 +1099,12 @@ fn frame_step(
     state: &std::rc::Rc<std::cell::RefCell<FeedLoop>>,
     cx: &mut App,
 ) {
-    let playing = weak.update(cx, |v, cx| tick(v, cx)).unwrap_or(false);
+    let playing = weak
+        .update(cx, |v, cx| {
+            let mut feed = state.borrow_mut();
+            tick(v, cx, &mut feed)
+        })
+        .unwrap_or(false);
     if playing {
         let weak = weak.clone();
         let state = state.clone();
@@ -1009,6 +1128,8 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
             window: None,
             luid_reported: false,
             armed: false,
+            playhead: None,
+            skimmer: None,
         }));
         loop {
             cx.background_executor()
@@ -1016,7 +1137,10 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                 .await;
             if weak
                 .update(cx, |v, cx| {
-                    let playing = tick(v, cx);
+                    let playing = {
+                        let mut feed = state.borrow_mut();
+                        tick(v, cx, &mut feed)
+                    };
                     let mut feed = state.borrow_mut();
                     if !feed.luid_reported {
                         let hwnd = v.host.borrow().window.0;

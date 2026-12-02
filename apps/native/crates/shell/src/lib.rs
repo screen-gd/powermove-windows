@@ -39,6 +39,8 @@ pub(crate) use win::native;
 #[cfg(windows)]
 pub use win::host::{NativeWindow, editor_hwnds, pending};
 #[cfg(windows)]
+pub use win::overlay;
+#[cfg(windows)]
 pub use win::platform_alt_held;
 #[cfg(windows)]
 pub use win::native_control;

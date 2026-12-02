@@ -3282,6 +3282,7 @@ impl Editor {
                 crate::win::popup::drain(host, w, cx);
                 let kit =
                     crate::kit::Kit::new(&t, &self.motion, |v: &mut Editor| &mut v.motion, w, cx);
+                rendered = rendered.child(crate::win::overlay::element(host.clone(), t.clone()));
                 rendered = rendered.child(crate::win_toolbar::chrome(
                     host,
                     &self.tool,
@@ -5671,6 +5672,7 @@ impl Editor {
         #[cfg(windows)]
         if let Some(host) = &self.host {
             crate::win::popup::drain(host, w, cx);
+            root = root.child(crate::win::overlay::element(host.clone(), t.clone()));
             root = root.child(crate::win_toolbar::chrome(
                 host,
                 &self.tool,
