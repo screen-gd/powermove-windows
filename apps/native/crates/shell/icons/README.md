@@ -20,6 +20,17 @@ they are. Turns and mirrors (align top, middle and bottom are align left, centre
 right turned 90°; the counter-clockwise arrow is `IconReload` mirrored) are applied
 when a glyph is drawn, not to the files.
 
+The rest of the names the UI asks for (so that every glyph also draws on Windows, where
+there are no SF Symbols) use more files from the same package and version, also unchanged:
+`App`, `ArrowRight`, `ArrowsUpDown`, `Bolt` (bolt.horizontal is it turned a quarter), `Box`,
+`Check`, `CheckCircle`, `CheckboxFill`, `Chevrons`, `CiFailed`, `CiFailedFill`,
+`CiFailedOctagonFill`, `CiWarning`, `Code`, `ColorAuto`, `Convo`, `Desktop`, `Draft`, `File`,
+`FileRichText`, `FileText`, `Globe`, `GlobeLines`, `LinearDone`, `Logs`, `Menu`, `Note`,
+`Pencil`, `Pin`, `Repeat`, `Replace`, `Sidebar`, `SymbolPlaceholder`, `Table`, `TerminalFill`,
+`Waiting` and `Wrench`. Where an SF name has an outline and a filled form that the UI shows as
+two states (cube and cube.fill, checkmark.circle and checkmark.circle.fill), the outline
+stays an outline.
+
 The Pierre name and logo are not used as ours; `IconPierre` is not included, and of the
 `IconBrand*` marks only `IconBrandDiscord` and `IconBrandGithub` are (from `@pierre/icons`
 2.0.0-beta.6, unchanged): onboarding's last step links to Powermove's Discord server and
@@ -55,6 +66,14 @@ bars, knockouts by mask, no thinner strokes or outlines.
 - `stop.svg`: the composer's Stop inside its circle, a 10 px square with 1.5 px corners.
 - `powermove.svg`: the Powermove harness's mark in the Agent model menu, the brand mark
   (`assets/brand`) filled in one ink, on its own 141 × 116 box.
+- The rest of the names the UI asks for where Pierre has nothing of the same meaning:
+  `arrow-up-circle`, `clipboard`, `collapse`, `cube-fill`, `ellipsis-circle`, `exclamation`,
+  `exclamation-circle`, `eyedropper`, `filters`, `gauge`, `hammer`, `leaf`, `palette`,
+  `pause-circle`, `play-circle`, `photo-missing`, `plus-viewfinder`, `pulse`, `quote`,
+  `radio-on`, `seal-check`, `shield-check`, `shield-exclamation`, `text-align-left`,
+  `text-align-center`, `text-align-right`, `timeline`, `video`, `viewfinder` and
+  `wifi-exclamation`. They are drawn from scratch on the grid above, not traced from any
+  SF Symbol.
 
 Product marks for the Agent chooser come from `apps/native/crates/app/assets/settings-agent-icons`
 (see its `ATTRIBUTION.md`): OpenAI's blossom, drawn in the surface's ink, and SVGL's Claude logo

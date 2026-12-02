@@ -1,0 +1,4 @@
+<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+<mask id="v" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="16"><rect width="16" height="16" fill="white"/><path d="M5.4 8.1L7.3 10L10.6 6.3" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></mask>
+<path d="M8 1.5L9.99 3.2L12.6 3.4L12.8 6.01L14.5 8L12.8 9.99L12.6 12.6L9.99 12.8L8 14.5L6.01 12.8L3.4 12.6L3.2 9.99L1.5 8L3.2 6.01L3.4 3.4L6.01 3.2Z" fill="black" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" mask="url(#v)"/>
+</svg>
