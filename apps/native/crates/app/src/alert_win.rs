@@ -145,6 +145,9 @@ impl<A: Clone + 'static> Alert<A> {
             open.on_action = Some(Box::new(move |id| {
                 let _ = tx.try_send(actions_by_id.get(id).cloned());
             }));
+            // NSAlert ends its sheet when a button fires; the overlay takes
+            // itself down on the first action (`send` → `end_requested`).
+            open.end_on_action.set(true);
             let _ = actions;
         }
         rx
@@ -212,6 +215,7 @@ pub fn note(message: &str, informative: &str) {
         host.borrow().sheet_open(spec, tx);
         if let Some(open) = host.borrow().sheet.borrow_mut().as_mut() {
             open.notice.set(true);
+            open.end_on_action.set(true);
         }
         return;
     }
