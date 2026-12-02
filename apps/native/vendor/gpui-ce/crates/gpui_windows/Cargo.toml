@@ -14,7 +14,9 @@ workspace = true
 path = "src/gpui_windows.rs"
 
 [features]
-default = ["gpui/default"]
+# gpui's defaults minus `windows-manifest`: the app's own powermove.rc
+# carries the manifest and two RT_MANIFEST resources fail the link.
+default = ["gpui/font-kit", "gpui/wayland", "gpui/x11", "gpui/image-default-formats"]
 test-support = ["gpui/test-support"]
 headless-support = ["gpui/headless-support"]
 frame-capture = ["gpui/frame-capture"]
