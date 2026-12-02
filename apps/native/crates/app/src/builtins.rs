@@ -2235,6 +2235,11 @@ impl Controller {
     }
 
     fn publish_settings_form(&mut self, publication: Publication, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        // The page is a `SurfaceView`: keep it fed as a mounted panel would be.
+        if let Some(view) = self.builtins.views.get("settings").cloned() {
+            view.update(cx, |v, cx| v.publish(publication.clone(), cx));
+        }
         if let Some(form) = self.builtins.settings_form.as_mut() {
             form.publish(
                 publication,
@@ -3166,6 +3171,8 @@ impl Controller {
                             cancelled_press: false,
                             editor: parent,
                             chrome: None,
+                            #[cfg(windows)]
+                            search: None,
                         }
                     })
                 },
@@ -3216,6 +3223,13 @@ impl Controller {
                                 },
                                 cx,
                             ));
+                        }
+                        #[cfg(windows)]
+                        if dialog {
+                            // Dialog HWND for the capture harness.
+                            let _ = handle.update(cx, |_, window, _| {
+                                pm_shell::register_dialog(window)
+                            });
                         }
                         v.builtins.windows.insert(id, handle.into());
                         // The panel learns where it is shown now (the
@@ -5368,8 +5382,318 @@ struct SurfaceWindow {
     editor: Option<AnyWindowHandle>,
     /// Settings' AppKit chrome (the owner holds it too, to update it).
     chrome: Option<std::rc::Rc<pm_shell::settings_window::SettingsChrome>>,
+    /// Settings' sidebar search field (Windows draws the chrome in GPUI).
+    #[cfg(windows)]
+    search: Option<Entity<pm_shell::text::TextField>>,
 }
 impl SurfaceWindow {
+    /// Settings on Windows: the AppKit chrome's job in GPUI — the sidebar
+    /// (search, back/forward, grouped sections) beside the page the form's
+    /// publication mounts as a `SurfaceView`.
+    #[cfg(windows)]
+    fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use pm_shell::settings_window as sw;
+        use pm_shell::text::{TextEvent, TextField, TextKind};
+        self.keys.claim(window, cx);
+        // The page: lazily mount the form's stored publication as this
+        // window's `SurfaceView` (publications afterwards flow through
+        // `publish_settings_form` to the same view).
+        let (view, memory, tokens, can_nav) = self.owner.update(cx, |v, cx| {
+            if v.builtins.views.get("settings").is_none() {
+                let publication = v
+                    .builtins
+                    .settings_form
+                    .as_ref()
+                    .and_then(|f| f.publication().cloned());
+                if let (Some(publication), Some(runtime)) =
+                    (publication, v.builtins.runtime.clone())
+                {
+                    let tokens = crate::settings_window::base_tokens(&v.host.borrow().tokens);
+                    let natives = v.builtins.natives.clone();
+                    let view = cx.new(|cx| {
+                        crate::v4_view::SurfaceView::new(
+                            runtime,
+                            publication,
+                            tokens,
+                            natives,
+                            window,
+                            cx,
+                        )
+                    });
+                    v.builtins.views.insert("settings".into(), view);
+                }
+            }
+            let memory = v
+                .builtins
+                .settings_form
+                .as_ref()
+                .and_then(|f| f.memory_status().cloned());
+            (
+                v.builtins.views.get("settings").cloned(),
+                memory,
+                crate::settings_window::base_tokens(&v.host.borrow().tokens),
+                v.builtins.settings_history.can_nav(),
+            )
+        });
+        let t = &tokens;
+        let c = &t.colors;
+        let m = &t.metrics;
+        let chrome = self.chrome.clone();
+        let (sections, active, want_search) = chrome.as_ref().map_or_else(
+            || (Vec::new(), String::new(), false),
+            |ch| {
+                let mut s = ch.state.borrow_mut();
+                (
+                    s.sections.clone(),
+                    s.active.clone(),
+                    std::mem::take(&mut s.want_search_focus),
+                )
+            },
+        );
+        // The sidebar's search field, once per window; edits send
+        // `Event::Search` as the AppKit field did.
+        if self.search.is_none() {
+            let tokens2 = tokens.clone();
+            let field = cx.new(|cx| {
+                TextField::new(TextKind::Form, "Search", "", tokens2, window, cx)
+            });
+            cx.subscribe(
+                &field,
+                |this: &mut SurfaceWindow, _f, event: &TextEvent, _cx| {
+                    if let TextEvent::Changed(text) = event
+                        && let Some(chrome) = &this.chrome
+                    {
+                        chrome.send(sw::Event::Search(text.clone()));
+                    }
+                },
+            )
+            .detach();
+            self.search = Some(field);
+        }
+        let search = self.search.clone().expect("search field");
+        search.update(cx, |f, _| f.set_placeholder("Search"));
+        if want_search {
+            search.update(cx, |f, cx| f.begin_editing(cx));
+        }
+        // Sidebar rows: the account, then each section under its group.
+        let mut rows_el: Vec<AnyElement> = Vec::new();
+        for row in sw::rows(&sections) {
+            match row {
+                sw::Row::Gap => {
+                    rows_el.push(div().h(px(t.space.md)).into_any_element());
+                }
+                sw::Row::Header(name) => {
+                    rows_el.push(
+                        div()
+                            .px(px(t.space.md))
+                            .pt(px(t.space.md))
+                            .pb(px(t.space.xs))
+                            .text_size(px(t.typography.label))
+                            .text_color(rgb(c.muted))
+                            .child(name)
+                            .into_any_element(),
+                    );
+                }
+                sw::Row::Section(section) => {
+                    let selected = section.id == active;
+                    let id = section.id.clone();
+                    let chrome = chrome.clone();
+                    let (title, detail) = if section.id == "account" {
+                        (
+                            section.account_name.clone().unwrap_or(section.title.clone()),
+                            section.account_email.clone(),
+                        )
+                    } else {
+                        (section.title.clone(), None)
+                    };
+                    // The section's glyph on its tile, the AppKit tile_image's
+                    // 14-of-22 units, tinted the row ink.
+                    let tile_symbol = match section.id.as_str() {
+                        "general" => "gearshape",
+                        "project" => "film",
+                        "media" => "photo",
+                        "shortcuts" => "keyboard",
+                        "transcription" => "waveform.and.mic",
+                        "storage" => "internaldrive",
+                        "providers" => "key",
+                        "agents" => "sparkles",
+                        "extensions" => "puzzlepiece.extension",
+                        "privacy" => "shield.fill",
+                        "about" => "info.circle",
+                        _ => "person.crop.circle.fill",
+                    };
+                    let tile = div()
+                        .w(px(sw::sidebar_tile()))
+                        .h(px(sw::sidebar_tile()))
+                        .rounded(px(sw::sidebar_tile() / 4.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgb(if selected { c.accent } else { c.fill_strong }))
+                        .child(pm_shell::symbol::symbol(
+                            tile_symbol,
+                            sw::sidebar_tile() * (14. / 22.) as f32,
+                            pm_shell::symbol::Weight::Medium,
+                            if selected { c.selected_text } else { c.text },
+                            window,
+                        ));
+                    let mut label = div()
+                        .flex()
+                        .flex_col()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_size(px(t.typography.title))
+                                .text_color(rgb(if selected { c.selected_text } else { c.text }))
+                                .truncate()
+                                .child(title),
+                        );
+                    if let Some(detail) = detail {
+                        label = label.child(
+                            div()
+                                .text_size(px(t.typography.label))
+                                .text_color(rgb(if selected {
+                                    c.selected_secondary
+                                } else {
+                                    c.muted
+                                }))
+                                .truncate()
+                                .child(detail),
+                        );
+                    }
+                    rows_el.push(
+                        div()
+                            .id(SharedString::from(format!("settings-section-{}", section.id)))
+                            .mx(px(sw::sidebar_inset()))
+                            .px(px(t.space.sm))
+                            .min_h(px(sw::sidebar_row()))
+                            .rounded(px(sw::selection_radius()))
+                            .when(selected, |d| d.bg(rgb(c.selected_fill)))
+                            .when(section.dim, |d| d.opacity(0.4))
+                            .flex()
+                            .items_center()
+                            .gap(px(t.space.sm))
+                            .child(tile)
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, _cx| {
+                                if let Some(chrome) = &this.chrome {
+                                    chrome.send(sw::Event::Select(id.clone()));
+                                }
+                            }))
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        let (can_back, can_forward) = can_nav;
+        let mut nav = div().flex().items_center().gap(px(t.space.xs));
+        for (id, symbol, enabled, event) in [
+            ("back", "chevron.left", can_back, sw::Event::Back),
+            ("forward", "chevron.right", can_forward, sw::Event::Forward),
+        ] {
+            let mut el = div()
+                .id(SharedString::from(format!("settings-nav-{id}")))
+                .w(px(m.control))
+                .h(px(m.control))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(m.control_radius))
+                .child(pm_shell::symbol::symbol(
+                    symbol,
+                    t.typography.title,
+                    pm_shell::symbol::Weight::Medium,
+                    c.text,
+                    window,
+                ));
+            if !enabled {
+                el = el.opacity(0.35);
+            } else {
+                el = el.on_click(cx.listener(move |this, _, _, _cx| {
+                    if let Some(chrome) = &this.chrome {
+                        chrome.send(event.clone());
+                    }
+                }));
+            }
+            nav = nav.child(el);
+        }
+        let sidebar = div()
+            .w(px(sw::sidebar_width()))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(c.panel_secondary))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.sm))
+                    .px(px(t.space.md))
+                    .pt(px(t.space.md))
+                    .child(nav)
+                    .child(div().flex_1().min_w(px(0.)).h(px(m.control)).child(search)),
+            )
+            .child(div().h(px(t.space.xs)))
+            .child(
+                div()
+                    .id("settings-sidebar")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .pb(px(t.space.md))
+                    .children(rows_el),
+            );
+        // The page: memory status over the mounted surface, or a quiet
+        // placeholder until the first publication arrives.
+        let mut page = div().flex_1().min_w(px(0.)).h_full().flex().flex_col();
+        if let Some((message, _retry)) = memory {
+            page = page.child(
+                div()
+                    .mx(px(t.space.lg))
+                    .mt(px(t.space.lg))
+                    .px(px(t.space.md))
+                    .py(px(t.space.sm))
+                    .rounded(px(m.group_radius))
+                    .bg(rgb(c.fill))
+                    .text_size(px(t.typography.label))
+                    .text_color(rgb(c.warning))
+                    .child(message),
+            );
+        }
+        if let Some(view) = view {
+            view.update(cx, |v, cx| v.attach(window, cx));
+            page = page.child(div().flex_1().min_h(px(0.)).child(view));
+        } else {
+            page = page.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(t.typography.label))
+                    .text_color(rgb(c.muted))
+                    .child("Loading…"),
+            );
+        }
+        div()
+            .track_focus(&self.keys.focus)
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _w, _cx| {
+                if PopoverKeys::dismisses(e)
+                    && let Some(chrome) = &this.chrome
+                {
+                    chrome.send(sw::Event::Escape);
+                }
+            }))
+            .size_full()
+            .flex()
+            .bg(rgb(c.panel))
+            .child(sidebar)
+            .child(div().w(px(m.border.max(1.))).h_full().bg(rgb(c.separator)))
+            .child(page)
+            .into_any_element()
+    }
     /// A press on the popover's header: a drag begins once the pointer
     /// leaves the threshold (before that it is the header's own press).
     fn begin_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5544,6 +5868,9 @@ impl Render for SurfaceWindow {
         // Export is a sheet: no title bar band (its window fits its content).
         let sheet = self.panel == "export";
         if panel == "settings" {
+            #[cfg(windows)]
+            return self.render_settings(window, cx);
+            #[cfg(not(windows))]
             return div().into_any_element();
         }
         if popover || sheet {

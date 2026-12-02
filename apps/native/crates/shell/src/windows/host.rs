@@ -24,6 +24,35 @@ thread_local! {
     static HOSTS: RefCell<HashMap<isize, std::rc::Weak<RefCell<Host>>>> = RefCell::new(HashMap::new());
 }
 
+/// The HWNDs of installed editor windows, for off-thread helpers
+/// (`FlashWindowEx`, dialogs) that can't see the thread-local registry.
+static EDITOR_HWNDS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+/// Every installed editor HWND (registration survives Host drops).
+pub fn editor_hwnds() -> Vec<HWND> {
+    EDITOR_HWNDS
+        .lock()
+        .map(|list| list.iter().map(|&h| HWND(h as *mut _)).collect())
+        .unwrap_or_default()
+}
+/// The Host for an HWND, same lookup `for_window` does with a GPUI window.
+pub fn for_hwnd(hwnd: HWND) -> Option<Rc<RefCell<Host>>> {
+    HOSTS.with(|hosts| hosts.borrow().get(&(hwnd.0 as isize)).and_then(|w| w.upgrade()))
+}
+/// The Host behind a `NativeWindow` handle.
+pub fn for_native(window: &NativeWindow) -> Option<Rc<RefCell<Host>>> {
+    for_hwnd(window.0)
+}
+/// Every live Host (editors, dialogs), unordered.
+pub(crate) fn all() -> Vec<Rc<RefCell<Host>>> {
+    HOSTS.with(|hosts| {
+        hosts
+            .borrow()
+            .values()
+            .filter_map(|weak| weak.upgrade())
+            .collect()
+    })
+}
+
 /// The Host that installed this window's chrome (`Host::install`), for
 /// app-side callers that hold only the GPUI window.
 pub fn for_window(window: &gpui::Window) -> Option<Rc<RefCell<Host>>> {
@@ -54,7 +83,7 @@ pub fn pending(name: &'static str) {
 
 /// The window's HWND, standing in for macOS's `Retained<NSWindow>` so callers
 /// can hand `host.window` to platform helpers on either OS.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NativeWindow(pub HWND);
 
 /// Converts a physical `RECT` to the logical (point) frame the session stores,
@@ -137,9 +166,15 @@ pub struct Host {
     pub menu_state: RefCell<Option<MenuState>>,
     /// The Alt/F10 menubar row is showing.
     pub menubar_open: Cell<bool>,
+    /// `set_receiving_drops` level (gpui_windows always accepts drops;
+    /// tracked so callers read back what they asked).
+    pub receiving_drops: usize,
     /// Each menu title's anchor point (window px) while the row is up,
     /// recorded during paint for Alt+letter opens.
     pub menubar_anchors: RefCell<Vec<(String, f32, f32)>>,
+    /// The sheet overlay currently presented on this window (a Mac sheet:
+    /// one at a time, attached under the toolbar).
+    pub sheet: RefCell<Option<crate::win::sheet::Open>>,
 }
 
 impl Host {
@@ -197,13 +232,20 @@ impl Host {
             palette_recents: RefCell::new(Vec::new()),
             menu_state: RefCell::new(None),
             menubar_open: Cell::new(false),
+            receiving_drops: 1,
             menubar_anchors: RefCell::new(vec![]),
+            sheet: RefCell::new(None),
         }));
         HOSTS.with(|hosts| {
             hosts
                 .borrow_mut()
                 .insert(handle.hwnd.get(), Rc::downgrade(&host));
         });
+        if let Ok(mut list) = EDITOR_HWNDS.lock()
+            && !list.contains(&handle.hwnd.get())
+        {
+            list.push(handle.hwnd.get());
+        }
         (host, rx)
     }
 
@@ -295,6 +337,12 @@ impl Host {
 
     /// Queues a command for this window's editor, as a menu item would.
     pub fn send_command(&self, name: &str, args: Vec<serde_json::Value>) {
+        // The Quit item's "command" goes to the app's quit hook (`pmQuit:` on
+        // the Mac), which hands the quit to its coordinator.
+        if name == crate::menu::QUIT_COMMAND {
+            crate::win::run_quit_hook();
+            return;
+        }
         let _ = self.sender.try_send(Command {
             name: name.into(),
             args,
@@ -745,9 +793,12 @@ impl Host {
 
 /// NSWindow-shaped queries, so portable callers compile on either OS.
 impl NativeWindow {
-    /// Any sheet this window shows; none until sheets are built.
+    /// Any sheet this window shows: on Windows the sheet is the window's own
+    /// overlay, so the attached "window" is reported as this one.
     pub fn attachedSheet(&self) -> Option<NativeWindow> {
-        None
+        for_native(self)
+            .filter(|host| host.borrow().sheet_attached())
+            .map(|_| *self)
     }
     /// Whether this window is key (foreground).
     pub fn isKeyWindow(&self) -> bool {
@@ -793,9 +844,12 @@ impl NativeWindow {
     pub fn removeChildWindow(&self, _child: &NativeWindow) {
         pending("removeChildWindow");
     }
-    /// End a sheet with code; no sheets yet.
+    /// `endSheet(_:returnCode:)`: takes the overlay down. The caller has
+    /// already read the result; Windows sheets resolve by id channel instead.
     pub fn endSheet_returnCode(&self, _sheet: &NativeWindow, _code: isize) {
-        pending("endSheet");
+        if let Some(host) = for_native(self) {
+            host.borrow().sheet_close();
+        }
     }
     /// Flush a window update.
     pub fn display(&self) {
@@ -836,8 +890,20 @@ impl Host {
 
 impl Host {
     /// Bounce the dock icon / flash the taskbar button until focused.
-    pub fn set_attention(&self, _on: bool) {
-        pending("set_attention");
+    pub fn set_attention(&self, on: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_ALL, FLASHWINFO, FlashWindowEx,
+        };
+        let info = FLASHWINFO {
+            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+            hwnd: self.hwnd,
+            dwFlags: if on { FLASHW_ALL | FLASHW_TIMERNOFG } else { FLASHW_STOP },
+            uCount: u32::MAX,
+            dwTimeout: 0,
+        };
+        unsafe {
+            let _ = FlashWindowEx(&info);
+        }
     }
     /// A MenuEntry menu at a content point on the GPUI pop-up surface;
     /// `completion` fires when the menu closes.
@@ -957,9 +1023,11 @@ impl Host {
     pub fn set_home_title(&self) {
         pending("home title");
     }
-    /// Whether the window accepts file drops; pending.
-    pub fn set_receiving_drops(&mut self, _on: usize) {
-        pending("receiving drops");
+    /// Whether the window accepts file drops. gpui_windows registers its
+    /// IDropTarget at window creation and OS-level toggling would re-enter
+    /// the drop pipeline, so the flag is tracked for parity only.
+    pub fn set_receiving_drops(&mut self, on: usize) {
+        self.receiving_drops = on;
     }
     /// The view hosting the viewer picture (HWND until panels exist).
     pub fn viewer_view(&self) -> isize {

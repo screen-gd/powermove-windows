@@ -174,6 +174,11 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         // Timeline rows: switches and transport.
         "eye" => g(pierre!("Eye")),
         "eye.slash" => g(pierre!("EyeSlash")),
+        "key" => g(pierre!("KeyFill")),
+        "internaldrive" => g(drawn!("drive")),
+        "info.circle" => g(pierre!("InfoFill")),
+        "waveform.and.mic" => g(pierre!("Microphone")),
+        "puzzlepiece.extension" => g(drawn!("blocks")),
         "lock" => g(pierre!("Lock")),
         "lock.open" => g(pierre!("LockOpen")),
         "shield.fill" => g(pierre!("ShieldFill")),

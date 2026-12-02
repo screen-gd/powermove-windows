@@ -10,6 +10,203 @@ fn ready<T: Send + 'static>(value: T) -> async_channel::Receiver<T> {
     rx
 }
 
+/// Runs `work` on a fresh STA thread (common dialogs need a COM apartment
+/// the UI thread's MTA can't supply) and forwards its answer.
+fn dialog_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> async_channel::Receiver<T> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let value = work();
+        unsafe { CoUninitialize() };
+        let _ = tx.try_send(value);
+    });
+    rx
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn item_path(item: &windows::Win32::UI::Shell::IShellItem) -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::SIGDN_FILESYSPATH;
+    unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
+        .ok()
+        .map(|p| PathBuf::from(unsafe { p.to_string() }.unwrap_or_default()))
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// `extensions` becomes one filter spec (`*.a;*.b`); empty means unfiltered.
+fn set_file_types(
+    dialog: &windows::Win32::UI::Shell::IFileDialog,
+    label: &str,
+    extensions: &[&str],
+) {
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::core::PCWSTR;
+    if extensions.is_empty() {
+        return;
+    }
+    let spec = extensions
+        .iter()
+        .map(|e| format!("*.{e}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    let name = wide(label);
+    let pat = wide(&spec);
+    let specs = [COMDLG_FILTERSPEC {
+        pszName: PCWSTR(name.as_ptr()),
+        pszSpec: PCWSTR(pat.as_ptr()),
+    }];
+    let _ = unsafe { dialog.SetFileTypes(&specs) };
+    let _ = unsafe { dialog.SetFileTypeIndex(1) };
+}
+
+/// `default_dir`/`path` as the dialog's starting folder.
+fn set_default_folder(dialog: &windows::Win32::UI::Shell::IFileDialog, dir: &std::path::Path) {
+    use windows::Win32::System::Com::IBindCtx;
+    use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
+    use windows::core::PCWSTR;
+    let dir = if dir.is_dir() {
+        dir.to_path_buf()
+    } else {
+        dir.parent().map(|p| p.to_path_buf()).unwrap_or_default()
+    };
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    let w = wide(&dir.to_string_lossy());
+    if let Ok(item) = unsafe {
+        SHCreateItemFromParsingName::<PCWSTR, Option<&IBindCtx>, IShellItem>(
+            PCWSTR(w.as_ptr()),
+            None,
+        )
+    } {
+        let _ = unsafe { dialog.SetDefaultFolder(&item) };
+    }
+}
+
+struct OpenSpec {
+    owner: usize,
+    files: bool,
+    folders: bool,
+    multiple: bool,
+    /// Dialog title (the Mac `message`, since Win32 has no separate one).
+    title: String,
+    /// The button label (the Mac `prompt`).
+    prompt: String,
+    filter_label: String,
+    extensions: Vec<String>,
+    default_dir: Option<PathBuf>,
+    show_hidden: bool,
+}
+
+fn open_dialog_paths(spec: OpenSpec) -> Vec<PathBuf> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{
+        FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog,
+        FILEOPENDIALOGOPTIONS, IFileOpenDialog,
+    };
+    let result = (|| -> anyhow::Result<Vec<PathBuf>> {
+        let dialog: IFileOpenDialog =
+            unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL) }?;
+        let mut options = unsafe { dialog.GetOptions() }? | FOS_FORCEFILESYSTEM;
+        if spec.multiple {
+            options |= FOS_ALLOWMULTISELECT;
+        }
+        if spec.folders && !spec.files {
+            options |= FOS_PICKFOLDERS;
+        }
+        if spec.show_hidden {
+            options |= FILEOPENDIALOGOPTIONS(0x10000000); // FOS_FORCESHOWHIDDEN
+        }
+        unsafe { dialog.SetOptions(options) }?;
+        if !spec.title.is_empty() {
+            let w = wide(&spec.title);
+            let _ = unsafe { dialog.SetTitle(PCWSTR(w.as_ptr())) };
+        }
+        if !spec.prompt.is_empty() {
+            let w = wide(&spec.prompt);
+            let _ = unsafe { dialog.SetOkButtonLabel(PCWSTR(w.as_ptr())) };
+        }
+        let exts: Vec<&str> = spec.extensions.iter().map(String::as_str).collect();
+        set_file_types(&dialog, &spec.filter_label, &exts);
+        if let Some(dir) = &spec.default_dir {
+            set_default_folder(&dialog, dir);
+        }
+        unsafe { dialog.Show(Some(HWND(spec.owner as *mut _))) }?;
+        let mut paths = Vec::new();
+        if spec.multiple {
+            let results = unsafe { dialog.GetResults() }?;
+            let count = unsafe { results.GetCount() }?;
+            for i in 0..count {
+                if let Ok(item) = unsafe { results.GetItemAt(i) }
+                    && let Some(p) = item_path(&item)
+                {
+                    paths.push(p);
+                }
+            }
+        } else if let Ok(item) = unsafe { dialog.GetResult() }
+            && let Some(p) = item_path(&item)
+        {
+            paths.push(p);
+        }
+        Ok(paths)
+    })();
+    result.unwrap_or_default()
+}
+
+struct SaveSpec {
+    owner: usize,
+    name: String,
+    title: String,
+    filter_label: String,
+    extensions: Vec<String>,
+    default_dir: Option<PathBuf>,
+}
+
+fn save_dialog_path(spec: SaveSpec) -> Option<PathBuf> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog};
+    (|| -> anyhow::Result<Option<PathBuf>> {
+        let dialog: IFileSaveDialog =
+            unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL) }?;
+        if !spec.name.is_empty() {
+            let w = wide(&spec.name);
+            let _ = unsafe { dialog.SetFileName(PCWSTR(w.as_ptr())) };
+        }
+        if !spec.title.is_empty() {
+            let w = wide(&spec.title);
+            let _ = unsafe { dialog.SetTitle(PCWSTR(w.as_ptr())) };
+        }
+        let exts: Vec<&str> = spec.extensions.iter().map(String::as_str).collect();
+        set_file_types(&dialog, &spec.filter_label, &exts);
+        if let Some(first) = exts.first() {
+            let w = wide(first);
+            let _ = unsafe { dialog.SetDefaultExtension(PCWSTR(w.as_ptr())) };
+        }
+        if let Some(dir) = &spec.default_dir {
+            set_default_folder(&dialog, dir);
+        }
+        unsafe { dialog.Show(Some(HWND(spec.owner as *mut _))) }?;
+        let item = unsafe { dialog.GetResult() }?;
+        Ok(item_path(&item))
+    })()
+    .ok()
+    .flatten()
+}
+
+/// The HWND callers pass as `window` (Send-safe as an integer).
+fn owner_of(window: &Native) -> usize {
+    window.0 .0 as usize
+}
+
 /// The window's native handle (what `Retained<NSWindow>` is on macOS),
 /// shared with `pm_shell::Host::window` so callers can pass either source.
 pub type Native = pm_shell::NativeWindow;
@@ -32,9 +229,11 @@ pub fn quit_would_hold() -> bool {
 pub fn when_shown(work: impl FnOnce() + 'static) {
     work()
 }
-/// End `sheet` on `window` as aborted; no sheets exist yet.
-pub fn end_sheet(_window: &Native, _sheet: &Native) {
-    pm_shell::pending("end sheet");
+/// End `sheet` on `window` as aborted (the overlay on `window`'s host).
+pub fn end_sheet(window: &Native, _sheet: &Native) {
+    if let Some(host) = pm_shell::host_for_native(window) {
+        host.borrow().sheet_close();
+    }
 }
 
 /// WM_* messages Powermove answers itself: the SIGTERM-alike queue the quit
@@ -49,18 +248,52 @@ pub fn terminations() -> async_channel::Receiver<()> {
     rx
 }
 
+/// One file of `types`, titled `message`, or none when cancelled.
+fn typed_file(
+    window: &Native,
+    message: &str,
+    types: &[&str],
+) -> async_channel::Receiver<Option<PathBuf>> {
+    let owner = owner_of(window);
+    let (tx, rx) = async_channel::bounded(1);
+    let spec = OpenSpec {
+        owner,
+        files: true,
+        folders: false,
+        multiple: false,
+        title: message.to_owned(),
+        prompt: String::new(),
+        filter_label: message.to_owned(),
+        extensions: types.iter().map(|e| (*e).to_owned()).collect(),
+        default_dir: None,
+        show_hidden: false,
+    };
+    std::thread::spawn(move || {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let path = open_dialog_paths(spec).into_iter().next();
+        unsafe { CoUninitialize() };
+        let _ = tx.try_send(path);
+    });
+    rx
+}
 /// The LUT the open panel is asked for (a `.cube`), if one is chosen.
-pub fn lut_file(_window: &Native) -> async_channel::Receiver<Option<PathBuf>> {
-    pm_shell::pending("lut_file");
-    ready(None)
+pub fn lut_file(window: &Native) -> async_channel::Receiver<Option<PathBuf>> {
+    typed_file(window, "Choose a .cube or .3dl LUT", &["cube", "3dl"])
 }
 /// The CDL the open panel is asked for (a `.cdl`), if one is chosen.
-pub fn cdl_file(_window: &Native) -> async_channel::Receiver<Option<PathBuf>> {
-    pm_shell::pending("cdl_file");
-    ready(None)
+pub fn cdl_file(window: &Native) -> async_channel::Receiver<Option<PathBuf>> {
+    typed_file(
+        window,
+        "Choose an ASC CDL (.cc, .cdl or .ccc)",
+        &["cc", "cdl", "ccc"],
+    )
 }
-/// Every sheet the window shows, ended before another opens.
-pub fn end_all_sheets() {}
+/// Every sheet any window shows, ended before another opens or the quit
+/// tears down.
+pub fn end_all_sheets() {
+    pm_shell::end_sheets();
+}
 
 /// One file the open/save panel returns, or none.
 pub fn paths(_window: &Native, save: bool) -> async_channel::Receiver<Option<PathBuf>> {
@@ -76,13 +309,47 @@ pub fn paths_named(
 }
 /// One file the open/save panel returns, `start` its folder.
 pub fn paths_named_in(
-    _window: &Native,
-    _save: bool,
-    _name: &str,
-    _start: Option<&std::path::Path>,
+    window: &Native,
+    save: bool,
+    name: &str,
+    start: Option<&std::path::Path>,
 ) -> async_channel::Receiver<Option<PathBuf>> {
-    pm_shell::pending("paths");
-    ready(None)
+    let owner = owner_of(window);
+    let (tx, rx) = async_channel::bounded(1);
+    let start = start.map(|p| p.to_path_buf());
+    let name = name.to_owned();
+    std::thread::spawn(move || {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let path = if save {
+            save_dialog_path(SaveSpec {
+                owner,
+                name,
+                title: String::new(),
+                filter_label: String::new(),
+                extensions: vec![],
+                default_dir: start,
+            })
+        } else {
+            open_dialog_paths(OpenSpec {
+                owner,
+                files: true,
+                folders: false,
+                multiple: false,
+                title: String::new(),
+                prompt: String::new(),
+                filter_label: String::new(),
+                extensions: vec![],
+                default_dir: start,
+                show_hidden: false,
+            })
+            .into_iter()
+            .next()
+        };
+        unsafe { CoUninitialize() };
+        let _ = tx.try_send(path);
+    });
+    rx
 }
 
 /// A busy assertion while `Self` is alive (App Nap on macOS).
@@ -103,23 +370,21 @@ pub fn open_url(url: &str) -> bool {
         .is_ok()
 }
 
-/// Files an import panel returns (empty until the panel is wired).
+/// Files an import panel returns.
 pub fn import_paths(
-    _window: &Native,
-    _folders: bool,
-    _multiple: bool,
-    _extensions: &[&str],
+    window: &Native,
+    folders: bool,
+    multiple: bool,
+    extensions: &[&str],
 ) -> async_channel::Receiver<Vec<PathBuf>> {
-    pm_shell::pending("import_paths");
-    ready(vec![])
+    choose_paths(window, folders, multiple, extensions, "Import")
 }
 /// Media files an import panel returns.
 pub fn import_media_paths(
-    _window: &Native,
-    _extensions: &[&str],
+    window: &Native,
+    extensions: &[&str],
 ) -> async_channel::Receiver<Vec<PathBuf>> {
-    pm_shell::pending("import_media_paths");
-    ready(vec![])
+    choose_paths(window, false, true, extensions, "Import Media")
 }
 /// The named pasteboard the review tools inspect.
 pub fn review_pasteboard(_name: Option<String>) {
@@ -326,22 +591,49 @@ pub(crate) fn agent_pasteboard() -> Option<AgentPaste> {
 }
 
 /// Files attached to a drop: the panel asks for them itself.
-pub fn attach_paths(_window: &Native) -> async_channel::Receiver<Vec<PathBuf>> {
-    pm_shell::pending("attach_paths");
-    ready(vec![])
+pub fn attach_paths(window: &Native) -> async_channel::Receiver<Vec<PathBuf>> {
+    choose_paths(window, false, true, &[], "Attach")
+}
+/// The answer a test/review hook's open panel gives next.
+#[cfg(debug_assertions)]
+thread_local! {
+    static REVIEW_ANSWER: std::cell::RefCell<Option<Vec<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
 }
 /// The answer a test's open panel gives next.
-pub fn answer_next_open_panel(_paths: Vec<PathBuf>) {}
+pub fn answer_next_open_panel(paths: Vec<PathBuf>) {
+    #[cfg(debug_assertions)]
+    REVIEW_ANSWER.with(|a| *a.borrow_mut() = Some(paths));
+}
 /// Files a choose panel returns.
 pub fn choose_paths(
-    _window: &Native,
-    _folders: bool,
-    _multiple: bool,
-    _extensions: &[&str],
-    _prompt: &str,
+    window: &Native,
+    folders: bool,
+    multiple: bool,
+    extensions: &[&str],
+    prompt: &str,
 ) -> async_channel::Receiver<Vec<PathBuf>> {
-    pm_shell::pending("choose_paths");
-    ready(vec![])
+    #[cfg(debug_assertions)]
+    if let Some(paths) = REVIEW_ANSWER.with(|a| a.borrow_mut().take()) {
+        return ready(paths);
+    }
+    let owner = owner_of(window);
+    let prompt = prompt.to_owned();
+    let extensions: Vec<String> = extensions.iter().map(|e| (*e).to_owned()).collect();
+    dialog_thread(move || {
+        open_dialog_paths(OpenSpec {
+            owner,
+            files: !folders,
+            folders,
+            multiple,
+            title: String::new(),
+            filter_label: prompt.clone(),
+            prompt,
+            extensions,
+            default_dir: None,
+            show_hidden: false,
+        })
+    })
 }
 
 /// The bundle identifier (none on Windows).
@@ -351,30 +643,66 @@ pub fn bundle_id() -> Option<String> {
 
 /// The extension host's open dialog.
 pub fn ext_open_dialog(
-    _window: &Native,
-    _files: bool,
-    _folders: bool,
-    _multiple: bool,
-    _show_hidden: bool,
-    _extensions: &[String],
-    _title: Option<&str>,
-    _message: Option<&str>,
-    _default_path: Option<&std::path::Path>,
+    window: &Native,
+    files: bool,
+    folders: bool,
+    multiple: bool,
+    show_hidden: bool,
+    extensions: &[String],
+    title: Option<&str>,
+    message: Option<&str>,
+    default_path: Option<&std::path::Path>,
 ) -> async_channel::Receiver<Option<Vec<PathBuf>>> {
-    pm_shell::pending("ext_open_dialog");
-    ready(None)
+    let owner = owner_of(window);
+    let spec = OpenSpec {
+        owner,
+        files,
+        folders,
+        multiple,
+        title: title.or(message).unwrap_or_default().to_owned(),
+        prompt: String::new(),
+        filter_label: title.unwrap_or("Files").to_owned(),
+        extensions: extensions.to_vec(),
+        default_dir: default_path.map(|p| p.to_path_buf()),
+        show_hidden,
+    };
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let paths = open_dialog_paths(spec);
+        unsafe { CoUninitialize() };
+        let _ = tx.try_send((!paths.is_empty()).then_some(paths));
+    });
+    rx
 }
 /// The extension host's save dialog.
 pub fn ext_save_dialog(
-    _window: &Native,
-    _title: Option<&str>,
-    _message: Option<&str>,
-    _default_path: Option<&std::path::Path>,
-    _default_name: Option<&str>,
-    _extensions: &[String],
+    window: &Native,
+    title: Option<&str>,
+    message: Option<&str>,
+    default_path: Option<&std::path::Path>,
+    default_name: Option<&str>,
+    extensions: &[String],
 ) -> async_channel::Receiver<Option<PathBuf>> {
-    pm_shell::pending("ext_save_dialog");
-    ready(None)
+    let owner = owner_of(window);
+    let spec = SaveSpec {
+        owner,
+        name: default_name.unwrap_or_default().to_owned(),
+        title: title.or(message).unwrap_or_default().to_owned(),
+        filter_label: title.unwrap_or("Files").to_owned(),
+        extensions: extensions.to_vec(),
+        default_dir: default_path.map(|p| p.to_path_buf()),
+    };
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let path = save_dialog_path(spec);
+        unsafe { CoUninitialize() };
+        let _ = tx.try_send(path);
+    });
+    rx
 }
 
 /// A media document package the Finder answers for `path` (macOS packages).
@@ -436,7 +764,6 @@ impl QuitDelegate {
 /// The quit event source: there is no OS-delivered Quit event on Windows yet,
 /// so the receiver fires only through `QuitDelegate::chosen`.
 pub fn quit_guard() -> (QuitDelegate, async_channel::Receiver<()>) {
-    pm_shell::pending("quit_guard");
     let (sender, rx) = async_channel::bounded(1);
     (
         QuitDelegate {
@@ -467,13 +794,47 @@ pub fn exported_to(destination: &std::path::Path) {
 }
 /// Where the export sheet delivers, or nothing.
 pub fn export_destination_in(
-    _window: &Native,
-    _folder: bool,
-    _name: &str,
-    _directory: Option<&std::path::Path>,
+    window: &Native,
+    folder: bool,
+    name: &str,
+    directory: Option<&std::path::Path>,
 ) -> async_channel::Receiver<Option<PathBuf>> {
-    pm_shell::pending("export_destination_in");
-    ready(None)
+    let owner = owner_of(window);
+    let (tx, rx) = async_channel::bounded(1);
+    let name = name.to_owned();
+    let directory = directory.map(|p| p.to_path_buf());
+    std::thread::spawn(move || {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let path = if folder {
+            open_dialog_paths(OpenSpec {
+                owner,
+                files: false,
+                folders: true,
+                multiple: false,
+                title: format!("Export to folder ({name})"),
+                prompt: "Export".to_owned(),
+                filter_label: String::new(),
+                extensions: vec![],
+                default_dir: directory,
+                show_hidden: false,
+            })
+            .into_iter()
+            .next()
+        } else {
+            save_dialog_path(SaveSpec {
+                owner,
+                name,
+                title: "Export".to_owned(),
+                filter_label: String::new(),
+                extensions: vec![],
+                default_dir: directory,
+            })
+        };
+        unsafe { CoUninitialize() };
+        let _ = tx.try_send(path);
+    });
+    rx
 }
 
 /// The window's HWND, for helpers that need the real window (dialogs' owner).
@@ -490,7 +851,19 @@ pub fn ns_window(window: &gpui::Window) -> Option<Native> {
 /// Flash the taskbar button when Powermove isn't active (a long export
 /// finishing in the background).
 pub fn request_attention() {
-    pm_shell::pending("request_attention");
+    use windows::Win32::UI::WindowsAndMessaging::{FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx};
+    for hwnd in pm_shell::editor_hwnds() {
+        let info = FLASHWINFO {
+            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+            hwnd,
+            dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+            uCount: 3,
+            dwTimeout: 0,
+        };
+        unsafe {
+            let _ = FlashWindowEx(&info);
+        }
+    }
 }
 
 /// Two native windows are the same window (same HWND).

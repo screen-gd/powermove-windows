@@ -1,15 +1,21 @@
-//! Windows stand-ins for `crate::native_control` (AppKit controls). There are
-//! no hosted native controls on Windows yet: every control is an entity that
-//! renders nothing and reports through `pending`, so surfaces keep their
-//! layout paths while the GPUI-drawn controls land.
+//! Windows controls in place of `crate::native_control`'s hosted AppKit
+//! views: the same entity contract, drawn with the `kit` recipes and the 4d
+//! `TextField`, events emitted as the `Value` a surface's subscription
+//! expects (`v4_view`'s `cx.subscribe(&control, …)`).
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, Context, EventEmitter, IntoElement, Pixels, Render, Window, div};
-use serde_json::Value;
+use gpui::{
+    AnyElement, App, Bounds, Context, Div, Entity, EventEmitter, IntoElement, Pixels, Render,
+    SharedString, Stateful, Window, div, px, rgb,
+};
+use serde_json::{Value, json};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use super::host::pending;
+use crate::kit::{self, Button as KitButton, Kit, Recipes as _};
+use crate::text::{TextEvent, TextField, TextKind};
+use pm_design::Text;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
     Popup,
     PopupTrigger,
@@ -44,6 +50,10 @@ impl Range {
             step: n("step", 0.).max(0.),
             log,
         }
+    }
+    fn value(&self, at: f64) -> f64 {
+        let v = self.min + at.clamp(0., 1.) * (self.max - self.min);
+        (v / self.step).round() * self.step
     }
 }
 
@@ -95,7 +105,7 @@ pub fn snapshot_image_on_ground(
     _image: *mut std::ffi::c_void,
     _ground: u32,
 ) -> Option<std::sync::Arc<gpui::RenderImage>> {
-    pending("snapshot_image_on_ground");
+    super::host::pending("snapshot_image_on_ground");
     None
 }
 
@@ -117,14 +127,53 @@ pub struct ControlSpec<'a> {
     pub well: bool,
 }
 
-/// A hosted native control — none on Windows yet; an entity that lays out
-/// and renders nothing.
+/// An option's label, as `Option { v, label }` or a bare string lists it.
+fn option_label(option: &Value) -> String {
+    option["label"]
+        .as_str()
+        .or_else(|| option.as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+/// The option's value (`v` when structured, itself when bare).
+fn option_value(option: &Value) -> Value {
+    option.get("v").cloned().unwrap_or_else(|| option.clone())
+}
+
+/// A GPUI control with the AppKit control host's contract: `update` carries
+/// the live value/options, interactions emit a `Value`.
 pub struct NativeControl {
+    kind: Kind,
+    id: SharedString,
+    label: SharedString,
+    value: Value,
+    options: Vec<Value>,
+    disabled: bool,
+    /// A pop-up's own title (`metadata.pmKit.display`), over the option's.
+    display_title: Option<String>,
+    default: bool,
+    destructive: bool,
+    pull: bool,
+    quiet: bool,
+    tint: Option<u32>,
+    symbol: Option<SharedString>,
     width: f32,
     height: f32,
     stretch: bool,
     /// Whether the control shrinks to its content (macOS `fill` parity).
     pub fill: bool,
+    tab_index: isize,
+    t: pm_design::Tokens,
+    motion: crate::motion::Motion<u64>,
+    /// Search/Text kinds: the 4d field, editing events forwarded as the
+    /// surface's `input`/`keydown` values.
+    field: Option<Entity<TextField>>,
+    focus_on_paint: Cell<bool>,
+    /// A host-set value/placeholder to apply at the next paint.
+    host_value: RefCell<Option<String>>,
+    placeholder: RefCell<Option<String>>,
+    /// The slider's painted track bounds, for pointer → value.
+    track: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl EventEmitter<Value> for NativeControl {}
@@ -132,12 +181,47 @@ impl EventEmitter<Value> for NativeControl {}
 impl NativeControl {
     pub fn new(
         spec: ControlSpec<'_>,
-        _t: &pm_design::Tokens,
-        _window: &Window,
-        _cx: &mut Context<Self>,
+        t: &pm_design::Tokens,
+        window: &Window,
+        cx: &mut Context<Self>,
     ) -> Self {
-        pending("NativeControl");
+        let field = matches!(spec.kind, Kind::Search | Kind::Text).then(|| {
+            let field = cx.new(|cx| {
+                TextField::new(
+                    TextKind::Form,
+                    spec.label,
+                    spec.value.as_str().unwrap_or_default(),
+                    t.clone(),
+                    window,
+                    cx,
+                )
+            });
+            // As a search reports it: typed text as `input`, keys as
+            // `{"key"}` objects (`v4_view`'s Search branch).
+            cx.subscribe(&field, |_, _, event, cx| match event {
+                TextEvent::Changed(text) => cx.emit(Value::String(text.clone())),
+                TextEvent::Committed(_) | TextEvent::Cancelled => {
+                    cx.emit(json!({"key": "return"}));
+                }
+                _ => {}
+            })
+            .detach();
+            field
+        });
         Self {
+            kind: spec.kind,
+            id: SharedString::from(spec.identifier.to_owned()),
+            label: SharedString::from(spec.label.to_owned()),
+            value: spec.value.clone(),
+            options: spec.options,
+            disabled: spec.disabled,
+            display_title: None,
+            default: spec.default,
+            destructive: spec.destructive,
+            pull: spec.pull,
+            quiet: spec.quiet,
+            tint: spec.tint,
+            symbol: spec.symbol.map(SharedString::from),
             width: 0.,
             height: match spec.kind {
                 Kind::Slider | Kind::Switch => 16.,
@@ -145,6 +229,14 @@ impl NativeControl {
             },
             stretch: false,
             fill: false,
+            tab_index: 0,
+            t: t.clone(),
+            motion: Default::default(),
+            field,
+            focus_on_paint: Cell::new(false),
+            host_value: RefCell::new(None),
+            placeholder: RefCell::new(None),
+            track: Rc::new(Cell::new(Bounds::default())),
         }
     }
     /// A native search with the same height as the kit's header buttons.
@@ -203,26 +295,38 @@ impl NativeControl {
     pub fn height(&self) -> f32 {
         self.height
     }
+    /// Take the keyboard: the field's caret, a no-op otherwise.
     pub fn focus(&self) {
-        pending("control focus");
+        self.focus_on_paint.set(true);
     }
-    pub fn set_tab_index(&mut self, _index: isize) {}
+    pub fn set_tab_index(&mut self, index: isize) {
+        self.tab_index = index;
+    }
     pub fn use_header_well(&mut self) {}
-    pub fn host_text(&mut self, _text: &str, _revision: u64) {}
+    /// The host's newer text, applied at the next paint unless mid-edit.
+    pub fn host_text(&mut self, text: &str, _revision: u64) {
+        *self.host_value.borrow_mut() = Some(text.to_owned());
+    }
     pub fn clear_search(&self) {}
-    pub fn focus_on_paint(&self) {}
+    /// Ask the next paint to begin editing (`begin_editing` needs a Context).
+    pub fn focus_on_paint(&self) {
+        self.focus_on_paint.set(true);
+    }
     pub fn set_height(&mut self, height: f32) {
         self.height = height;
     }
     pub fn borderless(&mut self) {}
     pub fn describe(&self, _label: &str) {}
     pub fn set_busy(&mut self, _busy: bool) {}
-    pub fn placeholder(&self, _text: &str) {}
+    /// The placeholder the Search/Text field shows when empty.
+    pub fn placeholder(&self, text: &str) {
+        *self.placeholder.borrow_mut() = Some(text.to_owned());
+    }
     pub fn is_popup(&self) -> bool {
-        false
+        matches!(self.kind, Kind::Popup | Kind::PopupTrigger)
     }
     pub fn is_search(&self) -> bool {
-        false
+        matches!(self.kind, Kind::Search)
     }
     pub fn prominent(&mut self, width: f32) {
         self.width = width;
@@ -246,25 +350,303 @@ impl NativeControl {
     pub fn key(&self, _key: &str) -> bool {
         false
     }
-    pub fn retitle(&mut self, _title: &str, _cx: &mut Context<Self>) {}
+    /// A push button's live title.
+    pub fn retitle(&mut self, title: &str, _cx: &mut Context<Self>) {
+        self.label = SharedString::from(title.to_owned());
+    }
     pub fn popup_width(&mut self, _width: Option<f32>, _minimum: Option<f32>) {}
     pub fn menu_open(&mut self, _open: bool) {}
-    pub fn display(&mut self, _title: Option<&str>) {}
+    /// A pop-up's own title apart from its rows (`metadata.pmKit.display`).
+    pub fn display(&mut self, title: Option<&str>) {
+        self.display_title = title.map(str::to_owned);
+    }
     pub fn fill_rows(&mut self, _source: Option<RowSource>) {}
+    /// The pop-up's current title: its display override, the option the value
+    /// selects, or the value itself.
+    fn popup_title(&self) -> String {
+        if let Some(title) = &self.display_title {
+            return title.clone();
+        }
+        self.options
+            .iter()
+            .find(|o| option_value(o) == self.value)
+            .map(option_label)
+            .or_else(|| self.value.as_str().map(str::to_owned))
+            .unwrap_or(self.label.to_string())
+    }
     pub fn update(
         &mut self,
-        _value: &Value,
-        _options: &[Value],
-        _disabled: bool,
+        value: &Value,
+        options: &[Value],
+        disabled: bool,
         cx: &mut Context<Self>,
     ) {
+        self.value = value.clone();
+        if !options.is_empty() {
+            self.options = options.to_vec();
+        }
+        self.disabled = disabled;
         cx.notify();
+    }
+
+    /// Open this pop-up's menu at `position`, emitting the picked option's
+    /// value (None leaves it).
+    fn open_menu(&self, position: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = super::host::for_window(window) else {
+            return;
+        };
+        let options = self.options.clone();
+        let weak = cx.entity().downgrade();
+        let pick: super::popup::Pick =
+            Rc::new(RefCell::new(Some(Box::new(
+                move |index: Option<usize>, cx: &mut App| {
+                    let Some(i) = index else { return };
+                    let Some(value) = options.get(i).map(option_value) else {
+                        return;
+                    };
+                    let _ = weak.update(cx, |control, cx| {
+                        control.value = value.clone();
+                        cx.emit(value);
+                        cx.notify();
+                    });
+                },
+            ))));
+        let items = self
+            .options
+            .iter()
+            .map(|o| crate::host_model::MenuEntry::item(option_label(o), "pick"))
+            .collect();
+        host.borrow_mut()
+            .popup_requests
+            .borrow_mut()
+            .push(super::popup::Request::MenuPick {
+                items,
+                at: [position.x.into(), position.y.into(), 0., 0.],
+                pick,
+            });
+    }
+
+    /// The segmented control's capsule: one segment per option, `value` the
+    /// selected index, a click emitting it.
+    fn segmented(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (t, c, m) = (&self.t, &self.t.colors, &self.t.metrics);
+        let selected = self.value.as_i64().unwrap_or(0) as usize;
+        let mut row = div()
+            .id(SharedString::from(format!("nc-seg-{}", self.id)))
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(m.control))
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(m.control_radius))
+            .bg(kit::ink(c.text, t.translucency.hover));
+        for (i, option) in self.options.iter().enumerate() {
+            let on = i == selected;
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("nc-seg-{}-{i}", self.id)))
+                    .h_full()
+                    .px(px(t.space.md))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(m.control_radius - 2.))
+                    .text_role(t, Text::Label)
+                    .text_color(rgb(if on { c.text } else { c.secondary }))
+                    .when(on, |d| {
+                        d.bg(rgb(c.raised))
+                            .shadow(crate::kit::shadows(t, pm_design::Elevation::Raised))
+                    })
+                    .child(option_label(option))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.disabled {
+                            return;
+                        }
+                        this.value = json!(i as i64);
+                        cx.emit(Value::from(i as i64));
+                        cx.notify();
+                    })),
+            );
+        }
+        row
     }
 }
 
 impl Render for NativeControl {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let kit = Kit::new(&self.t, &self.motion, |v: &mut Self| &mut v.motion, window, cx);
+        if let Some(field) = &self.field {
+            if let Some(text) = self.host_value.borrow_mut().take() {
+                field.update(cx, |f, cx| {
+                    if !f.is_editing() && f.value() != text {
+                        f.set_value(&text, cx);
+                    }
+                });
+            }
+            if let Some(text) = self.placeholder.borrow_mut().take() {
+                field.update(cx, |f, _| f.set_placeholder(&text));
+            }
+            if self.focus_on_paint.replace(false) {
+                field.update(cx, |f, cx| f.begin_editing(cx));
+            }
+        }
+        let disabled = self.disabled;
+        let id = self.id.clone();
+        let element: AnyElement = match self.kind {
+            Kind::Switch => {
+                let on = self.value == Value::Bool(true)
+                    || self.value.as_str() == Some("true")
+                    || self.value.as_i64() == Some(1);
+                kit.switch(SharedString::from(format!("nc-switch-{id}")), on)
+                    .when(disabled, |d| kit.disabled(d))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.disabled {
+                            return;
+                        }
+                        let on = this.value == Value::Bool(true)
+                            || this.value.as_str() == Some("true")
+                            || this.value.as_i64() == Some(1);
+                        this.value = Value::Bool(!on);
+                        cx.emit(Value::Bool(!on));
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
+            Kind::Checkbox | Kind::Radio => {
+                let round = self.kind == Kind::Radio;
+                let on = self.value == Value::Bool(true)
+                    || self.value.as_str() == Some("true")
+                    || self.value.as_i64() == Some(1);
+                kit.check(SharedString::from(format!("nc-check-{id}")), on, round)
+                    .when(disabled, |d| kit.disabled(d))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.disabled {
+                            return;
+                        }
+                        let on = this.value == Value::Bool(true)
+                            || this.value.as_str() == Some("true")
+                            || this.value.as_i64() == Some(1);
+                        this.value = Value::Bool(!on);
+                        cx.emit(Value::Bool(!on));
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
+            Kind::Push | Kind::PopupTrigger => {
+                let kind = if self.default {
+                    KitButton::Primary
+                } else if self.destructive {
+                    KitButton::Destructive
+                } else if self.quiet || self.pull {
+                    KitButton::Quiet
+                } else {
+                    KitButton::Neutral
+                };
+                let label = self
+                    .display_title
+                    .clone()
+                    .unwrap_or_else(|| self.label.to_string());
+                let trail = self.pull.then_some("chevron.down");
+                kit.button(
+                    SharedString::from(format!("nc-push-{id}")),
+                    label,
+                    kind,
+                    self.symbol.as_deref(),
+                    trail,
+                )
+                .when(disabled, |d| kit.disabled(d))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.disabled {
+                        cx.emit(Value::Null);
+                    }
+                }))
+                .into_any_element()
+            }
+            Kind::Popup => kit
+                .button(
+                    SharedString::from(format!("nc-popup-{id}")),
+                    self.popup_title(),
+                    if self.quiet {
+                        KitButton::Quiet
+                    } else {
+                        KitButton::Neutral
+                    },
+                    None,
+                    Some("chevron.up.chevron.down"),
+                )
+                .when(disabled, |d| kit.disabled(d))
+                .on_click(cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
+                    if !this.disabled {
+                        this.open_menu(e.position(), window, cx);
+                    }
+                }))
+                .into_any_element(),
+            Kind::Segmented => self
+                .segmented(cx)
+                .when(disabled, |d| kit.disabled(d))
+                .into_any_element(),
+            Kind::Slider => {
+                let range = Range::of(&self.options);
+                let at = ((self.value.as_f64().unwrap_or(range.min) - range.min)
+                    / (range.max - range.min).max(f64::EPSILON)) as f32;
+                let track = self.track.clone();
+                div()
+                    .id(SharedString::from(format!("nc-slider-{id}")))
+                    .w_full()
+                    .child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            move |painted, _, _, _| track.set(painted),
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .relative()
+                    .child(kit.slider(SharedString::from(format!("nc-slider-{id}-k")), at))
+                    .when(disabled, |d| kit.disabled(d))
+                    .on_click(cx.listener(|this, e: &gpui::ClickEvent, _, cx| {
+                        if this.disabled {
+                            return;
+                        }
+                        let bounds = this.track.get();
+                        if bounds.size.width <= px(1.) {
+                            return;
+                        }
+                        let at = f32::from(
+                            (e.position().x - bounds.origin.x) / bounds.size.width,
+                        );
+                        let range = Range::of(&this.options);
+                        let value = range.value(f64::from(at));
+                        this.value = json!(value);
+                        cx.emit(json!(value));
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
+            Kind::Search | Kind::Text => {
+                if let Some(field) = &self.field {
+                    div().w_full().child(field.clone()).into_any_element()
+                } else {
+                    div().into_any_element()
+                }
+            }
+            Kind::Well => div().into_any_element(),
+        };
+        let root = if self.stretch || matches!(self.kind, Kind::Search | Kind::Text | Kind::Slider) {
+            div().w_full()
+        } else if self.fill {
+            div().w_full().max_w(px(self.width))
+        } else if self.width > 0. {
+            div().w(px(self.width))
+        } else {
+            // A form row's control hugs its trailing edge, as the AppKit
+            // control does at the row's right.
+            div().w_full().flex().items_center().justify_end()
+        };
+        root.child(element)
+            .when(self.height > 0., |d| d.h(px(self.height)))
+            .into_any_element()
     }
 }
 
@@ -277,7 +659,6 @@ pub struct PopupRows;
 
 impl PopupRows {
     pub fn new(_options: &[Value]) -> Self {
-        pending("PopupRows");
         Self
     }
     pub fn update(&self, _options: &[Value], _value: &Value) {}

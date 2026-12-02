@@ -75,6 +75,9 @@ impl Item {
 }
 /// The Quit item's action, answered by the app's quit delegate.
 pub const QUIT_ACTION: &str = "pmQuit:";
+/// The Windows "command" the Quit item sends instead of `QUIT_ACTION`: the
+/// shell's `send_command` answers it with the quit hook (`run_quit_hook`).
+pub const QUIT_COMMAND: &str = "pmquit";
 /// Menus (and submenus, by their item command) whose key equivalents are shown
 /// but never matched by AppKit. Their shortcuts come from the W1 registry and are
 /// resolved only by the shell's ordered key resolver, so a declined key replays

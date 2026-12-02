@@ -3291,6 +3291,11 @@ impl Editor {
                     self.motion.values.as_ref(),
                     w,
                 ));
+                if let Some(sheet) =
+                    crate::win::sheet::overlay(host, &kit, self.motion.values.as_ref(), w, cx)
+                {
+                    rendered = rendered.child(sheet);
+                }
             }
             return rendered.into_any_element();
         }
@@ -3967,6 +3972,13 @@ impl Editor {
                 }
                 #[cfg(windows)]
                 if let Some(host) = &this.host {
+                    // A presented sheet is modal: Return presses its default
+                    // button, Escape its cancel one; other keys reach it.
+                    if crate::win::sheet::key(host.as_ref(), e) {
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
                     let m = &e.keystroke.modifiers;
                     let key = e.keystroke.key.as_str();
                     let bare = !m.control && !m.shift;
@@ -5628,6 +5640,11 @@ impl Editor {
                 self.motion.values.as_ref(),
                 w,
             ));
+            if let Some(sheet) =
+                crate::win::sheet::overlay(host, &kit, self.motion.values.as_ref(), w, cx)
+            {
+                root = root.child(sheet);
+            }
         }
         root = root.children(toolbar_strip);
         if let Some(toast) = self.integration.as_ref().and_then(|i| i.action_toast(cx)) {

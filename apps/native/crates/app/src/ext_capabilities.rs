@@ -303,7 +303,16 @@ fn trash_item(path: &Path) -> Result<(), String> {
             .map_err(|e| format!("Could not move to Trash: {e}"))?;
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        // The same Recycle Bin path the write coordinator's trash hook uses
+        // (`SHFileOperationW` + `FOF_ALLOWUNDO`), not a permanent delete.
+        crate::file_coordination::trash()
+            .0(path)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         if path.is_dir() {
             fs::remove_dir_all(path).map_err(|e| e.to_string())

@@ -824,32 +824,35 @@ pub mod native {
 
 #[cfg(windows)]
 pub mod native {
-    //! The id-addressed control maps the AppKit `Sheet` exposes, holding
-    //! values until the GPUI sheet UI exists (`pending("sheets")`).
+    //! The id-addressed control maps the AppKit `Sheet` exposes. Values are
+    //! `Rc`-shared cells the GPUI sheet overlay (`pm_shell::sheet`) writes
+    //! through, so a read here is the control's live value.
     use super::SheetLayout;
     use pm_design::Tokens;
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
+    use std::rc::Rc;
     /// A text field or editor's current value.
     pub struct Field {
-        pub text: RefCell<String>,
+        pub text: Rc<RefCell<String>>,
     }
     /// A button's enabled state.
     pub struct Button {
-        pub enabled: Cell<bool>,
+        pub enabled: Rc<Cell<bool>>,
     }
     /// A popup, switch or colour well's current value.
     pub struct Control {
         /// The popup's selected index; `None` for switches and wells.
-        pub selected: Cell<Option<usize>>,
+        pub selected: Rc<Cell<Option<usize>>>,
         /// Set only on a checkbox: `text(id)` reads it as "true"/"false".
         pub switch: bool,
-        pub on: Cell<bool>,
+        pub on: Rc<Cell<bool>>,
         /// A well's seeded `#RRGGBB` string.
-        pub value: RefCell<String>,
+        pub value: Rc<RefCell<String>>,
     }
     /// The same control ids as the AppKit sheet; `present` sets `window` to
-    /// the owner the sheet was presented on.
+    /// the owner the sheet was presented on and `spec` is what the overlay
+    /// draws (filled in spec order by the `from_surface` callers).
     pub struct Sheet {
         pub window: crate::platform::Native,
         pub fields: BTreeMap<String, Field>,
@@ -858,10 +861,24 @@ pub mod native {
         pub buttons: BTreeMap<String, Button>,
         pub controls: BTreeMap<String, Control>,
         pub layout: SheetLayout,
+        /// The overlay's drawn description (`pm_shell::sheet`).
+        pub spec: pm_shell::sheet::Spec,
     }
     impl Sheet {
         /// An empty sheet; `OpenSheet::present` fills `window` from `owner`.
         pub fn pending(tokens: &Tokens, wide: bool) -> Self {
+            let layout = SheetLayout::resolve(tokens, wide);
+            let dims = pm_shell::sheet::Dims {
+                width: layout.width as f32,
+                inset: layout.inset as f32,
+                pad: layout.pad as f32,
+                value_column: layout.value_column as f32,
+                row: layout.row as f32,
+                field: layout.field as f32,
+                gap: layout.gap as f32,
+                bare_row: tokens.metrics.row,
+                card_radius: tokens.metrics.group_radius,
+            };
             Self {
                 window: pm_shell::NativeWindow(
                     windows::Win32::Foundation::HWND(std::ptr::null_mut()),
@@ -870,11 +887,18 @@ pub mod native {
                 editors: BTreeMap::new(),
                 buttons: BTreeMap::new(),
                 controls: BTreeMap::new(),
-                layout: SheetLayout::resolve(tokens, wide),
+                layout,
+                spec: pm_shell::sheet::Spec {
+                    dims,
+                    ..Default::default()
+                },
             }
         }
-        /// The footer's message line; nothing is drawn on Windows yet.
-        pub fn set_footer_message(&self, _message: &str, _rgb: u32) {}
+        /// The validation line above the buttons (it shows only while it has
+        /// a message, as on the Mac).
+        pub fn set_footer_message(&self, message: &str, rgb: u32) {
+            *self.spec.footer_message.borrow_mut() = (message.to_owned(), rgb);
+        }
     }
 }
 #[cfg(test)]

@@ -48,15 +48,14 @@ pub mod child_window {
         pub fn for_paths(_paths: &[std::path::PathBuf]) -> Option<Self> {
             Some(Self)
         }
-        /// This drop owns `path` (a session drop, not an external one). Pending.
+        /// This drop owns `path` (a session drop, not an external one).
+        /// Windows drops arrive complete — nothing is a session drop.
         pub fn owns(&self, _path: &std::path::Path) -> bool {
-            pm_shell::pending("received drop owns");
             false
         }
-        /// Keep `paths` claimed by this drop. Pending.
-        pub fn keep(&self, _paths: &[std::path::PathBuf]) {
-            pm_shell::pending("received drop keep");
-        }
+        /// Keep `paths` claimed by this drop. Windows drops are already
+        /// landed when they arrive; there is nothing in flight to keep.
+        pub fn keep(&self, _paths: &[std::path::PathBuf]) {}
     }
 /// Drops arrive finished on Windows: nothing is mid-flight to clear.
 pub fn clear_incoming_drops(_dir: &std::path::Path) -> std::io::Result<()> {

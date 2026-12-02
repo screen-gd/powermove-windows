@@ -37,7 +37,7 @@ mod win;
 #[cfg(windows)]
 pub(crate) use win::native;
 #[cfg(windows)]
-pub use win::host::{NativeWindow, pending};
+pub use win::host::{NativeWindow, editor_hwnds, pending};
 #[cfg(windows)]
 pub use win::platform_alt_held;
 #[cfg(windows)]
@@ -47,7 +47,11 @@ pub(crate) use win::toolbar as win_toolbar;
 #[cfg(windows)]
 pub use win::text;
 #[cfg(windows)]
-pub use win::host::for_window as host_for_window;
+pub use win::host::{for_native as host_for_native, for_window as host_for_window};
+#[cfg(windows)]
+pub use win::{dialog_hwnds, register_dialog};
+#[cfg(windows)]
+pub use win::sheet;
 #[cfg(windows)]
 pub use win::popup;
 #[cfg(windows)]
@@ -114,7 +118,7 @@ pub use host_model::Spec as ChooserSpec;
 #[cfg(windows)]
 pub use win::{
     agent_menu_windows, apply_tabs_mode, bring_forward, canvas_text::CanvasTextInput,
-    capture_agent_picker,
+    capture_agent_picker, end_sheets,
     check_palette_typing, check_view3d, editor_window_tabbing, flush_typing,
     front_window_id, history_titles, live_window_ids, native_color, popover_frame,
     quit_blocker_window, region_pick, request_close, resize_from_top,

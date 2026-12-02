@@ -2,6 +2,7 @@
 //! sheet (`native_sheet`, `open`) is pending — creation itself is real.
 use crate::dialogs::{DialogId, Field, NativePiece, Surface, WindowId};
 use crate::platform::Native;
+use crate::sheets::{OpenSheet, SheetParts};
 use gpui::App;
 use pm_compat_runner::manifest;
 use pm_design::Tokens;
@@ -116,13 +117,67 @@ pub(crate) fn surface() -> Surface {
     surface.buttons[1].enabled = false;
     surface
 }
-/// "New Extension...": on Windows, pending until dialogs exist.
+/// The sheet's fields and buttons (`native_sheet` on macOS).
+fn parts(tokens: &Tokens) -> SheetParts {
+    crate::sheets::from_surface(&surface(), tokens)
+}
+fn name_text(sheet: &OpenSheet) -> String {
+    sheet.text("name")
+}
+/// "New Extension...": the same sheet as on the Mac (the GPUI overlay).
 pub(crate) fn open(
-    _profile: PathBuf,
-    _owner: &Native,
-    _tokens: &Tokens,
-    _cx: &mut App,
-    _created: impl FnOnce(&mut App) + 'static,
+    profile: PathBuf,
+    owner: &Native,
+    tokens: &Tokens,
+    cx: &mut App,
+    created: impl FnOnce(&mut App) + 'static,
 ) {
-    pm_shell::pending("new extension sheet");
+    if owner.attachedSheet().is_some() {
+        return;
+    }
+    let sheet = OpenSheet::present(parts(tokens), owner, Some("name"));
+    sheet.use_sheet_keys();
+    let tokens = tokens.clone();
+    let executor = cx.background_executor().clone();
+    cx.spawn(async move |cx| {
+        while let Ok(action) = sheet.actions.recv().await {
+            match action.as_str() {
+                "cancel" => break,
+                "changed:name" => {
+                    sheet.sheet.set_footer_message("", tokens.colors.warning);
+                    sheet.enable(
+                        "apply",
+                        !name_text(&sheet).trim().is_empty(),
+                    );
+                }
+                "apply" => {
+                    let name = name_text(&sheet);
+                    if name.trim().is_empty() {
+                        continue;
+                    }
+                    let kind = if sheet.popup("kind") == Some(1) {
+                        Kind::Effect
+                    } else {
+                        Kind::Panel
+                    };
+                    let profile = profile.clone();
+                    match executor
+                        .spawn(async move { create(&profile, &name, kind) })
+                        .await
+                    {
+                        Ok(_) => {
+                            sheet.close();
+                            pm_compat_runner::host::rescan_all();
+                            cx.update(created);
+                            return;
+                        }
+                        Err(error) => sheet.sheet.set_footer_message(&error, tokens.colors.warning),
+                    }
+                }
+                _ => {}
+            }
+        }
+        sheet.close();
+    })
+    .detach();
 }
