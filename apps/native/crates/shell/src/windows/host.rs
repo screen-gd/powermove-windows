@@ -149,6 +149,11 @@ pub struct Host {
     /// 1 the engine hands frames to the app as CPU pictures
     /// (`PresentedFrame`), which the shell view paints in the viewer hole.
     pub presented_frame: RefCell<Option<std::sync::Arc<gpui::RenderImage>>>,
+    /// The viewer's latest presented frame as shared GPU handles, painted
+    /// through `surface()` when the engine's GPU presentation is on (the
+    /// same adapter reported to `prefer_gpu_present`); `presented_frame`
+    /// holds the CPU fallback.
+    pub presented_gpu: RefCell<Option<gpui::WindowsSharedFrame>>,
     /// The toolbar's export pill (a `set_export_progress`), if one runs.
     pub export_activity: RefCell<Option<ExportActivity>>,
     /// The toolbar's task pill (a `set_task`), if one runs.
@@ -224,6 +229,7 @@ impl Host {
             native_present: None,
             native_accessibility: Vec::new(),
             presented_frame: RefCell::new(None),
+            presented_gpu: RefCell::new(None),
             export_activity: RefCell::new(None),
             task: RefCell::new(None),
             agent_status: RefCell::new(crate::host_model::AgentStatus::default()),

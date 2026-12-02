@@ -25,7 +25,7 @@ use smallvec::SmallVec;
 use wgsl_rs::std::{Vec4f, vec2f, vec4f};
 use windows::{
     Win32::{
-        Foundation::{FreeLibrary, HMODULE, HWND},
+        Foundation::{FreeLibrary, HANDLE, HMODULE, HWND},
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
@@ -120,6 +120,13 @@ struct DirectXResources {
     // underlying texture alive makes its COM pointer a stable cache key.
     surface_views: FxHashMap<usize, CachedSurfaceView>,
 
+    // Powermove: opened shared textures/fences for `WindowsShared` surfaces, keyed
+    // by (ring generation, NT handle): the engine owns the handles, closes them on
+    // resize, and Windows reuses handle numbers quickly, so a generation-less key
+    // could hit a stale view of a closed texture. Entries idle-expire.
+    shared_views: FxHashMap<(u64, usize), CachedSharedView>,
+    shared_fences: FxHashMap<(u64, usize), ID3D11Fence>,
+
     // Cached viewport
     viewport: D3D11_VIEWPORT,
 }
@@ -128,6 +135,14 @@ struct CachedSurfaceView {
     #[expect(dead_code)]
     texture: ID3D11Texture2D,
     srv: Option<ID3D11ShaderResourceView>,
+}
+
+struct CachedSharedView {
+    #[expect(dead_code)]
+    texture: ID3D11Texture2D,
+    srv: Option<ID3D11ShaderResourceView>,
+    /// Scene passes since this handle was last drawn; stale ring slots evict.
+    idle: u32,
 }
 
 struct PathResources {
@@ -1107,6 +1122,19 @@ impl DirectXRenderer {
         )
     }
 
+    /// Powermove: the D3D11 adapter this renderer draws with, packed as
+    /// `LUID.HighPart << 32 | LowPart` — the same packing `pm_gpu::Gpu`
+    /// uses for `registry_id`, so the app can tell whether the engine can
+    /// hand this window shared textures.
+    pub(crate) fn adapter_luid(&self) -> Option<u64> {
+        let adapter = &self.devices.as_ref()?.adapter;
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        Some(
+            (u64::from(desc.AdapterLuid.HighPart as u32) << 32)
+                | u64::from(desc.AdapterLuid.LowPart),
+        )
+    }
+
     fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
         if surfaces.is_empty() {
             return Ok(());
@@ -1119,32 +1147,98 @@ impl DirectXRenderer {
         let sampler = [self.globals.sampler.clone()];
 
         for surface in surfaces {
-            let gpui::SurfaceSource::WindowsCapture(frame) = &surface.source else {
-                log::error!("DirectX renderer cannot import this surface source");
-                anyhow::bail!("unsupported surface source");
+            // Resolve the source to an SRV plus an optional fence wait. Capture
+            // frames carry a live texture; Powermove's `WindowsShared` frames carry
+            // NT handles opened once and cached per handle, plus a fence wait the
+            // context issues before every sample.
+            let (texture_srv, wait) = match &surface.source {
+                gpui::SurfaceSource::WindowsCapture(frame) => {
+                    let key = frame.texture().as_raw() as usize;
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        resources.surface_views.entry(key)
+                    {
+                        let mut srv = None;
+                        // Screen capture uses windows 0.61 while this renderer uses 0.62. COM
+                        // interface pointers are ABI-stable; transferring an owned clone keeps
+                        // the texture alive.
+                        let texture = unsafe {
+                            ID3D11Texture2D::from_raw(frame.texture().clone().into_raw())
+                        };
+                        unsafe {
+                            devices
+                                .device
+                                .CreateShaderResourceView(&texture, None, Some(&mut srv))?
+                        };
+                        entry.insert(CachedSurfaceView { texture, srv });
+                    }
+                    (
+                        resources
+                            .surface_views
+                            .get(&key)
+                            .context("capture surface view cache insertion failed")?
+                            .srv
+                            .clone(),
+                        None,
+                    )
+                }
+                gpui::SurfaceSource::WindowsShared(frame) => {
+                    let key = (frame.generation, frame.texture);
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        resources.shared_views.entry(key)
+                    {
+                        let mut srv = None;
+                        let device1: ID3D11Device1 = devices.device.cast()?;
+                        let texture: ID3D11Texture2D = unsafe {
+                            device1.OpenSharedResource1(HANDLE(frame.texture as *mut _))?
+                        };
+                        unsafe {
+                            devices
+                                .device
+                                .CreateShaderResourceView(&texture, None, Some(&mut srv))?
+                        };
+                        entry.insert(CachedSharedView {
+                            texture,
+                            srv,
+                            idle: 0,
+                        });
+                    }
+                    let srv = resources
+                        .shared_views
+                        .get(&key)
+                        .context("shared surface view cache insertion failed")?
+                        .srv
+                        .clone();
+                    let fence = match resources
+                        .shared_fences
+                        .entry((frame.generation, frame.fence))
+                    {
+                        std::collections::hash_map::Entry::Occupied(entry) => {
+                            entry.into_mut()
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let device5: ID3D11Device5 = devices.device.cast()?;
+                            let mut fence = None;
+                            unsafe {
+                                device5.OpenSharedFence(
+                                    HANDLE(frame.fence as *mut _),
+                                    &mut fence,
+                                )?
+                            };
+                            entry.insert(fence.context("opened shared fence is empty")?)
+                        }
+                    };
+                    (srv, Some((fence.clone(), frame.value)))
+                }
+                _ => {
+                    log::error!("DirectX renderer cannot import this surface source");
+                    anyhow::bail!("unsupported surface source");
+                }
             };
-            let key = frame.texture().as_raw() as usize;
-            if let std::collections::hash_map::Entry::Vacant(entry) =
-                resources.surface_views.entry(key)
-            {
-                let mut srv = None;
-                // Screen capture uses windows 0.61 while this renderer uses 0.62. COM interface
-                // pointers are ABI-stable; transferring an owned clone keeps the texture alive.
-                let texture =
-                    unsafe { ID3D11Texture2D::from_raw(frame.texture().clone().into_raw()) };
-                unsafe {
-                    devices
-                        .device
-                        .CreateShaderResourceView(&texture, None, Some(&mut srv))?
-                };
-                entry.insert(CachedSurfaceView { texture, srv });
+            if let Some((fence, value)) = &wait {
+                let ctx4: ID3D11DeviceContext4 = ctx.cast()?;
+                unsafe { ctx4.Wait(fence, *value)? };
             }
-            let texture_srv = &resources
-                .surface_views
-                .get(&key)
-                .context("capture surface view cache insertion failed")?
-                .srv;
-            // The surface shader declares both planes; RGBA captures bind one view to both.
+            // The surface shader declares both planes; RGBA sources bind one view to both.
             let texture_srvs = [texture_srv.clone(), texture_srv.clone()];
 
             let uniforms = SurfaceUniforms {
@@ -1564,6 +1658,8 @@ impl DirectXResources {
             path: None,
             blur: None,
             surface_views: FxHashMap::default(),
+            shared_views: FxHashMap::default(),
+            shared_fences: FxHashMap::default(),
             viewport,
         })
     }
@@ -1656,6 +1752,27 @@ impl DirectXResources {
             .collect::<SmallVec<[usize; 4]>>();
         self.surface_views
             .retain(|key, _| active_keys.contains(key));
+
+        // Powermove: shared frames come from a ring, so a slot legitimately
+        // skips a few passes; idle-expire instead of dropping on absence.
+        let mut shared_textures = SmallVec::<[(u64, usize); 4]>::new();
+        let mut shared_fences = SmallVec::<[(u64, usize); 4]>::new();
+        for surface in surfaces {
+            if let gpui::SurfaceSource::WindowsShared(frame) = &surface.source {
+                shared_textures.push((frame.generation, frame.texture));
+                shared_fences.push((frame.generation, frame.fence));
+            }
+        }
+        for (key, view) in self.shared_views.iter_mut() {
+            view.idle = if shared_textures.contains(key) {
+                0
+            } else {
+                view.idle.saturating_add(1)
+            };
+        }
+        self.shared_views.retain(|_, view| view.idle <= 16);
+        self.shared_fences
+            .retain(|key, _| shared_fences.contains(key));
     }
 }
 
