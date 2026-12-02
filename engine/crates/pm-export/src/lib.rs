@@ -9,6 +9,9 @@
 //! * `mac` (macOS): VideoToolbox ProRes, H.264, and HEVC with session-property color
 //!   tags, AVAssetWriter MOV/MP4 with section 17 timescales and a `tmcd` track, then
 //!   [`verify`] and an [`atomic`] move into place.
+//! * `win` (Windows): Media Foundation H.264 and HEVC (Main10 from P010) and FFmpeg's
+//!   `prores_ks` ProRes, muxed in-process by FFmpeg into MOV/MP4 with the same section 17
+//!   timescales, tags, `tmcd` track and audio, then [`verify`] and an [`atomic`] move.
 //! * `webm` (macOS and Windows engine integration): VP9 and VP8 (with alpha) through libvpx and Opus through libopus,
 //!   muxed by FFmpeg, verified by demuxing and decoding.
 //! * `stills` (macOS engine integration): Import Image Sequence's lossless VP9 WebM.
@@ -50,6 +53,8 @@ pub mod webm;
 
 #[cfg(all(feature = "engine", target_os = "macos"))]
 pub mod mac;
+#[cfg(all(feature = "engine", windows))]
+pub mod win;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -70,6 +75,10 @@ pub struct Delivered {
 pub enum OutputSink {
     #[cfg(all(feature = "engine", target_os = "macos"))]
     VideoToolbox(Box<mac::VideoToolboxSink>),
+    /// Media Foundation and `prores_ks` encode on the calling thread, so they
+    /// run one frame behind the conversion.
+    #[cfg(all(feature = "engine", windows))]
+    QuickTime(Box<pipeline::Overlapped<win::QuickTimeSink>>),
     /// libvpx encodes on the calling thread, so it runs one frame behind
     /// the conversion.
     #[cfg(all(feature = "engine", any(target_os = "macos", windows)))]
@@ -91,7 +100,13 @@ impl OutputSink {
                         mac::VideoToolboxSink::new(spec)?,
                     )))
                 }
-                #[cfg(not(all(feature = "engine", target_os = "macos")))]
+                #[cfg(all(feature = "engine", windows))]
+                {
+                    Ok(OutputSink::QuickTime(Box::new(pipeline::Overlapped::new(
+                        win::QuickTimeSink::new(spec)?,
+                    )?)))
+                }
+                #[cfg(not(all(feature = "engine", any(target_os = "macos", windows))))]
                 {
                     Ok(OutputSink::Software(Box::new(software::SoftwareSink::new(
                         spec,
@@ -126,6 +141,8 @@ impl Sink for OutputSink {
         match self {
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.video(index, input),
+            #[cfg(all(feature = "engine", windows))]
+            OutputSink::QuickTime(s) => s.video(index, input),
             #[cfg(all(feature = "engine", any(target_os = "macos", windows)))]
             OutputSink::Webm(s) => s.video(index, input),
             OutputSink::Software(s) => s.video(index, input),
@@ -137,6 +154,8 @@ impl Sink for OutputSink {
         match self {
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.video(index, &input),
+            #[cfg(all(feature = "engine", windows))]
+            OutputSink::QuickTime(s) => s.video_owned(index, input),
             #[cfg(all(feature = "engine", any(target_os = "macos", windows)))]
             OutputSink::Webm(s) => s.video_owned(index, input),
             OutputSink::Software(s) => s.video_owned(index, input),
@@ -148,6 +167,8 @@ impl Sink for OutputSink {
         match self {
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.audio(interleaved),
+            #[cfg(all(feature = "engine", windows))]
+            OutputSink::QuickTime(s) => s.audio(interleaved),
             #[cfg(all(feature = "engine", any(target_os = "macos", windows)))]
             OutputSink::Webm(s) => s.audio(interleaved),
             OutputSink::Software(s) => s.audio(interleaved),
@@ -167,6 +188,8 @@ impl Sink for OutputSink {
         match self {
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.finish(),
+            #[cfg(all(feature = "engine", windows))]
+            OutputSink::QuickTime(s) => s.finish(),
             #[cfg(all(feature = "engine", any(target_os = "macos", windows)))]
             OutputSink::Webm(s) => s.finish(),
             OutputSink::Software(s) => s.finish(),
@@ -178,6 +201,8 @@ impl Sink for OutputSink {
         match self {
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.count_checked(checked),
+            #[cfg(all(feature = "engine", windows))]
+            OutputSink::QuickTime(s) => s.count_checked(checked),
             OutputSink::Software(s) => s.count_checked(checked),
             _ => {}
         }
@@ -192,6 +217,8 @@ impl Sink for OutputSink {
         match self {
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.finish_with_cancel(cancel),
+            #[cfg(all(feature = "engine", windows))]
+            OutputSink::QuickTime(s) => s.finish_with_cancel(cancel),
             #[cfg(all(feature = "engine", any(target_os = "macos", windows)))]
             OutputSink::Webm(s) => s.finish_with_cancel(cancel),
             OutputSink::Software(s) => s.finish_with_cancel(cancel),

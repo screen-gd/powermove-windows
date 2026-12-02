@@ -1,7 +1,8 @@
 //! A QuickTime / ISO BMFF reader for verification: the facts section 17's probe checks
 //! that live in the container (sample entries, `colr`, timescales, sample counts, edit
 //! lists, the `tmcd` track, the H.264 SPS). Bounds-checked; malformed input is an
-//! error, never a panic. One writer: [`add_channel_layout`].
+//! error, never a panic. Writers: [`add_channel_layout`], [`set_content_light`] and
+//! [`set_lpcm_sound_entry`].
 
 use std::path::Path;
 
@@ -346,6 +347,132 @@ pub fn set_content_light(path: &Path, max_cll: u16, max_fall: u16) -> Result<(),
     add_to_sample_entry(path, b"vide", Some(78), *b"clli", &payload)
 }
 
+/// Rewrites a QuickTime movie's sound sample entry as a version 2 `lpcm`
+/// description (the one AVAssetWriter writes for linear PCM): little-endian,
+/// packed, `bits` per channel, integer or float, one frame per packet. FFmpeg's
+/// MOV muxer describes 16, 24 and 32-bit float mono and stereo PCM with the
+/// older `sowt`, `in24` and `fl32` entries; the samples and every child box of
+/// the entry (such as `chan`) are kept. The movie's `moov` must be its last box,
+/// so no chunk offset moves.
+pub fn set_lpcm_sound_entry(
+    path: &Path,
+    sample_rate: u32,
+    channels: u16,
+    bits: u32,
+    float: bool,
+) -> Result<(), Error> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let bad = |m: &str| Error::Verify(format!("container: {m}"));
+    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(io)?;
+    let len = file.metadata().map_err(io)?.len();
+    let (mut at, mut moov) = (0u64, None);
+    while at + 8 <= len {
+        let mut head = [0u8; 8];
+        file.seek(SeekFrom::Start(at)).map_err(io)?;
+        file.read_exact(&mut head).map_err(io)?;
+        let size = u32::from_be_bytes(head[0..4].try_into().unwrap()) as u64;
+        if size < 8 {
+            break;
+        }
+        if &head[4..8] == b"moov" {
+            moov = Some((at, size));
+        }
+        at += size;
+    }
+    let (at, size) = moov.ok_or_else(|| bad("no moov box"))?;
+    if at + size != len {
+        return Err(bad("moov is not the movie's last box"));
+    }
+    if size > 1 << 30 {
+        return Err(bad("the movie box is too large"));
+    }
+    let mut d = vec![0u8; size as usize];
+    file.seek(SeekFrom::Start(at)).map_err(io)?;
+    file.read_exact(&mut d).map_err(io)?;
+    let mut chain = vec![BoxRef {
+        kind: *b"moov",
+        start: 8,
+        end: d.len(),
+    }];
+    let trak = children(&d, 8, d.len())
+        .into_iter()
+        .filter(|b| &b.kind == b"trak")
+        .find(|t| {
+            find(&children(&d, t.start, t.end), b"mdia")
+                .and_then(|m| find(&children(&d, m.start, m.end), b"hdlr"))
+                .and_then(|h| d.get(h.start + 8..h.start + 12))
+                == Some(b"soun".as_slice())
+        })
+        .ok_or_else(|| bad("no sound track"))?;
+    chain.push(trak);
+    for kind in [b"mdia", b"minf", b"stbl", b"stsd"] {
+        let parent = chain[chain.len() - 1];
+        chain.push(
+            find(&children(&d, parent.start, parent.end), kind)
+                .ok_or_else(|| bad("malformed track"))?,
+        );
+    }
+    let stsd = chain[chain.len() - 1];
+    let entry = *children(&d, stsd.start + 8, stsd.end)
+        .first()
+        .ok_or_else(|| bad("no sample entry"))?;
+    let s = entry.start;
+    // The SoundDescription's own fields end 28, 44 or 64 bytes in (v0, v1, v2).
+    let fields = match be16(&d, s + 8) {
+        Some(0) => 28,
+        Some(1) => 44,
+        Some(2) => 64,
+        _ => return Err(bad("unknown sound description version")),
+    };
+    if s + fields > entry.end {
+        return Err(bad("short sound description"));
+    }
+    let bytes_per_frame = bits / 8 * u32::from(channels);
+    // kAudioFormatFlagIsFloat (1) or IsSignedInteger (4), with IsPacked (8).
+    let flags: u32 = if float { 1 | 8 } else { 4 | 8 };
+    let mut out = Vec::with_capacity(8 + 64 + entry.end - (s + fields));
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(b"lpcm");
+    out.extend_from_slice(&d[s..s + 8]); // reserved and data reference index
+    out.extend_from_slice(&2u16.to_be_bytes()); // version
+    out.extend_from_slice(&[0; 6]); // revision and vendor
+    out.extend_from_slice(&3u16.to_be_bytes());
+    out.extend_from_slice(&16u16.to_be_bytes());
+    out.extend_from_slice(&0xfffeu16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&72u32.to_be_bytes());
+    out.extend_from_slice(&f64::from(sample_rate).to_bits().to_be_bytes());
+    out.extend_from_slice(&u32::from(channels).to_be_bytes());
+    out.extend_from_slice(&0x7F00_0000u32.to_be_bytes());
+    out.extend_from_slice(&bits.to_be_bytes());
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&bytes_per_frame.to_be_bytes());
+    out.extend_from_slice(&1u32.to_be_bytes());
+    out.extend_from_slice(&d[s + fields..entry.end]);
+    let entry_size = out.len() as u32;
+    out[0..4].copy_from_slice(&entry_size.to_be_bytes());
+    let header = entry.start - 8;
+    let delta = out.len() as i64 - (entry.end - header) as i64;
+    for b in &chain {
+        let h = b.start - 8;
+        if be32(&d, h) != Some((b.end - h) as u32) {
+            return Err(bad("unexpected 64-bit box size"));
+        }
+        let resized = ((b.end - h) as i64 + delta) as u32;
+        d[h..h + 4].copy_from_slice(&resized.to_be_bytes());
+    }
+    d.splice(header..entry.end, out);
+    file.seek(SeekFrom::Start(at)).map_err(io)?;
+    file.write_all(&d).map_err(io)?;
+    file.set_len(at + d.len() as u64).map_err(io)?;
+    file.sync_all().map_err(io)
+}
 /// Adds box `kind` holding `payload` to the first sample entry of the track
 /// whose handler is `handler`, growing every box above it. With `fields`
 /// (the entry's own fields' length, 78 for video) a box of that kind
