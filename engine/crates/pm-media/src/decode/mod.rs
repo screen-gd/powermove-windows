@@ -13,6 +13,10 @@
 //! | AV1 | VideoToolbox where the GPU decodes AV1 (M3 and later), dav1d |
 //! | VP8, VP9 | FFmpeg native; with alpha, two paired FFmpeg native decoders |
 //! | Everything else (DNxHD/DNxHR, CineForm, MJPEG, DV, MPEG-2, ...) | FFmpeg |
+//!
+//! On Windows, FFmpeg's D3D11VA hwaccel stands in for VideoToolbox: H.264,
+//! HEVC and VP9 (8- or 10-bit 4:2:0) try D3D11VA, then FFmpeg; AV1 tries
+//! D3D11VA, then dav1d. `PM_DECODE_SOFTWARE=1` skips D3D11VA.
 
 pub mod arbiter;
 pub mod diag;
@@ -33,7 +37,7 @@ use crate::vt::DecodePurpose;
 #[cfg(target_os = "macos")]
 use crate::vt::{VtConfig, VtDecoder};
 use arbiter::HardwareArbiter;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use arbiter::{HwCodec, HwPermit};
 use serde::Serialize;
 
@@ -45,6 +49,8 @@ pub enum Backend {
     Dav1d,
     /// VP8 or VP9 with alpha: two paired FFmpeg native decoders.
     FfmpegAlphaPair,
+    /// FFmpeg's D3D11VA hwaccel (Windows), frames copied to the CPU.
+    D3d11va,
 }
 
 /// What an open decoder is.
@@ -73,6 +79,12 @@ pub enum Decoder {
     Ff(FfDecoder),
     Dav1d(Dav1dDecoder),
     Alpha(AlphaPairDecoder),
+    /// An FFmpeg decoder on the D3D11VA hwaccel and its hardware permit.
+    #[cfg(windows)]
+    D3d11 {
+        dec: FfDecoder,
+        permit: Option<HwPermit>,
+    },
 }
 
 impl Decoder {
@@ -107,6 +119,14 @@ impl Decoder {
                 zero_copy: true,
                 output: None,
             },
+            #[cfg(windows)]
+            Decoder::D3d11 { dec, .. } => DecoderInfo {
+                backend: Backend::D3d11va,
+                name: format!("{} (D3D11VA)", dec.name()),
+                hardware: dec.hardware(),
+                zero_copy: !dec.hardware() && dec.direct(),
+                output: None,
+            },
         }
     }
 
@@ -123,6 +143,8 @@ impl Decoder {
             Decoder::Ff(d) => d.send(Some(p), out),
             Decoder::Dav1d(d) => d.send(Some(p), out),
             Decoder::Alpha(d) => d.send(Some(p), out),
+            #[cfg(windows)]
+            Decoder::D3d11 { dec, .. } => dec.send(Some(p), out),
         }
     }
 
@@ -165,6 +187,8 @@ impl Decoder {
             Decoder::Ff(d) => d.send(None, out),
             Decoder::Dav1d(d) => d.send(None, out),
             Decoder::Alpha(d) => d.send(None, out),
+            #[cfg(windows)]
+            Decoder::D3d11 { dec, .. } => dec.send(None, out),
         }
     }
 
@@ -186,6 +210,11 @@ impl Decoder {
                 d.flush();
                 Ok(())
             }
+            #[cfg(windows)]
+            Decoder::D3d11 { dec, .. } => {
+                dec.flush();
+                Ok(())
+            }
         }
     }
 
@@ -198,8 +227,9 @@ impl Decoder {
         }
     }
 
-    /// Invalidates a VideoToolbox session as the system does when it
-    /// takes the hardware away; `false` for other decoders. For tests.
+    /// Invalidates a VideoToolbox session (or makes a D3D11VA decoder fail)
+    /// as the system does when it takes the hardware away; `false` for
+    /// other decoders. For tests.
     #[doc(hidden)]
     pub fn invalidate_hardware(&mut self) -> bool {
         match self {
@@ -208,6 +238,8 @@ impl Decoder {
                 dec.invalidate();
                 true
             }
+            #[cfg(windows)]
+            Decoder::D3d11 { dec, .. } => dec.invalidate_hardware(),
             _ => false,
         }
     }
@@ -219,6 +251,10 @@ impl Decoder {
         if let Decoder::Vt { permit, .. } = self {
             *permit = None;
         }
+        #[cfg(windows)]
+        if let Decoder::D3d11 { permit, .. } = self {
+            *permit = None;
+        }
     }
 
     /// Frames copied into GPU-shareable memory so far.
@@ -226,6 +262,8 @@ impl Decoder {
         match self {
             Decoder::Ff(d) => d.copies,
             Decoder::Alpha(d) => d.copies(),
+            #[cfg(windows)]
+            Decoder::D3d11 { dec, .. } => dec.copies,
             _ => 0,
         }
     }
@@ -270,9 +308,38 @@ pub fn backends(info: &CodecInfo, idx: &FrameIndex) -> Vec<Backend> {
     }
 }
 
-/// Backend preferences off macOS: Windows decodes in software, through
-/// FFmpeg's ProRes, H.264 and HEVC decoders and dav1d.
-#[cfg(not(target_os = "macos"))]
+/// Backend preferences on Windows: D3D11VA first for 8- and 10-bit 4:2:0
+/// H.264 (8-bit), HEVC, VP9 and AV1 without alpha that the GPU decodes at
+/// the stream's profile and size, unless `PM_DECODE_SOFTWARE=1`; then the
+/// software backends as elsewhere.
+#[cfg(windows)]
+pub fn backends(info: &CodecInfo, idx: &FrameIndex) -> Vec<Backend> {
+    let hardware = !crate::ff::hw::forced_software()
+        && !info.alpha_mode
+        && matches!(info.codec.as_str(), "h264" | "hevc" | "vp9" | "av1")
+        && match crate::ff::hw::decodes(info, idx) {
+            Ok(()) => true,
+            Err(why) => {
+                if std::env::var_os("PM_MEDIA_TRACE").is_some() {
+                    eprintln!("{}: no D3D11VA: {why}", info.codec);
+                }
+                false
+            }
+        };
+    let mut order = match info.codec.as_str() {
+        "av1" => vec![Backend::Dav1d],
+        "vp8" | "vp9" if info.alpha_mode => vec![Backend::FfmpegAlphaPair],
+        _ => vec![Backend::Ffmpeg],
+    };
+    if hardware {
+        order.insert(0, Backend::D3d11va);
+    }
+    order
+}
+
+/// Backend preferences off macOS and Windows: software, through FFmpeg's
+/// decoders and dav1d.
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn backends(info: &CodecInfo, idx: &FrameIndex) -> Vec<Backend> {
     let _ = idx;
     match info.codec.as_str() {
@@ -364,6 +431,12 @@ pub(crate) fn open_lazily<'i>(
                 AlphaPairDecoder::new(input, spec.stream, pool.clone(), threads, purpose)
                     .map(Decoder::Alpha)
             }),
+            #[cfg(windows)]
+            Backend::D3d11va => {
+                input().and_then(|input| open_d3d11(spec, input, purpose, arbiter, pool, threads))
+            }
+            #[cfg(not(windows))]
+            Backend::D3d11va => Err(MediaError::unsupported("D3D11VA is Windows only")),
         };
         match r {
             Ok(d) => return Ok((d, skipped)),
@@ -375,6 +448,34 @@ pub(crate) fn open_lazily<'i>(
         spec.info.codec,
         skipped.join("; ")
     )))
+}
+
+/// A D3D11VA decoder holding a hardware permit for its codec; without a
+/// permit, or when the GPU or FFmpeg cannot decode the stream, the next
+/// (software) backend opens instead.
+#[cfg(windows)]
+fn open_d3d11(
+    spec: &Stream<'_>,
+    input: &Input,
+    purpose: DecodePurpose,
+    arbiter: &dyn HardwareArbiter,
+    pool: &FramePool,
+    threads: i32,
+) -> Result<Decoder> {
+    let codec = match spec.info.codec.as_str() {
+        "h264" => HwCodec::H264,
+        "hevc" => HwCodec::Hevc,
+        "av1" => HwCodec::Av1,
+        _ => HwCodec::Other,
+    };
+    let permit = arbiter.try_acquire(codec).ok_or_else(|| {
+        MediaError::unsupported(format!("no hardware {codec:?} session available"))
+    })?;
+    let dec = FfDecoder::new_d3d11va(input, spec.stream, pool.clone(), threads, purpose)?;
+    Ok(Decoder::D3d11 {
+        dec,
+        permit: Some(permit),
+    })
 }
 
 #[cfg(target_os = "macos")]

@@ -4,6 +4,8 @@
 
 pub mod alpha;
 pub mod decoder;
+#[cfg(windows)]
+pub mod hw;
 mod sps;
 
 use crate::error::{MediaError, Result};

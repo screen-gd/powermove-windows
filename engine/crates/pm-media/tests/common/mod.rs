@@ -308,7 +308,9 @@ fn reference_for(src: &MediaSource, run: &BackendRun) -> Option<(String, usize, 
                 "libvpx"
             },
         ]),
-        Backend::Ffmpeg => {}
+        // H.264, HEVC, VP9 and AV1 decoding is exact: D3D11VA frames match
+        // FFmpeg's software decode.
+        Backend::Ffmpeg | Backend::D3d11va => {}
     }
     if run.copied_frames > 0 && run.backend == Backend::Ffmpeg && run.name.contains("converted") {
         return None;
@@ -334,6 +336,8 @@ fn reference_for(src: &MediaSource, run: &BackendRun) -> Option<(String, usize, 
     ))
 }
 
+// Off macOS every frame is in pool memory.
+#[cfg_attr(not(target_os = "macos"), allow(irrefutable_let_patterns))]
 pub fn run_file(path: &Path, only: Option<&[Backend]>, purpose: DecodePurpose) -> FileRun {
     let name = path.file_name().unwrap().to_string_lossy().to_string();
     let source = MediaSource::open(path).unwrap_or_else(|e| panic!("{name}: open: {e}"));
@@ -411,13 +415,13 @@ pub fn run_file(path: &Path, only: Option<&[Backend]>, purpose: DecodePurpose) -
             if f.copied() {
                 copied += 1;
             }
-            match &f.pixels {
-                Pixels::CoreVideo(_) => {}
-                Pixels::Pool(p) => assert!(
+            // CoreVideo buffers (macOS) have no pool planes to check.
+            if let Pixels::Pool(p) = &f.pixels {
+                assert!(
                     p.planes
                         .iter()
                         .all(|pl| pl.ptr() as usize == pl.decoder_ptr)
-                ),
+                );
             }
             seq_md5.push(f.md5_hex().unwrap());
             norm.push(norm_hash(f));

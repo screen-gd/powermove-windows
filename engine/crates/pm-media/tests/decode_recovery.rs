@@ -2,6 +2,7 @@
 //! and wake) does not take the clip down with it: the next frame decodes,
 //! through a new session, and a stream with a software decoder falls back
 //! to it when hardware stays unavailable.
+#![cfg(any(target_os = "macos", windows))]
 
 mod common;
 
@@ -10,9 +11,23 @@ use pm_media::decode::Backend;
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::vt::DecodePurpose;
 
+/// The platform's hardware backend.
+#[cfg(target_os = "macos")]
+const HARDWARE: Backend = Backend::VideoToolbox;
+#[cfg(windows)]
+const HARDWARE: Backend = Backend::D3d11va;
+
+/// Clips the platform decodes in hardware. D3D11VA has no ProRes, and GPUs
+/// commonly decode HEVC only from 144x144 up (the HEVC fixture is 160x90,
+/// so it decodes in software there).
+#[cfg(target_os = "macos")]
+const HARDWARE_CLIPS: &[&str] = &["h264-aac.mp4", "hevc.mp4", "prores422.mov"];
+#[cfg(windows)]
+const HARDWARE_CLIPS: &[&str] = &["h264-aac.mp4"];
+
 #[test]
 fn an_invalidated_hardware_session_is_replaced() {
-    for file in ["h264-aac.mp4", "hevc.mp4", "prores422.mov"] {
+    for &file in HARDWARE_CLIPS {
         let source = MediaSource::open(&fixtures_dir().join(file)).unwrap();
         let frames = source.index.frames.len();
         for purpose in [DecodePurpose::Display, DecodePurpose::Export] {
@@ -29,7 +44,7 @@ fn an_invalidated_hardware_session_is_replaced() {
                     .to_vec()
             };
             let mut session = service.session(&source, 2, purpose).unwrap();
-            assert_eq!(session.info().backend, Backend::VideoToolbox, "{file}");
+            assert_eq!(session.info().backend, HARDWARE, "{file}");
             session.frame(0).unwrap();
             assert!(session.invalidate_hardware());
             // The very next frame, and the session after it goes back to
@@ -69,11 +84,11 @@ fn a_replacement_takes_the_failed_sessions_hardware() {
         std::sync::Arc::new(pm_media::decode::arbiter::LocalArbiter::new(1, &[])),
     );
     let mut session = service.session(&source, 1, DecodePurpose::Display).unwrap();
-    assert_eq!(session.info().backend, Backend::VideoToolbox);
+    assert_eq!(session.info().backend, HARDWARE);
     session.frame(0).unwrap();
     assert!(session.invalidate_hardware());
     session.frame(frames / 2).unwrap();
-    assert_eq!(session.info().backend, Backend::VideoToolbox);
+    assert_eq!(session.info().backend, HARDWARE);
 }
 
 /// A recovery that cannot open any decoder is not tried again on every

@@ -222,7 +222,7 @@ fn main() {
          #include <libavutil/frame.h>\n#include <libavutil/dict.h>\n#include <libavutil/opt.h>\n\
          #include <libavutil/mastering_display_metadata.h>\n#include <libavutil/display.h>\n\
          #include <libavutil/channel_layout.h>\n#include <libavutil/samplefmt.h>\n#include <libavutil/error.h>\n\
-         #include <libavutil/log.h>\n#include <libavutil/timecode.h>\n#include <libswscale/swscale.h>\n",
+         #include <libavutil/log.h>\n#include <libavutil/timecode.h>\n#include <libavutil/hwcontext.h>\n#include <libswscale/swscale.h>\n",
         &[&ff_inc],
         &[
             "av_.*",
