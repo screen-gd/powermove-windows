@@ -1511,7 +1511,7 @@ pub struct MediaCache {
     /// Converted video frames no longer in the keyed cache. Their reads
     /// are submitted, so their storage can be overwritten on this queue.
     free_frames: Vec<Target>,
-    importer: Option<DecodeImporter>,
+    importer: Importer,
     images: BTreeMap<ImageKey, Target>,
     image_seen: BTreeMap<ImageKey, u64>,
     image_budget: u64,
@@ -1582,6 +1582,46 @@ const EXACT_STILL_WAIT: std::time::Duration = std::time::Duration::from_millis(5
 /// value it was armed at (a seek, a new revision, its viewer closing).
 pub type Interrupt = (Arc<std::sync::atomic::AtomicU64>, u64);
 
+/// The decoded-frame importer, built lazily. Its two compute pipelines used
+/// to compile serially inside `Renderer::new` (a DXC pass per pipeline on
+/// DX12); a warm thread starts construction at cache creation and `get`
+/// waits only when a frame needs the importer first.
+struct Importer {
+    device: wgpu::Device,
+    inner: std::sync::Arc<std::sync::OnceLock<Option<DecodeImporter>>>,
+}
+
+impl Importer {
+    fn new(device: &wgpu::Device) -> Self {
+        let inner = std::sync::Arc::new(std::sync::OnceLock::new());
+        {
+            let inner = inner.clone();
+            let device = device.clone();
+            let _ = std::thread::Builder::new()
+                .name("pm-import-warm".into())
+                .spawn(move || {
+                    inner.get_or_init(|| DecodeImporter::new(&device).ok());
+                });
+        }
+        Self {
+            device: device.clone(),
+            inner,
+        }
+    }
+
+    fn get(&self) -> Result<&DecodeImporter, MediaFailure> {
+        self.inner
+            .get_or_init(|| DecodeImporter::new(&self.device).ok())
+            .as_ref()
+            .ok_or_else(|| MediaFailure::Failed("the device cannot import decoded frames".into()))
+    }
+
+    /// The importer once built; `None` while the warm thread still compiles.
+    fn ready(&self) -> Option<&DecodeImporter> {
+        self.inner.get().and_then(Option::as_ref)
+    }
+}
+
 impl MediaCache {
     pub fn new(device: &wgpu::Device) -> MediaCache {
         // Every renderer starts with a small frame cache (export jobs and
@@ -1612,7 +1652,7 @@ impl MediaCache {
             still_pending: false,
             interrupt: None,
             free_frames: Vec::new(),
-            importer: DecodeImporter::new(device).ok(),
+            importer: Importer::new(device),
             images: BTreeMap::new(),
             image_seen: BTreeMap::new(),
             image_budget: 48 << 20,
@@ -1642,9 +1682,7 @@ impl MediaCache {
     }
 
     fn importer(&self) -> Result<&DecodeImporter, MediaFailure> {
-        self.importer
-            .as_ref()
-            .ok_or_else(|| MediaFailure::Failed("the device cannot import decoded frames".into()))
+        self.importer.get()
     }
 
     /// The working texture of a still, read with the asset's Interpret
@@ -2420,9 +2458,7 @@ impl MediaCache {
             } else {
                 None
             };
-        let importer = self.importer.as_ref().ok_or_else(|| {
-            MediaFailure::Failed("the device cannot import decoded frames".into())
-        })?;
+        let importer = self.importer()?;
         let import = |f: &pm_media::frame::DecodedFrame| {
             importer
                 .import(f)
@@ -3024,7 +3060,7 @@ impl MediaCache {
         self.service.pool().trim(0);
         // The importer's reusable normalization textures go too (about
         // 150 MB for UHD); playing again allocates them on its first frame.
-        if let Some(importer) = &self.importer {
+        if let Some(importer) = self.importer.ready() {
             importer.release_free();
         }
         self.recount();
@@ -3059,7 +3095,7 @@ impl MediaCache {
     /// and under critical memory pressure this frame's too (nothing is being
     /// drawn now; the submitted commands own what they read).
     pub fn flush(&mut self) {
-        if let Some(i) = &self.importer {
+        if let Some(i) = self.importer.ready() {
             i.flush_cache();
         }
         let epoch = self.frame_epoch;

@@ -1604,19 +1604,19 @@ impl Exec<'_> {
             let offset = (i as u64 * UNIFORM_STRIDE) as u32;
             match (&binds[i], r.solid) {
                 (_, Some(_)) => {
-                    pass.set_pipeline(&self.pipelines.id_solid);
+                    pass.set_pipeline(self.pipelines.id_solid.get());
                     pass.set_bind_group(0, &quad_bind, &[offset]);
                     pass.draw(0..4, 0..1);
                 }
                 ((Some(tex), Some(depth)), None) => {
-                    pass.set_pipeline(&self.pipelines.id_3d);
+                    pass.set_pipeline(self.pipelines.id_3d.get());
                     pass.set_bind_group(0, &quad_bind, &[offset]);
                     pass.set_bind_group(1, tex, &[]);
                     pass.set_bind_group(2, depth, &[]);
                     pass.draw(0..4, 0..1);
                 }
                 ((Some(tex), None), None) => {
-                    pass.set_pipeline(&self.pipelines.id_draw);
+                    pass.set_pipeline(self.pipelines.id_draw.get());
                     pass.set_bind_group(0, &quad_bind, &[offset]);
                     pass.set_bind_group(1, tex, &[]);
                     pass.draw(0..4, 0..1);
