@@ -324,7 +324,11 @@ fn sources_past_the_preparation_cap_still_open_together() {
     let layers = (0..n)
         .map(|i| {
             let path = dir.join(format!("clip{i}.mp4"));
+            // Distinct paths to one file (Windows symlinks need a privilege).
+            #[cfg(unix)]
             std::os::unix::fs::symlink(&fixture, &path).unwrap();
+            #[cfg(windows)]
+            std::fs::copy(&fixture, &path).unwrap();
             assets.paths.insert(format!("clip{i}"), path);
             doc::layer(
                 &format!("v{i}"),

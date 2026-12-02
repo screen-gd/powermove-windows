@@ -79,6 +79,17 @@ fn apple_aac_priming() {
         .success();
     assert!(ok, "ffmpeg could not write a WAV");
     let m4a = dir.path().join("afconvert.m4a");
+    if !cfg!(target_os = "macos") {
+        // No AudioToolbox off macOS: the same layout from FFmpeg's encoder,
+        // with no edit list and its 1024-sample priming in iTunSMPB.
+        itunsmpb_m4a(&wav, &m4a);
+        let pr = audio_priming_full(&m4a);
+        assert_eq!(
+            (pr.samples, pr.source, pr.padding),
+            (1024, PrimingSource::ITunSmpb, Some(956))
+        );
+        return;
+    }
     let ok = Command::new("afconvert")
         .args(["-f", "m4af", "-d", "aac"])
         .arg(&wav)
@@ -97,6 +108,83 @@ fn apple_aac_priming() {
         .unwrap();
     assert_eq!((pr.samples, pr.source), (2112, PrimingSource::ITunSmpb));
     assert!(pr.padding.is_some());
+}
+
+/// The first audio stream's priming, padding included.
+fn audio_priming_full(path: &Path) -> pm_media::probe::timing::Priming {
+    probe(path)
+        .unwrap()
+        .probe
+        .streams
+        .iter()
+        .find_map(|s| s.audio.as_ref())
+        .expect("an audio stream")
+        .priming
+        .expect("priming")
+}
+
+/// An M4A laid out as `afconvert` writes one: AAC (FFmpeg's encoder here)
+/// with no edit list, and the gapless facts in `moov/udta/meta/ilst`'s
+/// iTunes `----:com.apple.iTunes:iTunSMPB` item. `wav` is one second at
+/// 44.1 kHz: 1024 priming samples, 45 frames of 1024, 956 padding.
+fn itunsmpb_m4a(wav: &Path, m4a: &Path) {
+    let ok = Command::new(ffmpeg_bin())
+        .args(["-v", "error", "-y", "-i"])
+        .arg(wav)
+        .args(["-c:a", "aac", "-b:a", "128k", "-use_editlist", "0"])
+        .arg(m4a)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "ffmpeg could not write an M4A");
+    let bx = |ty: &[u8; 4], body: &[u8]| {
+        let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(ty);
+        v.extend_from_slice(body);
+        v
+    };
+    let mut data = vec![0, 0, 0, 1, 0, 0, 0, 0];
+    data.extend_from_slice(b" 00000000 00000400 000003BC 000000000000AC44");
+    let mut mean = vec![0u8; 4];
+    mean.extend_from_slice(b"com.apple.iTunes");
+    let mut name = vec![0u8; 4];
+    name.extend_from_slice(b"iTunSMPB");
+    let item = bx(
+        b"----",
+        &[bx(b"mean", &mean), bx(b"name", &name), bx(b"data", &data)].concat(),
+    );
+    let mut file = std::fs::read(m4a).unwrap();
+    // The boxes from `moov` down to `ilst` (FFmpeg writes `moov` last, so
+    // growing it moves no sample data) each grow by the item.
+    let size_at = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let find = |b: &[u8], from: usize, to: usize, ty: &[u8; 4]| {
+        let mut at = from;
+        while at + 8 <= to {
+            if &b[at + 4..at + 8] == ty {
+                return at;
+            }
+            at += size_at(b, at);
+        }
+        panic!("no {} box", String::from_utf8_lossy(ty));
+    };
+    let moov = find(&file, 0, file.len(), b"moov");
+    assert_eq!(moov + size_at(&file, moov), file.len(), "moov is last");
+    let mut path = vec![moov];
+    let mut parent = moov;
+    // `meta` is a full box: its children follow its version and flags.
+    for (ty, children_at) in [(b"udta", 8), (b"meta", 8), (b"ilst", 12)] {
+        let child = find(&file, parent + children_at, parent + size_at(&file, parent), ty);
+        path.push(child);
+        parent = child;
+    }
+    let ilst = parent;
+    let end = ilst + size_at(&file, ilst);
+    file.splice(end..end, item.iter().copied());
+    for at in path {
+        let grown = (size_at(&file, at) + item.len()) as u32;
+        file[at..at + 4].copy_from_slice(&grown.to_be_bytes());
+    }
+    std::fs::write(m4a, file).unwrap();
 }
 
 #[test]
@@ -175,7 +263,30 @@ fn apple_log_and_apple_log_2_read_from_the_logs_atom() {
     }
 }
 
-/// A 10-bit HEVC MOV written by VideoToolbox with these H.273 tags (None:
+/// The hardware 10-bit HEVC encoder: VideoToolbox on macOS; on Windows,
+/// Media Foundation's (the GPU's, `hw_encoding`), as the LGPL FFmpeg build
+/// has no software HEVC encoder.
+const HEVC10_ENCODER: &[&str] = if cfg!(target_os = "macos") {
+    &["-c:v", "hevc_videotoolbox"]
+} else {
+    &["-c:v", "hevc_mf", "-hw_encoding", "1"]
+};
+
+/// Whether [`HEVC10_ENCODER`] opens here (a Windows machine may have no
+/// hardware HEVC encoder).
+fn hevc10_encodes(dir: &Path) -> bool {
+    Command::new(ffmpeg_bin())
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+        .args(["-i", "testsrc2=size=160x90:rate=30:duration=0.1"])
+        .args(["-vf", "format=p010le"])
+        .args(HEVC10_ENCODER)
+        .args(["-profile:v", "main10"])
+        .arg(dir.join("encoder-check.mov"))
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// A 10-bit HEVC MOV written by a hardware encoder with these H.273 tags (None:
 /// untagged), then `bsf` (an `hevc_metadata` rewrite of the bitstream's VUI)
 /// over a stream copy that keeps the tags in the `colr` atom.
 fn hevc10(
@@ -196,9 +307,8 @@ fn hevc10(
     };
     let out = cmd
         .args(["-vf", &filter])
+        .args(HEVC10_ENCODER)
         .args([
-            "-c:v",
-            "hevc_videotoolbox",
             "-profile:v",
             "main10",
             "-tag:v",
@@ -244,6 +354,13 @@ fn hdr_clips_read_as_hdr_from_their_tags() {
     use pm_media::interpret::{Interpretation, Origin, resolve_video};
     use pm_protocol::color::Transfer;
     let dir = tmp_dir();
+    // Media Foundation's HEVC encoder is the GPU's; without one, Windows
+    // cannot write these clips (the LGPL FFmpeg has no software HEVC
+    // encoder). VideoToolbox always encodes HEVC on macOS.
+    if !cfg!(target_os = "macos") && !hevc10_encodes(dir.path()) {
+        eprintln!("no hardware HEVC encoder: HDR clips not covered");
+        return;
+    }
     let read = |path: &Path, interp: &Interpretation| {
         let video = probe(path).unwrap().probe.video.unwrap();
         (video.color.tagged.clone(), resolve_video(&video, interp))

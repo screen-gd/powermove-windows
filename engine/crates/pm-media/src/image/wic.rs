@@ -1,17 +1,16 @@
 //! WIC (Windows Imaging Component): the Windows counterpart of `imageio.rs`,
-//! with the same functions. HEIF/HEIC (through the system's HEIF extension),
-//! TGA, palette, YCbCr and CMYK TIFFs, previews, and any other format Windows
-//! reads; animation frames (GIF, APNG, animated WebP) come composited from
-//! the `image` crate.
+//! with the same functions. WIC reads palette, YCbCr and CMYK TIFFs,
+//! previews, and any other format Windows reads; animation frames (GIF,
+//! APNG, animated WebP) come composited from the `image` crate. HEIF
+//! (`heif.rs`, FFmpeg's HEVC decoder; WIC for other HEIF codecs), TGA
+//! (`tga.rs`), Photoshop documents (`psd.rs`) and gain-map stills
+//! (`gain_map.rs`) have their own readers behind these functions.
 //!
 //! As on macOS, RGB and gray images keep their stored samples (no color
 //! matching) at 8, 16, or 32-bit, and images in other color models are
 //! converted through their profile, relative colorimetric, into extended
 //! linear sRGB in half float (`IccClass::ConvertedToSrgb`) by Little CMS
-//! (ColorSync's role); CMYK without a profile is device CMYK. Gain maps and
-//! PQ/HLG stills are not read: WIC has no gain-map API, so those stills
-//! decode as their SDR base.
-
+//! (ColorSync's role); CMYK without a profile is device CMYK.
 use super::{
     Animation, ImageBackend, ImageColor, ImageFormat, Rgba, StillImage, icc, orient, pool_rgba,
 };
@@ -189,6 +188,18 @@ fn copy_pixels(
 /// The pixel size an image is drawn at (after its orientation), read from
 /// its header without decoding it.
 pub fn pixel_size(path: &Path) -> Result<(u32, u32)> {
+    match not_wic(path)? {
+        Some(ImageFormat::Heif) => {
+            if let Ok(size) = super::heif::pixel_size(path) {
+                return Ok(size);
+            }
+        }
+        Some(format) => {
+            let s = read_still(path, &FramePool::new(0), format, false)?;
+            return Ok((s.frame.format.width as u32, s.frame.format.height as u32));
+        }
+        None => {}
+    }
     let factory = factory()?;
     let frame = first_frame(&factory, path)?;
     let (mut w, mut h) = (0, 0);
@@ -208,6 +219,11 @@ fn first_frame(factory: &IWICImagingFactory, path: &Path) -> Result<IWICBitmapFr
 /// The bytes a whole decode of the image at `path` holds at most, from its
 /// header (pixel size and bits per sample), without decoding it.
 pub fn decoded_bytes_estimate(path: &Path) -> Result<usize> {
+    if not_wic(path)?.is_some() {
+        // At most 16 bits per sample (32 for a float PSD, a rare case).
+        let (w, h) = pixel_size(path)?;
+        return Ok(w as usize * h as usize * 4 * 2);
+    }
     let factory = factory()?;
     let frame = first_frame(&factory, path)?;
     let (mut w, mut h) = (0, 0);
@@ -340,29 +356,126 @@ pub fn read_frame(
             oriented: true,
         });
     }
+    if index == 0 && matches!(format, ImageFormat::Heif | ImageFormat::Tga | ImageFormat::Psd) {
+        return read_still(path, pool, format, false);
+    }
     read_frame_inner(path, index, pool, format, None)
 }
 
-/// [`read_frame`] of a still's first frame. Gain maps are not read on
-/// Windows, so `hdr` changes nothing.
+/// [`read_frame`] of a still's first frame, reading a gain-map still as
+/// HDR (`hdr`) or as its SDR base. HEIF, TGA and PSD have their own readers
+/// (WIC has no TGA or Photoshop codec, and reads HEIF only with the Store's
+/// extensions and without its profile or PQ/HLG codes); a JPEG or AVIF with
+/// a gain map is read as HDR by [`super::gain_map`].
 pub fn read_still(
     path: &Path,
     pool: &FramePool,
     format: ImageFormat,
-    _hdr: bool,
+    hdr: bool,
 ) -> Result<StillImage> {
-    read_frame_inner(path, 0, pool, format, None)
+    match format {
+        ImageFormat::Tga => super::tga::read(path, pool),
+        ImageFormat::Psd => super::psd::read(path, pool),
+        // HEIF items in codecs other than HEVC are left to WIC, when its
+        // extensions are installed.
+        ImageFormat::Heif => super::heif::read(path, pool, hdr).or_else(|e| {
+            read_frame_inner(path, 0, pool, format, None).map_err(|_| e)
+        }),
+        ImageFormat::Jpeg | ImageFormat::Avif if hdr && super::gain_map::has(path, format)? => {
+            super::gain_map::read(path, pool, format)
+        }
+        _ => read_frame_inner(path, 0, pool, format, None),
+    }
 }
 
-/// Whether the still carries a gain map: never on Windows (WIC reads none).
-pub fn has_gain_map(_path: &Path) -> Result<bool> {
-    Ok(false)
+/// Whether the still carries a gain map (ISO 21496-1, Adobe's or Apple's)
+/// that [`read_still`] applies.
+pub fn has_gain_map(path: &Path) -> Result<bool> {
+    super::gain_map::has(path, own_format(path)?.unwrap_or(ImageFormat::Other))
+}
+
+/// The format of a still with its own reader here (HEIF, TGA, PSD), from
+/// its first bytes.
+fn own_format(path: &Path) -> Result<Option<ImageFormat>> {
+    let mut head = [0u8; 512];
+    let n = {
+        use std::io::Read;
+        std::fs::File::open(path)?.read(&mut head)?
+    };
+    let format = super::sniff(&head[..n]);
+    Ok(matches!(
+        format,
+        ImageFormat::Heif | ImageFormat::Tga | ImageFormat::Psd | ImageFormat::Jpeg | ImageFormat::Avif
+    )
+    .then_some(format))
+}
+
+/// Whether WIC is not this file's reader: HEIF, TGA and PSD.
+fn not_wic(path: &Path) -> Result<Option<ImageFormat>> {
+    Ok(own_format(path)?.filter(|f| matches!(f, ImageFormat::Heif | ImageFormat::Tga | ImageFormat::Psd)))
 }
 
 /// Decode a viewer-sized image without allocating the native-resolution
 /// bitmap. Exact frames continue to use the original native-depth reader.
+/// Stills with their own reader (HEIF, TGA, PSD) are decoded whole and
+/// reduced.
 pub fn read_preview(path: &Path, pool: &FramePool, max_edge: u32) -> Result<StillImage> {
+    if let Some(format) = not_wic(path)? {
+        let still = read_still(path, pool, format, false)?;
+        return reduce(still, pool, max_edge.max(1));
+    }
     read_frame_inner(path, 0, pool, ImageFormat::Other, Some(max_edge.max(1)))
+}
+
+/// A packed still reduced so its longest side is at most `edge`, by
+/// averaging the source pixels each output pixel covers.
+fn reduce(still: StillImage, pool: &FramePool, edge: u32) -> Result<StillImage> {
+    let f = &still.frame;
+    let (w, h) = (f.format.width, f.format.height);
+    let scale = (f64::from(edge) / w.max(h).max(1) as f64).min(1.0);
+    if scale >= 1.0 || f.format.layout != crate::frame::Layout::Rgba {
+        return Ok(still);
+    }
+    let (ow, oh) = (
+        ((w as f64 * scale).round() as usize).max(1),
+        ((h as f64 * scale).round() as usize).max(1),
+    );
+    let src = rgba_unit(f)?;
+    let mut out = vec![0f32; ow * oh * 4];
+    for oy in 0..oh {
+        let (y0, y1) = (oy * h / oh, ((oy + 1) * h / oh).max(oy * h / oh + 1));
+        for ox in 0..ow {
+            let (x0, x1) = (ox * w / ow, ((ox + 1) * w / ow).max(ox * w / ow + 1));
+            let mut sum = [0f32; 4];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    for c in 0..4 {
+                        sum[c] += src[(y * w + x) * 4 + c];
+                    }
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as f32;
+            for c in 0..4 {
+                out[(oy * ow + ox) * 4 + c] = sum[c] / n;
+            }
+        }
+    }
+    let premultiplied = f.format.rgba_premultiplied;
+    let label = format!("{} preview", f.format.label);
+    let frame = if still.float {
+        pool_rgba(pool, ow, oh, Rgba::F32(&out), premultiplied, 32, label)?
+    } else if still.bit_depth > 8 {
+        let v: Vec<u16> = out.iter().map(|&v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16).collect();
+        pool_rgba(pool, ow, oh, Rgba::U16(&v), premultiplied, 16, label)?
+    } else {
+        let v: Vec<u8> = out.iter().map(|&v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect();
+        pool_rgba(pool, ow, oh, Rgba::U8(&v), premultiplied, 8, label)?
+    };
+    Ok(StillImage {
+        frame,
+        bit_depth: if still.float { 32 } else { still.bit_depth.min(16) },
+        ..still
+    })
 }
 
 fn read_frame_inner(
@@ -543,7 +656,7 @@ enum Unpacked {
     F32(Vec<f32>),
 }
 
-fn u16_samples(bytes: &[u8]) -> Vec<u16> {
+pub(super) fn u16_samples(bytes: &[u8]) -> Vec<u16> {
     bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
 }
 
@@ -559,7 +672,7 @@ fn alpha_codes(factory: &IWICImagingFactory, source: &IWICBitmapSource) -> Resul
 
 /// Device CMYK ink amounts (8 or 16-bit, little-endian) to 16-bit RGBA:
 /// (1 − C)(1 − K) per channel, as macOS's device CMYK reading.
-fn device_cmyk(bytes: &[u8], wide: bool) -> Vec<u16> {
+pub(super) fn device_cmyk(bytes: &[u8], wide: bool) -> Vec<u16> {
     let samples: Vec<f64> = if wide {
         u16_samples(bytes).into_iter().map(|v| f64::from(v) / 65535.0).collect()
     } else {
@@ -576,7 +689,7 @@ fn device_cmyk(bytes: &[u8], wide: bool) -> Vec<u16> {
 }
 
 /// Extended linear sRGB (Rec.709 primaries, D65, linear), unclipped.
-fn linear_srgb() -> Result<lcms2::Profile> {
+pub(super) fn linear_srgb() -> Result<lcms2::Profile> {
     let white = lcms2::CIExyY { x: 0.3127, y: 0.3290, Y: 1.0 };
     let primaries = lcms2::CIExyYTRIPLE {
         Red: lcms2::CIExyY { x: 0.64, y: 0.33, Y: 1.0 },
@@ -588,14 +701,14 @@ fn linear_srgb() -> Result<lcms2::Profile> {
         .map_err(|e| MediaError::Image(format!("linear sRGB profile: {e}")))
 }
 
-fn icc(profile: &[u8]) -> Result<lcms2::Profile> {
+pub(super) fn icc(profile: &[u8]) -> Result<lcms2::Profile> {
     lcms2::Profile::new_icc(profile)
         .map_err(|e| MediaError::Image(format!("Little CMS cannot use this ICC profile: {e}")))
 }
 
 /// CMYK samples through their profile, relative colorimetric, into opaque
 /// linear sRGB float RGBA.
-fn cmyk_to_linear_srgb(profile: &[u8], bytes: &[u8], wide: bool) -> Result<Vec<f32>> {
+pub(super) fn cmyk_to_linear_srgb(profile: &[u8], bytes: &[u8], wide: bool) -> Result<Vec<f32>> {
     let src = icc(profile)?;
     let dst = linear_srgb()?;
     let cmyk: Vec<[f64; 4]> = if wide {

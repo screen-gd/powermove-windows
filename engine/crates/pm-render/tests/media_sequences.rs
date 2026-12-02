@@ -813,12 +813,22 @@ fn a_conformed_sequence_and_its_proxy_show_the_same_file() {
 /// in frames that draw cards; any other render fails naming the file.
 #[test]
 fn an_unreadable_or_resized_sequence_frame_shows_its_card() {
-    use std::os::unix::fs::PermissionsExt;
     let sequence = coded_sequence();
     let file = |n: u32| sequence.frames.join(format!("shot.{n:04}.png"));
     let bytes = std::fs::read(file(2)).unwrap();
     std::fs::write(file(2), &bytes[..bytes.len() / 2]).unwrap();
-    std::fs::set_permissions(file(3), std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Not permitted: no read permission on Unix; on Windows, held open
+    // with no sharing, so every other open fails.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file(3), std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    #[cfg(windows)]
+    let locked = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(file(3)).unwrap()
+    };
     std::fs::remove_file(file(4)).unwrap();
     // Frame 5 rendered again at another size.
     {
@@ -907,7 +917,13 @@ fn an_unreadable_or_resized_sequence_frame_shows_its_card() {
             "{t}: {failures:?}"
         );
     }
-    std::fs::set_permissions(file(3), std::fs::Permissions::from_mode(0o644)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file(3), std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(windows)]
+    drop(locked);
 }
 
 /// An uncompressed little-endian 16-bit RGBA TIFF whose alpha is

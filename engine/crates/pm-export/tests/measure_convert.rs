@@ -42,6 +42,28 @@ pub fn picture() -> Vec<f32> {
 }
 
 /// Processor time this process has used, user and system, in milliseconds.
+#[cfg(windows)]
+fn cpu_ms() -> f64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the current-process pseudo handle and four valid out pointers.
+    unsafe {
+        GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user);
+    }
+    // FILETIME counts 100 ns intervals.
+    let ms = |t: FILETIME| {
+        ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) as f64 / 1e4
+    };
+    ms(user) + ms(kernel)
+}
+
+/// Processor time this process has used, user and system, in milliseconds.
+#[cfg(unix)]
 fn cpu_ms() -> f64 {
     // SAFETY: `getrusage` fills the zeroed struct it is given.
     let usage = unsafe {

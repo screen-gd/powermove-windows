@@ -13,6 +13,25 @@ use pm_media::decode::service::{
 use pm_media::vt::DecodePurpose;
 use std::sync::Arc;
 
+/// The hardware backend a test asks for by name: VideoToolbox on macOS,
+/// whose frames are CoreVideo buffers outside the pool. On Windows,
+/// D3D11VA when the GPU decodes the source, else FFmpeg; both put their
+/// frames in pool memory.
+fn hardware_backend(src: &MediaSource) -> Backend {
+    if cfg!(target_os = "macos") {
+        Backend::VideoToolbox
+    } else if pm_media::decode::backends(&src.info, &src.index).contains(&Backend::D3d11va) {
+        Backend::D3d11va
+    } else {
+        eprintln!("no D3D11VA decode of {}: FFmpeg stands in", src.path().display());
+        Backend::Ffmpeg
+    }
+}
+
+/// Whether the hardware backend's frames live outside the frame pool
+/// (VideoToolbox's CoreVideo buffers).
+const EXTERNAL_FRAMES: bool = cfg!(target_os = "macos");
+
 /// PM-604: the decoder keeps four software threads until a release build
 /// meets the memory bar with more (w83 P1-5).
 #[test]
@@ -276,15 +295,28 @@ fn hardware_limits_fall_back_or_use_the_software_decoder() {
     assert_eq!(s.info().backend, Backend::Ffmpeg);
     drop(s);
     // ProRes stays in VideoToolbox (decision 12), in its software decoder.
+    // Windows has no ProRes hardware decoder: FFmpeg decodes it.
     let prores = MediaSource::open(&fixtures_dir().join("prores422.mov")).unwrap();
     let mut s = svc.session(&prores, 1, DecodePurpose::Display).unwrap();
     let info = s.info();
-    assert_eq!(
-        (info.backend, info.hardware),
-        (Backend::VideoToolbox, false)
-    );
+    let prores_backend = if cfg!(target_os = "macos") {
+        Backend::VideoToolbox
+    } else {
+        Backend::Ffmpeg
+    };
+    assert_eq!((info.backend, info.hardware), (prores_backend, false));
     s.frame(3).unwrap();
-    // With a permit, hardware is used and the permit is held while the session lives.
+    // With a permit, hardware is used and the permit is held while the
+    // session lives: VideoToolbox's ProRes decoder, or D3D11VA's H.264.
+    let (source, codec) = if cfg!(target_os = "macos") {
+        (&prores, HwCodec::ProRes)
+    } else {
+        if hardware_backend(&h264) != Backend::D3d11va {
+            eprintln!("no D3D11VA H.264 decode: the permit half is skipped");
+            return;
+        }
+        (&h264, HwCodec::H264)
+    };
     let one = Arc::new(LocalArbiter::new(1, &[]));
     let svc = DecodeService::with_arbiter(
         ServiceConfig {
@@ -293,12 +325,12 @@ fn hardware_limits_fall_back_or_use_the_software_decoder() {
         },
         one.clone(),
     );
-    let s = svc.session(&prores, 1, DecodePurpose::Display).unwrap();
+    let s = svc.session(source, 1, DecodePurpose::Display).unwrap();
     assert!(s.info().hardware);
-    assert_eq!(one.in_use().get(&HwCodec::ProRes), Some(&1));
+    assert_eq!(one.in_use().get(&codec), Some(&1));
     drop(s);
     assert_eq!(
-        one.in_use().get(&HwCodec::ProRes),
+        one.in_use().get(&codec),
         None,
         "the permit returns with the session"
     );
@@ -314,20 +346,28 @@ fn lease_report_counts_every_frame_once() {
         cache_bytes: 256 << 20,
         ..Default::default()
     });
+    let hw = hardware_backend(&src);
     {
         let mut vt = svc
-            .session_with(&src, 1, DecodePurpose::Display, Some(Backend::VideoToolbox))
+            .session_with(&src, 1, DecodePurpose::Display, Some(hw))
             .unwrap();
-        assert_eq!(vt.info().backend, Backend::VideoToolbox);
+        assert_eq!(vt.info().backend, hw);
         for n in 0..5 {
             vt.frame(n).unwrap();
         }
     }
     let u = svc.usage();
-    assert!(u.frame_cache > 0 && u.cache.pool_bytes == 0, "{u:?}");
-    // The idle session's window shares its frames with the cache.
-    assert_eq!(u.pool.external_bytes, u.frame_cache, "{u:?}");
-    assert_eq!(u.decoders, u.pool.bytes);
+    if EXTERNAL_FRAMES {
+        assert!(u.frame_cache > 0 && u.cache.pool_bytes == 0, "{u:?}");
+        // The idle session's window shares its frames with the cache.
+        assert_eq!(u.pool.external_bytes, u.frame_cache, "{u:?}");
+        assert_eq!(u.decoders, u.pool.bytes);
+    } else {
+        // D3D11VA copies its frames into the pool.
+        assert!(u.frame_cache > 0 && u.cache.pool_bytes == u.frame_cache, "{u:?}");
+        assert_eq!(u.pool.external_bytes, 0, "{u:?}");
+        assert_eq!(u.decoders, u.pool.bytes - u.cache.pool_bytes, "{u:?}");
+    }
     let held = {
         let mut ff = svc
             .session_with(&src, 2, DecodePurpose::Display, Some(Backend::Ffmpeg))
@@ -341,7 +381,8 @@ fn lease_report_counts_every_frame_once() {
     };
     let u = svc.usage();
     assert!(
-        u.cache.pool_bytes > 0 && u.cache.pool_bytes < u.frame_cache,
+        u.cache.pool_bytes > 0
+            && (u.cache.pool_bytes < u.frame_cache || !EXTERNAL_FRAMES && u.cache.pool_bytes == u.frame_cache),
         "{u:?}"
     );
     assert_eq!(u.decoders, u.pool.bytes - u.cache.pool_bytes);
@@ -378,11 +419,19 @@ fn session_windows_count_and_shrink_under_the_lease() {
         cache_bytes: 0,
         ..Default::default()
     });
+    let hw = hardware_backend(&src);
+    // FFmpeg's software decoder keeps its references in pool slots, so a
+    // two-frame share closes its session: the hardware decoders keep them
+    // in their own memory.
+    if hw == Backend::Ffmpeg {
+        eprintln!("no hardware decoder: session windows under a lease not covered");
+        return;
+    }
     let one = {
         let mut vt = svc
-            .session_with(&src, 1, DecodePurpose::Display, Some(Backend::VideoToolbox))
+            .session_with(&src, 1, DecodePurpose::Display, Some(hw))
             .unwrap();
-        assert_eq!(vt.info().backend, Backend::VideoToolbox);
+        assert_eq!(vt.info().backend, hw);
         for n in 0..5 {
             vt.frame(n).unwrap();
         }
@@ -391,7 +440,13 @@ fn session_windows_count_and_shrink_under_the_lease() {
     // The cache holds nothing; the idle session's window holds the frames.
     let u = svc.usage();
     assert_eq!((u.frame_cache, u.sessions), (0, 1), "{u:?}");
-    assert!(u.pool.external_bytes >= 5 * one, "{u:?}");
+    // VideoToolbox's frames are outside the pool; D3D11VA's in it.
+    let windowed = if EXTERNAL_FRAMES {
+        u.pool.external_bytes
+    } else {
+        u.pool.bytes
+    };
+    assert!(windowed >= 5 * one, "{u:?}");
     assert_eq!(u.decoders, u.pool.bytes + u.pool.external_bytes, "{u:?}");
     // A share of two frames: the idle window empties, the session stays.
     let share = 2 * one;
@@ -399,12 +454,18 @@ fn session_windows_count_and_shrink_under_the_lease() {
         frame_cache: 0,
         decoders: share,
     });
-    assert_eq!((after.decoders, after.sessions), (0, 1), "{after:?}");
+    if EXTERNAL_FRAMES {
+        assert_eq!((after.decoders, after.sessions), (0, 1), "{after:?}");
+    } else {
+        // Pool frames leave free slots, which the share may keep.
+        assert_eq!((after.pool.live_bytes, after.sessions), (0, 1), "{after:?}");
+        assert!(after.decoders <= share, "{after:?}");
+    }
     // In use under that share, the window gives frames back as it decodes:
     // only the frame the caller holds counts.
     {
         let mut vt = svc
-            .session_with(&src, 1, DecodePurpose::Display, Some(Backend::VideoToolbox))
+            .session_with(&src, 1, DecodePurpose::Display, Some(hw))
             .unwrap();
         for n in 5..15 {
             let f = vt.frame(n).unwrap();
@@ -429,13 +490,18 @@ fn session_windows_count_and_shrink_under_the_lease() {
     svc.apply_lease(MediaLease::UNLIMITED);
     {
         let mut vt = svc
-            .session_with(&src, 1, DecodePurpose::Display, Some(Backend::VideoToolbox))
+            .session_with(&src, 1, DecodePurpose::Display, Some(hw))
             .unwrap();
         vt.frame(3).unwrap();
     }
     let u = svc.usage();
     assert_eq!(u.sessions, 1, "{u:?}");
-    assert!(u.frame_cache > 0 && u.pool.external_bytes > 0, "{u:?}");
+    let shared = if EXTERNAL_FRAMES {
+        u.pool.external_bytes
+    } else {
+        u.cache.pool_bytes
+    };
+    assert!(u.frame_cache > 0 && shared > 0, "{u:?}");
 }
 
 /// A decoder reference and a cached frame are both pool storage. Keeping a
@@ -714,11 +780,23 @@ fn a_one_frame_window_keeps_reorder_frames_in_the_cache() {
         assert_eq!(pts[n], want, "frame {n}");
         assert_eq!(pts[n], reference[n], "frame {n}");
     }
-    assert!(one.spilled > 0, "nothing spilled ({backend:?}, {one:?})");
     assert!(
         one.seeks <= roomy.seeks,
         "a one-frame window seeks more than a roomy one ({backend:?}): {one:?} vs {roomy:?}"
     );
+    // FFmpeg (software or D3D11VA) reorders inside the decoder and outputs
+    // in presentation order: no picture comes out ahead of its turn, so a
+    // one-frame window plays the clip on one run with or without a cache.
+    // VideoToolbox outputs in decode order, which is what spilling is for.
+    if backend != Backend::VideoToolbox {
+        assert_eq!(
+            (one.seeks, uncached.seeks, one.spilled),
+            (1, 1, 0),
+            "{backend:?}: {one:?} vs no cache {uncached:?}"
+        );
+        return;
+    }
+    assert!(one.spilled > 0, "nothing spilled ({backend:?}, {one:?})");
     assert!(
         one.seeks < uncached.seeks,
         "spilling saved no seek ({backend:?}): {one:?} vs no cache {uncached:?}"
@@ -728,30 +806,47 @@ fn a_one_frame_window_keeps_reorder_frames_in_the_cache() {
 /// VideoToolbox decodes from the index's samples: opening its sessions
 /// (a cut into a clip, a session after the last one closed) never opens and
 /// probes the file in FFmpeg as well. A software session still opens one.
+/// Off macOS, dav1d is the backend that decodes from the index's samples
+/// (D3D11VA is an FFmpeg hwaccel and reads through the demuxer).
 #[test]
 fn a_videotoolbox_session_opens_no_ffmpeg_demuxer() {
-    let src = MediaSource::open(&fixtures_dir().join("h264-aac.mp4")).unwrap();
+    let (file, backend) = if cfg!(target_os = "macos") {
+        ("h264-aac.mp4", Backend::VideoToolbox)
+    } else {
+        ("av1.mp4", Backend::Dav1d)
+    };
+    let src = MediaSource::open(&fixtures_dir().join(file)).unwrap();
     let svc = DecodeService::new(ServiceConfig {
         cache_bytes: 0,
         ..Default::default()
     });
     for instance in 1..=3 {
         let mut s = svc
-            .session_with(&src, instance, DecodePurpose::Display, Some(Backend::VideoToolbox))
+            .session_with(&src, instance, DecodePurpose::Display, Some(backend))
             .unwrap();
-        assert_eq!(s.info().backend, Backend::VideoToolbox);
+        assert_eq!(s.info().backend, backend);
         s.frame(3).unwrap();
     }
     svc.release(None, None);
     {
         let mut s = svc
-            .session_with(&src, 1, DecodePurpose::Display, Some(Backend::VideoToolbox))
+            .session_with(&src, 1, DecodePurpose::Display, Some(backend))
             .unwrap();
-        s.frame(40).unwrap();
+        s.frame(40.min(src.index.frames.len() - 1)).unwrap();
     }
-    assert_eq!(svc.input_opens(), 0, "VideoToolbox sessions need no demuxer");
+    assert_eq!(svc.input_opens(), 0, "{backend:?} sessions need no demuxer");
+    // FFmpeg decodes H.264, not AV1: off macOS the software session is on
+    // an H.264 source, whose first session takes the probe's demuxer.
+    let soft_src = if cfg!(target_os = "macos") {
+        src.clone()
+    } else {
+        let h264 = MediaSource::open(&fixtures_dir().join("h264-aac.mp4")).unwrap();
+        drop(svc.session_with(&h264, 8, DecodePurpose::Display, Some(Backend::Ffmpeg)).unwrap());
+        assert_eq!(svc.input_opens(), 0, "the probe's demuxer serves the first session");
+        h264
+    };
     let mut s = svc
-        .session_with(&src, 9, DecodePurpose::Display, Some(Backend::Ffmpeg))
+        .session_with(&soft_src, 9, DecodePurpose::Display, Some(Backend::Ffmpeg))
         .unwrap();
     assert_eq!(s.info().backend, Backend::Ffmpeg);
     let soft = s.frame(3).unwrap();

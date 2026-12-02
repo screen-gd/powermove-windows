@@ -32,43 +32,43 @@ fn invalid(what: impl Into<String>) -> MediaError {
 }
 
 /// A big-endian reader over a box body.
-struct Cursor<'a> {
+pub(super) struct Cursor<'a> {
     b: &'a [u8],
     at: usize,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(b: &'a [u8]) -> Cursor<'a> {
+    pub(super) fn new(b: &'a [u8]) -> Cursor<'a> {
         Cursor { b, at: 0 }
     }
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub(super) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self.at.checked_add(n).filter(|&e| e <= self.b.len());
         let end = end.ok_or_else(|| invalid("truncated box"))?;
         let s = &self.b[self.at..end];
         self.at = end;
         Ok(s)
     }
-    fn uint(&mut self, bytes: usize) -> Result<u64> {
+    pub(super) fn uint(&mut self, bytes: usize) -> Result<u64> {
         Ok(self
             .take(bytes)?
             .iter()
             .fold(0u64, |v, &b| (v << 8) | u64::from(b)))
     }
-    fn u8(&mut self) -> Result<u8> {
+    pub(super) fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
-    fn u16(&mut self) -> Result<u16> {
+    pub(super) fn u16(&mut self) -> Result<u16> {
         Ok(self.uint(2)? as u16)
     }
-    fn u32(&mut self) -> Result<u32> {
+    pub(super) fn u32(&mut self) -> Result<u32> {
         Ok(self.uint(4)? as u32)
     }
     /// A full box's version and flags.
-    fn full(&mut self) -> Result<(u8, u32)> {
+    pub(super) fn full(&mut self) -> Result<(u8, u32)> {
         let v = self.u32()?;
         Ok(((v >> 24) as u8, v & 0xFF_FFFF))
     }
-    fn rest(&mut self) -> &'a [u8] {
+    pub(super) fn rest(&mut self) -> &'a [u8] {
         let s = &self.b[self.at..];
         self.at = self.b.len();
         s
@@ -76,7 +76,7 @@ impl<'a> Cursor<'a> {
 }
 
 /// The boxes of `b`: (type, body).
-fn boxes(b: &[u8]) -> Result<Vec<([u8; 4], &[u8])>> {
+pub(super) fn boxes(b: &[u8]) -> Result<Vec<([u8; 4], &[u8])>> {
     let mut out = Vec::new();
     let mut c = Cursor::new(b);
     while c.at + 8 <= b.len() {
@@ -102,7 +102,7 @@ fn boxes(b: &[u8]) -> Result<Vec<([u8; 4], &[u8])>> {
     Ok(out)
 }
 
-fn find<'a>(list: &[([u8; 4], &'a [u8])], ty: &[u8; 4]) -> Option<&'a [u8]> {
+pub(super) fn find<'a>(list: &[([u8; 4], &'a [u8])], ty: &[u8; 4]) -> Option<&'a [u8]> {
     list.iter().find(|(t, _)| t == ty).map(|(_, b)| *b)
 }
 
@@ -114,8 +114,14 @@ struct Location {
 }
 
 #[derive(Clone, Debug)]
-enum Property {
+pub(super) enum Property {
     Av1c(Vec<u8>),
+    /// An HEVC decoder configuration record (HEIF).
+    Hvcc(Vec<u8>),
+    /// The image's spatial extent (`ispe`).
+    Ispe(u32, u32),
+    /// An auxiliary image type other than alpha (a gain map's URN).
+    Aux(Vec<u8>),
     Nclx([u8; 4]),
     Icc(Vec<u8>),
     Irot(u8),
@@ -127,21 +133,21 @@ enum Property {
 }
 
 /// The parsed `meta` box.
-struct Meta<'a> {
+pub(super) struct Meta<'a> {
     file: &'a [u8],
-    primary: u32,
-    types: HashMap<u32, [u8; 4]>,
+    pub(super) primary: u32,
+    pub(super) types: HashMap<u32, [u8; 4]>,
     locations: HashMap<u32, Location>,
     idat: &'a [u8],
     /// (type, from, to)
-    refs: Vec<([u8; 4], u32, Vec<u32>)>,
+    pub(super) refs: Vec<([u8; 4], u32, Vec<u32>)>,
     properties: Vec<Property>,
     /// Property indices (1-based) of each item.
     associations: HashMap<u32, Vec<usize>>,
 }
 
 impl<'a> Meta<'a> {
-    fn parse(file: &'a [u8]) -> Result<Meta<'a>> {
+    pub(super) fn parse(file: &'a [u8]) -> Result<Meta<'a>> {
         let top = boxes(file)?;
         let meta = find(&top, b"meta").ok_or_else(|| invalid("no meta box"))?;
         let mut c = Cursor::new(meta);
@@ -275,7 +281,7 @@ impl<'a> Meta<'a> {
         Ok(m)
     }
 
-    fn properties_of(&self, id: u32) -> impl Iterator<Item = &Property> {
+    pub(super) fn properties_of(&self, id: u32) -> impl Iterator<Item = &Property> {
         self.associations
             .get(&id)
             .into_iter()
@@ -283,7 +289,7 @@ impl<'a> Meta<'a> {
             .filter_map(|&i| self.properties.get(i - 1))
     }
 
-    fn data(&self, id: u32) -> Result<Vec<u8>> {
+    pub(super) fn data(&self, id: u32) -> Result<Vec<u8>> {
         let loc = self
             .locations
             .get(&id)
@@ -311,7 +317,7 @@ impl<'a> Meta<'a> {
     }
 
     /// The items `from` references with `ty`.
-    fn referenced(&self, ty: &[u8; 4], from: u32) -> Vec<u32> {
+    pub(super) fn referenced(&self, ty: &[u8; 4], from: u32) -> Vec<u32> {
         self.refs
             .iter()
             .filter(|(t, f, _)| t == ty && *f == from)
@@ -336,6 +342,11 @@ fn property(ty: [u8; 4], body: &[u8]) -> Result<Property> {
             b"rICC" | b"prof" => Property::Icc(c.rest().to_vec()),
             _ => Property::Other,
         },
+        b"hvcC" => Property::Hvcc(body.to_vec()),
+        b"ispe" => {
+            c.full()?;
+            Property::Ispe(c.u32()?, c.u32()?)
+        }
         b"irot" => Property::Irot(c.u8()? & 3),
         b"imir" => Property::Imir(c.u8()? & 1),
         b"clap" => {
@@ -360,7 +371,7 @@ fn property(ty: [u8; 4], body: &[u8]) -> Result<Property> {
             {
                 Property::AuxAlpha
             } else {
-                Property::Other
+                Property::Aux(urn.to_vec())
             }
         }
         _ => Property::Other,
@@ -370,7 +381,7 @@ fn property(ty: [u8; 4], body: &[u8]) -> Result<Property> {
 /// Blink's orientation for `irot`/`imir` (`kAxisAngleToOrientation`) as an
 /// EXIF orientation: rows no mirror, top-bottom mirror (axis 0), left-right
 /// mirror (axis 1); columns anticlockwise quarter turns.
-fn orientation(angle: Option<u8>, axis: Option<u8>) -> u8 {
+pub(super) fn orientation(angle: Option<u8>, axis: Option<u8>) -> u8 {
     const TABLE: [[u8; 4]; 3] = [[1, 8, 3, 6], [4, 5, 2, 7], [2, 7, 4, 5]];
     let row = axis.map_or(0, |a| 1 + usize::from(a & 1));
     TABLE[row][usize::from(angle.unwrap_or(0) & 3)]
@@ -378,7 +389,7 @@ fn orientation(angle: Option<u8>, axis: Option<u8>) -> u8 {
 
 /// The crop of a valid `clap` anchored at (0, 0) (Blink's rule), as the
 /// clean aperture's size; None shows the whole image.
-fn clean_aperture(clap: &[i64; 8], w: usize, h: usize) -> Option<(usize, usize)> {
+pub(super) fn clean_aperture(clap: &[i64; 8], w: usize, h: usize) -> Option<(usize, usize)> {
     let [wn, wd, hn, hd, xn, xd, yn, yd] = *clap;
     if wd <= 0 || hd <= 0 || xd <= 0 || yd <= 0 || wn % wd != 0 || hn % hd != 0 {
         return None;
@@ -444,71 +455,10 @@ fn av1_item(meta: &Meta, id: u32) -> Result<Av1Image> {
 }
 
 /// The image of `id`: an AV1 item, or a `grid` of them.
-fn image(meta: &Meta, id: u32) -> Result<Av1Image> {
+pub(super) fn image(meta: &Meta, id: u32) -> Result<Av1Image> {
     match meta.types.get(&id) {
         Some(b"av01") => av1_item(meta, id),
-        Some(b"grid") => {
-            let desc = meta.data(id)?;
-            let mut c = Cursor::new(&desc);
-            c.u8()?; // version
-            let wide = c.u8()? & 1 != 0;
-            let rows = usize::from(c.u8()?) + 1;
-            let columns = usize::from(c.u8()?) + 1;
-            let (w, h) = if wide {
-                (c.u32()? as usize, c.u32()? as usize)
-            } else {
-                (usize::from(c.u16()?), usize::from(c.u16()?))
-            };
-            let tiles = meta.referenced(b"dimg", id);
-            if tiles.len() != rows * columns {
-                return Err(invalid(format!(
-                    "grid of {rows}×{columns} with {} tiles",
-                    tiles.len()
-                )));
-            }
-            let tiles = tiles
-                .iter()
-                .map(|&t| av1_item(meta, t))
-                .collect::<Result<Vec<_>>>()?;
-            let first = &tiles[0];
-            if tiles.iter().any(|t| {
-                (t.width, t.height, t.bits, t.log2_chroma, t.full_range)
-                    != (
-                        first.width,
-                        first.height,
-                        first.bits,
-                        first.log2_chroma,
-                        first.full_range,
-                    )
-            }) {
-                return Err(invalid("grid tiles differ in size or format"));
-            }
-            if w == 0 || h == 0 || w > first.width * columns || h > first.height * rows {
-                return Err(invalid("grid output size"));
-            }
-            let mut out = Av1Image {
-                width: w,
-                height: h,
-                planes: Vec::new(),
-                ..*first
-            };
-            let bps = first.bytes_per_sample();
-            for i in 0..first.planes.len() {
-                let (tw, th) = first.plane_size(i);
-                let (pw, ph) = out.plane_size(i);
-                let mut plane = vec![0u8; pw * ph * bps];
-                for (k, tile) in tiles.iter().enumerate() {
-                    let (x0, y0) = ((k % columns) * tw, (k / columns) * th);
-                    for y in 0..th.min(ph.saturating_sub(y0)) {
-                        let n = tw.min(pw.saturating_sub(x0)) * bps;
-                        let src = &tile.planes[i][y * tw * bps..][..n];
-                        plane[((y0 + y) * pw + x0) * bps..][..n].copy_from_slice(src);
-                    }
-                }
-                out.planes.push(plane);
-            }
-            Ok(out)
-        }
+        Some(b"grid") => grid(meta, id, &|t| av1_item(meta, t)),
         Some(t) => Err(invalid(format!(
             "primary item of type {}",
             String::from_utf8_lossy(t)
@@ -517,8 +467,74 @@ fn image(meta: &Meta, id: u32) -> Result<Av1Image> {
     }
 }
 
+/// The `grid` item `id`: its tiles, each decoded by `tile`, placed in rows
+/// and cropped to the grid's output size (AVIF's AV1 tiles; HEIF's HEVC
+/// tiles on Windows).
+pub(super) fn grid(meta: &Meta, id: u32, tile: &dyn Fn(u32) -> Result<Av1Image>) -> Result<Av1Image> {
+    let desc = meta.data(id)?;
+    let mut c = Cursor::new(&desc);
+    c.u8()?; // version
+    let wide = c.u8()? & 1 != 0;
+    let rows = usize::from(c.u8()?) + 1;
+    let columns = usize::from(c.u8()?) + 1;
+    let (w, h) = if wide {
+        (c.u32()? as usize, c.u32()? as usize)
+    } else {
+        (usize::from(c.u16()?), usize::from(c.u16()?))
+    };
+    let tiles = meta.referenced(b"dimg", id);
+    if tiles.len() != rows * columns {
+        return Err(invalid(format!(
+            "grid of {rows}×{columns} with {} tiles",
+            tiles.len()
+        )));
+    }
+    let tiles = tiles
+        .iter()
+        .map(|&t| tile(t))
+        .collect::<Result<Vec<_>>>()?;
+    let first = &tiles[0];
+    if tiles.iter().any(|t| {
+        (t.width, t.height, t.bits, t.log2_chroma, t.full_range)
+            != (
+                first.width,
+                first.height,
+                first.bits,
+                first.log2_chroma,
+                first.full_range,
+            )
+    }) {
+        return Err(invalid("grid tiles differ in size or format"));
+    }
+    if w == 0 || h == 0 || w > first.width * columns || h > first.height * rows {
+        return Err(invalid("grid output size"));
+    }
+    let mut out = Av1Image {
+        width: w,
+        height: h,
+        planes: Vec::new(),
+        ..*first
+    };
+    let bps = first.bytes_per_sample();
+    for i in 0..first.planes.len() {
+        let (tw, th) = first.plane_size(i);
+        let (pw, ph) = out.plane_size(i);
+        let mut plane = vec![0u8; pw * ph * bps];
+        for (k, tile) in tiles.iter().enumerate() {
+            let (x0, y0) = ((k % columns) * tw, (k / columns) * th);
+            for y in 0..th.min(ph.saturating_sub(y0)) {
+                let n = tw.min(pw.saturating_sub(x0)) * bps;
+                let src = &tile.planes[i][y * tw * bps..][..n];
+                plane[((y0 + y) * pw + x0) * bps..][..n].copy_from_slice(src);
+            }
+        }
+        out.planes.push(plane);
+    }
+    Ok(out)
+}
+
 /// Crops every plane to the top-left `w` × `h` of the image.
-fn crop(image: &mut Av1Image, w: usize, h: usize) {
+pub(super) fn crop(image: &mut Av1Image, w: usize, h: usize) {
     let bps = image.bytes_per_sample();
     let old: Vec<(usize, usize)> = (0..image.planes.len())
         .map(|i| image.plane_size(i))
