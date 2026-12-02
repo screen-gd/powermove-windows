@@ -1018,9 +1018,6 @@ pub(crate) fn probe_media_hdr(path: &Path, kind: &str) -> Result<Option<String>,
                 pm_render::media::ProbeIssue::Unreadable(message) => message,
                 pm_render::media::ProbeIssue::Unsupported(feature) => feature.to_string(),
             }),
-        #[cfg(not(target_os = "macos"))]
-        "video" => Err("Video decoding needs macOS".into()),
-        #[cfg(target_os = "macos")]
         "video" => pm_render::media::probe_video(path).and_then(|_| {
             use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
             let service = DecodeService::new(ServiceConfig {

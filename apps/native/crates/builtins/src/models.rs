@@ -2256,7 +2256,6 @@ impl Backend {
             }
         }
         self.native.export["presets"] = self.export_presets();
-        #[cfg(target_os = "macos")]
         {
             // Each format's check sets its own format, so the chosen one is
             // not part of what they depend on: switching kind checks nothing.
@@ -2311,11 +2310,6 @@ impl Backend {
                         json!({"available":false,"reason":"Checking…"});
                 }
             }
-        }
-        #[cfg(not(target_os = "macos"))]
-        for format in ["prores", "mp4", "webm", "png", "still"] {
-            self.native.export["capabilities"][format] =
-                json!({"available":false,"reason":"Native encoder probes require macOS."});
         }
         self.native.export["capabilities"]["json"] =
             crate::delivery::portable_capability(&p.snapshot, &self.native.originals);
