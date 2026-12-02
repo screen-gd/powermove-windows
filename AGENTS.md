@@ -40,6 +40,11 @@ In PowerShell, `. engine/env.ps1` sets PATH, `LIBCLANG_PATH`, `PM_ENGINE_CACHE`
   through `native/build-windows.sh` (MSVC).
 - Engine checks: `cd engine; cargo check --workspace`; tests per crate, e.g.
   `cargo test -p pm-glsl`, `cargo test -p pm-text --lib`.
+- Package: `powershell -File apps/native/scripts/package-windows.ps1` (needs FFmpeg,
+  DXC and Inno Setup: `winget install --id JRSoftware.InnoSetup -e`) builds the dist
+  profile, stages `dist/windows/Powermove/` and writes the per-user installer
+  `dist/windows/Powermove-<version>-windows-x64-setup.exe`. Icons, `.rc` and `.iss`
+  live in `apps/native/packaging/windows/`; `PM_WINDOWS_SIGN` is the signing hook.
 
 Port rules: macOS code paths stay unchanged; Apple code is gated with
 `#[cfg(target_os = "macos")]` and Windows gets an equivalent under

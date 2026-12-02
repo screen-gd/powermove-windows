@@ -1,0 +1,63 @@
+// Windows resources of powermove-native.exe: the app icon, the .pmv
+// document icon, the version block Explorer shows, and the manifest.
+//
+// The app crate's build.rs compiles this with embed-resource and passes the
+// version from Cargo (PM_VERSION_MAJOR, PM_VERSION_MINOR, PM_VERSION_PATCH); the
+// defaults below keep a plain `rc.exe powermove.rc` working. Paths are
+// relative to this file. The winver.h constants are spelled out so the file
+// compiles without the Windows SDK include path.
+#define VS_VERSION_INFO 1
+#define VS_FFI_FILEFLAGSMASK 0x3FL
+#define VOS_NT_WINDOWS32 0x40004L
+#define VFT_APP 0x1L
+#define VFT2_UNKNOWN 0x0L
+
+#ifndef PM_VERSION_MAJOR
+#define PM_VERSION_MAJOR 0
+#endif
+#ifndef PM_VERSION_MINOR
+#define PM_VERSION_MINOR 1
+#endif
+#ifndef PM_VERSION_PATCH
+#define PM_VERSION_PATCH 0
+#endif
+// "x.y.z", stringized after expansion: numbers pass through any shell intact.
+#define PM_STRING(x) #x
+#define PM_EXPAND(x) PM_STRING(x)
+#define PM_VERSION_STRING PM_EXPAND(PM_VERSION_MAJOR.PM_VERSION_MINOR.PM_VERSION_PATCH)
+
+// The lowest ID is the exe's own icon; the installer points .pmv files at
+// document.ico, which is the same image as ID 2.
+1 ICON "powermove.ico"
+2 ICON "document.ico"
+
+1 24 "powermove.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION PM_VERSION_MAJOR, PM_VERSION_MINOR, PM_VERSION_PATCH, 0
+PRODUCTVERSION PM_VERSION_MAJOR, PM_VERSION_MINOR, PM_VERSION_PATCH, 0
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "Powermove"
+            VALUE "FileDescription", "Powermove"
+            VALUE "FileVersion", PM_VERSION_STRING
+            VALUE "InternalName", "powermove-native"
+            VALUE "LegalCopyright", "Licensed under the GNU AGPL v3 or later"
+            VALUE "OriginalFilename", "Powermove.exe"
+            VALUE "ProductName", "Powermove"
+            VALUE "ProductVersion", PM_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
