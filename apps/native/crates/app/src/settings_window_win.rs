@@ -78,8 +78,16 @@ pub(crate) mod form {
 }
 
 /// Settings follows the user's appearance and accessibility preferences.
+/// Its form metrics come from the `settings` scale (`settings.rs`): a
+/// group card is 10 pt rounded, a row 38 pt, groups 14 pt apart — the
+/// generic `metrics.*` names the form's styles resolve map to those.
 pub(crate) fn base_tokens(editor: &pm_design::Tokens) -> pm_design::Tokens {
-    pm_design::Tokens::new(editor.scheme, editor.accessibility)
+    let mut t = pm_design::Tokens::new(editor.scheme, editor.accessibility);
+    let s = t.settings;
+    t.metrics.form_row = s.row;
+    t.metrics.group_radius = s.group_radius;
+    t.metrics.section_gap = s.section_gap;
+    t
 }
 
 thread_local! {

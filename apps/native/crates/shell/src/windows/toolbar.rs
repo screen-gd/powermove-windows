@@ -19,9 +19,9 @@ use crate::native::Host;
 use crate::symbol::{self, Weight};
 
 /// A caption button's width, as Windows draws them.
-const CAPTION: f32 = 46.;
+pub const CAPTION: f32 = 46.;
 /// The close hover red Windows uses.
-const CLOSE_HOVER: u32 = 0xe81123;
+pub const CLOSE_HOVER: u32 = 0xe81123;
 /// A filled vendored glyph reads as large as an SF Symbol at about 16 pt,
 /// so a toolbar item draws it on a `symbol_toolbar * 1.4` square — the Mac's
 /// `toolbar_symbol` (~18 pt of ink where an SF neighbour has 14 pt).
@@ -804,7 +804,7 @@ fn tab_strip(
 /// A caption button: a `window_control_area` hitbox, so the OS performs
 /// minimise/maximise/close itself (Snap Layouts included); we draw the
 /// glyph and the hover.
-fn caption_button(
+pub fn caption_button(
     id: &'static str,
     area: WindowControlArea,
     glyph: AnyElement,
@@ -827,7 +827,7 @@ fn caption_button(
 }
 
 /// The minimise glyph: a 1 px line in the toolbar ink.
-fn caption_min(color: u32) -> AnyElement {
+pub fn caption_min(color: u32) -> AnyElement {
     div()
         .relative()
         .size(px(10.))
@@ -844,7 +844,7 @@ fn caption_min(color: u32) -> AnyElement {
 }
 
 /// The maximise glyph: a 1 px square; restore is two offset squares.
-fn caption_max(zoomed: bool, color: u32) -> AnyElement {
+pub fn caption_max(zoomed: bool, color: u32) -> AnyElement {
     let mut d = div().relative().size(px(10.));
     if zoomed {
         d = d

@@ -63,6 +63,25 @@ pub(crate) fn set_private(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Opens folder `dir` so that `sync_all` makes its entries durable. On
+/// Windows a folder opens only with backup semantics, and `FlushFileBuffers`
+/// on it needs a handle opened for writing.
+pub(crate) fn open_dir(dir: &Path) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+    }
+}
+
 /// Whether `pid` names no live process: `kill(pid, 0)` on Unix, a query-limited
 /// `OpenProcess` probe on Windows (only `ERROR_INVALID_PARAMETER` proves the
 /// pid is gone; access-denied and other errors mean live-or-unknown).
