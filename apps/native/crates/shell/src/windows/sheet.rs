@@ -210,6 +210,12 @@ pub struct Open {
     pub actions: async_channel::Sender<String>,
     /// Set instead of `actions` for alerts: called with the control id.
     pub on_action: Option<Box<dyn Fn(&str)>>,
+    /// Alerts end on the first action, as NSAlert's sheet does; the overlay
+    /// takes the sheet down at the next draw (`end_requested`).
+    pub end_on_action: Cell<bool>,
+    /// Set by `send` once an end-on-action control fired; the overlay ends
+    /// the sheet, since `send` runs under the borrow it would need to take.
+    pub end_requested: Cell<bool>,
     /// `use_sheet_keys`: Return/Escape send "apply"/"cancel".
     pub sheet_keys: Cell<bool>,
     /// A notice asks nothing: `dismiss_notice` ends it instead of letting it
@@ -226,6 +232,8 @@ impl Open {
             spec,
             actions,
             on_action: None,
+            end_on_action: Cell::new(false),
+            end_requested: Cell::new(false),
             sheet_keys: Cell::new(false),
             notice: Cell::new(false),
             fields: RefCell::new(BTreeMap::new()),
@@ -240,6 +248,9 @@ impl Open {
             f(id);
         } else {
             let _ = self.actions.try_send(id.to_owned());
+        }
+        if self.end_on_action.get() {
+            self.end_requested.set(true);
         }
     }
     /// The button Return presses (`sheet_keys` overrides to "apply").
@@ -297,12 +308,12 @@ impl crate::win::host::Host {
 /// pass through so sheet fields and buttons still work.
 pub fn key(host: &std::cell::RefCell<crate::win::host::Host>, event: &KeyDownEvent) -> bool {
     let host = host.borrow_mut();
-    let mut open = host.sheet.borrow_mut();
-    let Some(open) = open.as_mut() else {
+    let mut slot = host.sheet.borrow_mut();
+    let Some(open) = slot.as_mut() else {
         return false;
     };
     let key = event.keystroke.key.as_str();
-    match key {
+    let fired = match key {
         "escape" => {
             open.cancel();
             true
@@ -321,11 +332,19 @@ pub fn key(host: &std::cell::RefCell<crate::win::host::Host>, event: &KeyDownEve
             {
                 let id = b.id.clone();
                 open.send(&id);
-                return true;
+                true
+            } else {
+                false
             }
-            false
         }
+    };
+    // An alert ended by this key comes down now (`send` holds only `&self`).
+    if fired && open.end_requested.replace(false) {
+        slot.take();
+        drop(slot);
+        host.repaint();
     }
+    fired
 }
 
 // ---------------------------------------------------------------------------
@@ -366,6 +385,11 @@ pub fn overlay(
     };
     let borrow = host.borrow();
     let mut open_ref = borrow.sheet.borrow_mut();
+    // An ended alert's action already ran; the overlay comes down here, the
+    // first draw after it (`send` holds only `&self`).
+    if open_ref.as_ref().is_some_and(|open| open.end_requested.get()) {
+        open_ref.take();
+    }
     let open = open_ref.as_mut()?;
     let d = open.spec.dims.clone();
     let title = open.spec.title.clone();
@@ -518,8 +542,16 @@ pub fn overlay(
                 .when(!enabled, |b| kit.disabled(b))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(host) = &this.host {
-                        if let Some(open) = host.borrow().sheet.borrow().as_ref() {
-                            open.send(&id);
+                        let end = {
+                            let host = host.borrow();
+                            let open = host.sheet.borrow();
+                            open.as_ref().is_some_and(|open| {
+                                open.send(&id);
+                                open.end_requested.replace(false)
+                            })
+                        };
+                        if end {
+                            host.borrow().sheet_close();
                         }
                         let _ = cx;
                     }
