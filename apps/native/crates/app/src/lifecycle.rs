@@ -324,11 +324,32 @@ struct Blocker {
     owner: Option<Entity<Controller>>,
     what: &'static str,
 }
-/// Windows has no sheets to block on yet.
+/// Windows: the sheet is its window's overlay, so `quit_blocker_window`
+/// pairs the window with itself; a file chooser is a system dialog the
+/// overlay cannot show, and a notice vs question split is kept by
+/// `dismiss_notice` (a notice never reaches here as a blocker).
 #[cfg(windows)]
-fn find_blocker(_cx: &mut App) -> Option<Blocker> {
-    pm_shell::pending("quit blocker");
-    None
+fn find_blocker(cx: &mut App) -> Option<Blocker> {
+    let (window, _sheet) = pm_shell::quit_blocker_window()?;
+    let owner = cx
+        .global::<QuitCoordinator>()
+        .controllers
+        .clone()
+        .into_iter()
+        .filter_map(|weak| weak.upgrade())
+        .find(|c| c.read(cx).host.borrow().window == window);
+    let what = blocker_name(
+        false,
+        owner.as_ref().is_some_and(|c| c.read(cx).recovery_pending),
+        owner
+            .as_ref()
+            .is_some_and(|c| c.read(cx).builtins.windows.contains_key("export")),
+    );
+    Some(Blocker {
+        window,
+        owner,
+        what,
+    })
 }
 #[cfg(target_os = "macos")]
 fn find_blocker(cx: &mut App) -> Option<Blocker> {

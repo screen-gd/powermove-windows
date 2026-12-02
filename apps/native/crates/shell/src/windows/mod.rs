@@ -4,6 +4,7 @@ pub mod canvas_text;
 pub mod host;
 pub mod native_control;
 pub mod popup;
+pub mod sheet;
 pub mod text;
 mod text_model;
 pub mod toolbar;
@@ -137,6 +138,31 @@ pub fn left_button_held() -> bool {
 pub fn platform_alt_held() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
     unsafe { GetAsyncKeyState(VK_MENU.0 as i32) < 0 }
+}
+thread_local! {
+    /// Dialog windows the editor owns (the Export sheet), in open order, for
+    /// captures (`PM_NATIVE_CAPTURE_DIALOGS`).
+    static DIALOG_HWNDS: std::cell::RefCell<Vec<isize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+/// Registers a Dialog window's HWND; call where it is opened.
+pub fn register_dialog(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+        DIALOG_HWNDS.with(|d| d.borrow_mut().push(handle.hwnd.get()));
+    }
+}
+/// The registered Dialog windows' HWNDs, in open order.
+pub fn dialog_hwnds() -> Vec<crate::NativeWindow> {
+    DIALOG_HWNDS.with(|d| {
+        d.borrow()
+            .iter()
+            .map(|&raw| crate::NativeWindow(windows::Win32::Foundation::HWND(raw as *mut _)))
+            .collect()
+    })
 }
 /// The scheme `tokens` should follow: `PM_NATIVE_APPEARANCE` first, then the
 /// Windows "Choose your mode" personalisation value (absent means dark, as
@@ -412,6 +438,30 @@ fn open_editor_window(cx: &mut App, visible: bool, restore: Option<session::Wind
                     if let Err(e) = capture_window(hwnd, &path) {
                         eprintln!("capture failed: {e:#}");
                     }
+                    // `PM_NATIVE_CAPTURE_SETTINGS=<png>`: the Settings window,
+                    // a separate window, by screen copy.
+                    if let Ok(path2) = std::env::var("PM_NATIVE_CAPTURE_SETTINGS")
+                        && let Some(settings) = crate::settings_window::settings_hwnd()
+                        && let Err(e) = capture_screen_region(
+                            settings.0,
+                            std::path::Path::new(&path2),
+                        )
+                    {
+                        eprintln!("capture settings failed: {e:#}");
+                    }
+                    // `PM_NATIVE_CAPTURE_DIALOGS=<dir>`: each Dialog window
+                    // (the Export sheet) as `<dir>\dialog_{i}.png`.
+                    if let Ok(dir) = std::env::var("PM_NATIVE_CAPTURE_DIALOGS") {
+                        let dir = PathBuf::from(dir);
+                        for (i, dialog) in dialog_hwnds().iter().enumerate() {
+                            if let Err(e) = capture_window(
+                                dialog.0,
+                                &dir.join(format!("dialog_{i}.png")),
+                            ) {
+                                eprintln!("capture dialog {i} failed: {e:#}");
+                            }
+                        }
+                    }
                     let _ = cx.update(|cx| {
                         // Pop-ups are separate windows; capture them too.
                         crate::win::popup::capture_open(&path, cx);
@@ -589,6 +639,34 @@ fn review_open(editor: WeakEntity<view::Editor>, handle: AnyWindowHandle, cx: &m
                 if let Some(text) = name.strip_prefix("type:") {
                     crate::typing::push_typed(text);
                     wait = 1;
+                    continue;
+                }
+                // `drop:<path>` lands files as a file drop from Explorer.
+                if let Some(path) = name.strip_prefix("drop:") {
+                    let path = std::path::PathBuf::from(path);
+                    let _ = handle.update(cx, |_, _window, cx| {
+                        editor.update(cx, |v, cx| {
+                            if let Some(i) = &v.integration {
+                                i.drop_paths(vec![path], cx);
+                            }
+                        });
+                    });
+                    wait = 4;
+                    continue;
+                }
+                // `settings:<id>` leaves Settings on section `id`.
+                if let Some(page) = name.strip_prefix("settings:") {
+                    // Set before the panel's first read, on the review thread.
+                    unsafe { std::env::set_var("PM_NATIVE_SETTINGS_PAGE", page) };
+                    let cmd = native::Command {
+                        name: "settings".into(),
+                        args: Vec::new(),
+                        token: None,
+                    };
+                    let _ = handle.update(cx, |_, window, cx| {
+                        editor.update(cx, |v, cx| v.command(cmd, window, cx))
+                    });
+                    wait = 6;
                     continue;
                 }
                 // Menubar and palette development actions.
@@ -836,13 +914,38 @@ pub fn window_shown(window: &host::NativeWindow) -> bool {
 pub fn set_extension_menus(_sections: &[crate::host_model::ExtensionMenuSection]) {
     host::pending("extension menus");
 }
-/// A callback run before the app quits; pending.
-pub fn set_quit_hook(_hook: impl Fn() + 'static) {
-    host::pending("quit hook");
+thread_local! {
+    /// `set_quit_hook`'s callback (the quit coordinator's `chosen`), answered
+    /// by `run_quit_hook` like the Mac's `install_quit_action`.
+    static QUIT_HOOK: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
 }
-/// The `(window, sheet)` blocking a quit, if any; none yet.
+/// A callback run before the app quits, answered by the Quit item.
+pub fn set_quit_hook(hook: impl Fn() + 'static) {
+    QUIT_HOOK.with(|h| *h.borrow_mut() = Some(std::rc::Rc::new(hook)));
+}
+/// The Quit item's action (`QUIT_COMMAND`): the coordinator's hook once
+/// `set_quit_hook` installed it, the process's own end until then.
+pub fn run_quit_hook() {
+    match QUIT_HOOK.with(|h| h.borrow().clone()) {
+        Some(hook) => hook(),
+        None => std::process::exit(0),
+    }
+}
+/// The `(window, sheet)` blocking a quit, if any. A Windows sheet is the
+/// window's own overlay, so the blocker pairs the window with itself.
 pub fn quit_blocker_window() -> Option<(host::NativeWindow, host::NativeWindow)> {
-    None
+    host::all()
+        .into_iter()
+        .find(|host| host.borrow().sheet_attached())
+        .map(|host| host.borrow().window)
+        .map(|window| (window, window))
+}
+/// Every sheet overlay, ended (`platform::end_all_sheets`).
+pub fn end_sheets() {
+    for host in host::all() {
+        host.borrow().sheet_close();
+    }
 }
 /// Order `window` in front of the app's other windows.
 pub fn bring_forward(window: &host::NativeWindow) {

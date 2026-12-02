@@ -480,7 +480,10 @@ impl WindowsWindow {
         );
 
         let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
-            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
+            // Powermove P-WINDOWS: WS_POPUP, not bare WS_OVERLAPPED (0x0) —
+            // an overlapped window still gets a caption-height non-client
+            // frame, which composited as a visible band above the card.
+            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WS_POPUP)
         } else {
             let mut dwstyle = WS_SYSMENU;
 

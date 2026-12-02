@@ -420,8 +420,16 @@ pub fn menubar(state: Option<&crate::host_model::MenuState>) -> Vec<(&'static st
                     continue;
                 }
                 // AppKit selectors (hide:, services, zoom…) have no Windows
-                // dispatch; their rows are Mac-only.
+                // dispatch; their rows are Mac-only. Quit is the exception:
+                // `QUIT_COMMAND` reaches the quit hook (`send_command`).
                 if spec.role.is_some() {
+                    if spec.command == crate::menu::QUIT_ACTION {
+                        let mut e = MenuEntry::item(&spec.label, crate::menu::QUIT_COMMAND);
+                        if !spec.chord.is_empty() {
+                            e.shortcut = Some(spec.chord.clone());
+                        }
+                        entries.push(e);
+                    }
                     continue;
                 }
                 let mut e = entry(&spec, stateful);

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
 };
@@ -583,7 +583,7 @@ impl crate::Kernel {
         if !backup.try_exists()? {
             if record_exists {
                 fs::hard_link(&record, &backup)?;
-                File::open(profile)?.sync_all()?;
+                crate::fsx::open_dir(profile)?.sync_all()?;
             } else {
                 atomic_write(
                     &backup,
