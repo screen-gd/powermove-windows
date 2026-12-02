@@ -1,6 +1,6 @@
 //! The native audio path's own CPU cost on the real output device, silently
 //! (the source is a -120 dBFS tone): paused with the device open and every
-//! start prepared, then playing. Reports process CPU (getrusage) and context
+//! start prepared, then playing. Reports process CPU (getrusage; GetProcessTimes on Windows) and context
 //! switches per second, the callback rate, CoreAudio overloads and ring
 //! underruns while playing.
 //!
@@ -32,9 +32,33 @@ impl Drop for DecodeWorkers {
 
 struct Usage {
     cpu_s: f64,
-    switches: i64,
+    /// Voluntary and involuntary context switches; None on Windows, which
+    /// counts them per thread only.
+    switches: Option<i64>,
 }
 
+/// Process CPU time from `GetProcessTimes` (FILETIME: 100 ns intervals).
+#[cfg(windows)]
+fn usage() -> Usage {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the current-process pseudo handle and four valid out pointers.
+    unsafe {
+        GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user);
+    }
+    let t = |v: FILETIME| ((u64::from(v.dwHighDateTime) << 32) | u64::from(v.dwLowDateTime)) as f64 / 1e7;
+    Usage {
+        cpu_s: t(user) + t(kernel),
+        switches: None,
+    }
+}
+
+#[cfg(unix)]
 fn usage() -> Usage {
     let mut r: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: `r` is a valid, writable rusage for this call.
@@ -42,7 +66,7 @@ fn usage() -> Usage {
     let t = |v: libc::timeval| v.tv_sec as f64 + v.tv_usec as f64 / 1e6;
     Usage {
         cpu_s: t(r.ru_utime) + t(r.ru_stime),
-        switches: r.ru_nvcsw + r.ru_nivcsw,
+        switches: Some(r.ru_nvcsw + r.ru_nivcsw),
     }
 }
 
@@ -145,9 +169,12 @@ fn main() {
         let elapsed = t0.elapsed().as_secs_f64();
         let (u1, s1, c1) = (usage(), p.stats(), callbacks(p));
         println!(
-            "{label}: process CPU {:.2}%, context switches {:.0}/s, callbacks {:.1}/s, overloads {}, ring underruns {}, starved renders {}",
+            "{label}: process CPU {:.2}%, context switches {}/s, callbacks {:.1}/s, overloads {}, ring underruns {}, starved renders {}",
             100.0 * (u1.cpu_s - u0.cpu_s) / elapsed,
-            (u1.switches - u0.switches) as f64 / elapsed,
+            match (u0.switches, u1.switches) {
+                (Some(a), Some(b)) => format!("{:.0}", (b - a) as f64 / elapsed),
+                _ => "n/a".into(),
+            },
             (c1 - c0) as f64 / elapsed,
             s1.device_overloads - s0.device_overloads,
             s1.underruns - s0.underruns,

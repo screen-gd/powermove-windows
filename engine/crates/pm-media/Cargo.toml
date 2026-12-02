@@ -34,6 +34,8 @@ encoding_rs = "0.8"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant"] }
 lcms2 = "6.1"
+# TGA stills (WIC has no TGA codec; ImageIO reads them on macOS).
+image = { version = "0.25", default-features = false, features = ["tga"] }
 
 [dev-dependencies]
 tempfile = "3.27"

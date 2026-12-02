@@ -15,6 +15,12 @@
 pub mod animation;
 pub mod avif;
 pub mod exr;
+/// Gain-map stills read as HDR (Windows; ImageIO applies them on macOS).
+#[cfg(windows)]
+mod gain_map;
+/// HEIF through FFmpeg's HEVC decoder (Windows).
+#[cfg(windows)]
+mod heif;
 pub mod icc;
 #[cfg(target_os = "macos")]
 pub mod imageio;
@@ -25,10 +31,16 @@ pub mod imageio;
 mod unit;
 pub mod jpeg;
 pub mod png_color;
+/// Photoshop composites (Windows; ImageIO reads them on macOS).
+#[cfg(windows)]
+mod psd;
 pub mod raster;
 pub mod sequence;
 pub mod svg;
 mod svg_broken;
+/// Truevision TGA (Windows; ImageIO reads it on macOS).
+#[cfg(windows)]
+mod tga;
 
 use crate::error::{MediaError, Result};
 use crate::frame::{

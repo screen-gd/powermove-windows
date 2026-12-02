@@ -1,8 +1,17 @@
 //! Optional external, headless comparison captures; never writes into the repository.
 mod support;
+#[cfg(target_os = "macos")]
 use pm_protocol::{color::Precision, common::Size};
+#[cfg(target_os = "macos")]
 use pm_render::{MapResolver, RenderRequest, Renderer};
+#[cfg(target_os = "macos")]
 use serde_json::Value;
+
+/// The captures measure text through the CoreText registry (macOS).
+#[cfg(not(target_os = "macos"))]
+fn main() {}
+
+#[cfg(target_os = "macos")]
 fn main() {
     let Ok(root) = std::env::var("PM_GLOW_AUDIT") else {
         return;
