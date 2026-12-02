@@ -1558,6 +1558,14 @@ unsafe extern "system" fn window_procedure(
     result
 }
 
+/// Powermove: the packed LUID (`HighPart << 32 | LowPart`) of the D3D11
+/// adapter this window renders with. The engine service compares it with
+/// its own adapter before handing GPUI shared textures for the viewer.
+pub fn d3d11_adapter_luid(hwnd: HWND) -> Option<u64> {
+    let inner = window_from_hwnd(hwnd)?;
+    inner.state.renderer.borrow().adapter_luid()
+}
+
 pub(crate) fn window_from_hwnd(hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
     if hwnd.is_invalid() {
         return None;

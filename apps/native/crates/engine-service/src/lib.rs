@@ -417,6 +417,12 @@ pub struct FrameReport {
     /// presents to its layer directly and leaves this `None`). Ready once
     /// `completion_host_seconds` is set.
     pub presented: Option<Arc<PresentedFrame>>,
+    /// The presented frame as shared GPU handles for GPUI to sample
+    /// (Windows only, when the adapters match and `PM_VIEWER_CPU` is unset;
+    /// `presented` stays `None` while this is `Some` — the CPU readback is
+    /// skipped). Ready once `submit` ran.
+    #[cfg(windows)]
+    pub presented_gpu: Option<Arc<SharedPresented>>,
 }
 /// One presented frame as a CPU image: premultiplied sRGB8 RGBA, tightly
 /// packed, top-down. Wrap `rgba` in a `gpui::RenderImage` to paint it.
@@ -425,6 +431,49 @@ pub struct PresentedFrame {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+/// One presented frame as shared GPU handles (Windows): an NT handle for
+/// the premultiplied sRGB8 RGBA texture (top-down), the NT fence handle and
+/// the fence value its write completes at, and the producing adapter's
+/// packed DXGI LUID (`Gpu::registry_id`). The handles are owned by the
+/// engine: open them (`OpenSharedResource1`, `OpenSharedFence`), sample
+/// after `fence` reaches `value`, never close them.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct SharedPresented {
+    pub texture: usize,
+    pub fence: usize,
+    pub value: u64,
+    /// Unique per shared ring instance: the engine closes and recreates its
+    /// handles on resize, and Windows reuses handle numbers, so consumers
+    /// key their opened views by `(generation, handle)`, not the handle.
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub adapter_luid: u64,
+}
+/// The LUID (packed high<<32|low, as `Gpu::registry_id`) of the D3D11
+/// adapter GPUI renders with, once `prefer_gpu_present` reports it.
+/// `u64::MAX` before that: shared presentation stays off.
+#[cfg(windows)]
+static GPU_PRESENT_LUID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+/// Called by the app after checking GPUI's renderer adapter: the engine may
+/// hand that window shared textures for the viewer feed. Calling it again
+/// with a different LUID re-evaluates the gate at the next frame.
+#[cfg(windows)]
+pub fn prefer_gpu_present(adapter_luid: u64) {
+    GPU_PRESENT_LUID.store(adapter_luid, std::sync::atomic::Ordering::Release);
+}
+/// GPU presentation stays on while GPUI's reported adapter is the engine's
+/// own and `PM_VIEWER_CPU=1` doesn't force the CPU readback.
+#[cfg(windows)]
+pub(crate) fn gpu_present_wanted(engine_luid: Option<u64>) -> bool {
+    if std::env::var_os("PM_VIEWER_CPU").is_some_and(|v| v == "1") {
+        return false;
+    }
+    engine_luid
+        .is_some_and(|id| id == GPU_PRESENT_LUID.load(std::sync::atomic::Ordering::Acquire))
 }
 /// A viewer's last settled picture, copied out of the engine's surface as
 /// it was presented (the engine's output pool keeps none of it), in
@@ -3503,6 +3552,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     pixels: readback.map(|_| f.submission.pixels()).or(kept),
                     #[cfg(windows)]
                     presented: f.submission.cpu_frame(),
+                    #[cfg(windows)]
+                    presented_gpu: f.submission.gpu_frame(),
                     #[cfg(target_os = "macos")]
                     presented: None,
                 });

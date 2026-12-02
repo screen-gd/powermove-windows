@@ -3653,51 +3653,91 @@ impl Editor {
                         if let Some(r) = canvas_viewer.filter(|_| native) {
                             fill_rounded_off(window, r, viewer_radius, viewer_corners, fill);
                         }
-                        // The viewer's hole is filled by the engine's frame:
-                        // Windows phase 1 presents as CPU pictures kept on the
-                        // host (`presented_frame`), painted fitted inside.
+                        // The viewer's hole is filled by the engine's frame,
+                        // contain-fitted with the hole's bottom corners
+                        // rounded: shared GPU handles through `surface()`
+                        // when the engine's GPU presentation is on
+                        // (`presented_gpu`), the CPU picture otherwise.
                         #[cfg(windows)]
                         if let Some(r) = canvas_viewer.filter(|_| native) {
-                            if let Some(image) = host
+                            let host = host.as_ref().map(|h| h.borrow());
+                            let shared = host
                                 .as_ref()
-                                .and_then(|h| h.borrow().presented_frame.borrow().clone())
-                            {
-                                let size = image.size(0);
-                                let scale = window.scale_factor();
-                                let (iw, ih) = (
-                                    size.width.0 as f32 / scale,
-                                    size.height.0 as f32 / scale,
+                                .and_then(|h| h.presented_gpu.borrow().clone());
+                            let image = shared
+                                .is_none()
+                                .then(|| {
+                                    host.as_ref()
+                                        .and_then(|h| h.presented_frame.borrow().clone())
+                                })
+                                .flatten();
+                            let (iw, ih) = shared
+                                .as_ref()
+                                .map(|s| {
+                                    let scale = window.scale_factor();
+                                    (
+                                        s.size.width.0 as f32 / scale,
+                                        s.size.height.0 as f32 / scale,
+                                    )
+                                })
+                                .or_else(|| {
+                                    image.as_ref().map(|image| {
+                                        let size = image.size(0);
+                                        let scale = window.scale_factor();
+                                        (
+                                            size.width.0 as f32 / scale,
+                                            size.height.0 as f32 / scale,
+                                        )
+                                    })
+                                })
+                                .unwrap_or((0., 0.));
+                            if iw > 0. && ih > 0. {
+                                let fit = (r.w / iw).min(r.h / ih);
+                                let (w, h) = (iw * fit, ih * fit);
+                                let image_bounds = Bounds::new(
+                                    point(
+                                        px(r.x + (r.w - w) / 2.),
+                                        px(r.y + (r.h - h) / 2.),
+                                    ),
+                                    gpui::size(px(w), px(h)),
                                 );
-                                if iw > 0. && ih > 0. {
-                                    let fit = (r.w / iw).min(r.h / ih);
-                                    let (w, h) = (iw * fit, ih * fit);
-                                    let image_bounds = Bounds::new(
-                                        point(
-                                            px(r.x + (r.w - w) / 2.),
-                                            px(r.y + (r.h - h) / 2.),
-                                        ),
-                                        gpui::size(px(w), px(h)),
-                                    );
-                                    let bounds = Bounds::new(
-                                        point(px(r.x), px(r.y)),
-                                        gpui::size(px(r.w), px(r.h)),
-                                    );
+                                let bounds = Bounds::new(
+                                    point(px(r.x), px(r.y)),
+                                    gpui::size(px(r.w), px(r.h)),
+                                );
+                                // The hole's bottom corners are rounded; a
+                                // square clip lets the frame bleed past the
+                                // arc.
+                                let corners = Corners {
+                                    top_left: px(0.),
+                                    top_right: px(0.),
+                                    bottom_right: viewer_corners[1]
+                                        .then(|| px(viewer_radius))
+                                        .unwrap_or(px(0.)),
+                                    bottom_left: viewer_corners[0]
+                                        .then(|| px(viewer_radius))
+                                        .unwrap_or(px(0.)),
+                                };
+                                if let Some(frame) = shared {
+                                    let mask = gpui::ContentMask {
+                                        bounds,
+                                        fade_out: gpui::Edges::default(),
+                                        shape: bounds,
+                                        corner_radii: corners,
+                                        corner_smoothing: px(0.),
+                                        padding: [px(0.); 3],
+                                    };
+                                    window.with_content_mask(Some(mask), |window| {
+                                        window.paint_surface(
+                                            image_bounds,
+                                            gpui::SurfaceSource::WindowsShared(frame),
+                                        );
+                                    });
+                                } else if let Some(image) = image {
                                     let _ = window.paint_image(
                                         bounds,
                                         image_bounds,
-                                        // The hole's bottom corners are
-                                        // rounded; a square clip lets the
-                                        // frame bleed past the arc.
-                                        Corners {
-                                            top_left: px(0.),
-                                            top_right: px(0.),
-                                            bottom_right: viewer_corners[1]
-                                                .then(|| px(viewer_radius))
-                                                .unwrap_or(px(0.)),
-                                            bottom_left: viewer_corners[0]
-                                                .then(|| px(viewer_radius))
-                                                .unwrap_or(px(0.)),
-                                        },
+                                        corners,
                                         0.,
                                         image,
                                         0,

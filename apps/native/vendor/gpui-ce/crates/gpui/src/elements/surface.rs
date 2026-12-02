@@ -40,6 +40,10 @@ pub enum SurfaceSource {
     /// A native Windows Graphics Capture texture.
     #[cfg(target_os = "windows")]
     WindowsCapture(WindowsScreenCaptureFrame),
+    /// A shared D3D12 texture presented by the engine, guarded by a shared
+    /// fence value (Powermove's viewer feed on Windows).
+    #[cfg(target_os = "windows")]
+    WindowsShared(WindowsSharedFrame),
     /// A placeholder for platforms that cannot import native surfaces.
     #[doc(hidden)]
     Unsupported(Size<DevicePixels>),
@@ -67,6 +71,12 @@ impl std::fmt::Debug for SurfaceSource {
                 .finish_non_exhaustive(),
             #[cfg(target_os = "windows")]
             SurfaceSource::WindowsCapture(ref frame) => frame.fmt(_f),
+            #[cfg(target_os = "windows")]
+            SurfaceSource::WindowsShared(ref frame) => _f
+                .debug_struct("WindowsShared")
+                .field("size", &frame.size)
+                .field("value", &frame.value)
+                .finish_non_exhaustive(),
             SurfaceSource::Unsupported(size) => _f.debug_tuple("Unsupported").field(&size).finish(),
         }
     }
@@ -93,6 +103,8 @@ impl SurfaceSource {
             SurfaceSource::Texture { size, .. } => *size,
             #[cfg(target_os = "windows")]
             SurfaceSource::WindowsCapture(frame) => frame.size(),
+            #[cfg(target_os = "windows")]
+            SurfaceSource::WindowsShared(frame) => frame.size,
             SurfaceSource::Unsupported(size) => *size,
         }
     }
@@ -109,6 +121,34 @@ impl From<CVPixelBuffer> for SurfaceSource {
 impl From<WindowsScreenCaptureFrame> for SurfaceSource {
     fn from(value: WindowsScreenCaptureFrame) -> Self {
         SurfaceSource::WindowsCapture(value)
+    }
+}
+
+/// One presented frame as a shared D3D12 texture (premultiplied sRGB8 RGBA,
+/// top-down). `texture`/`fence` are NT handle values the producer owns: the
+/// consumer opens them (`OpenSharedResource1`/`OpenSharedFence`) but never
+/// closes them. Sampling is safe once `fence` reaches `value`.
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+pub struct WindowsSharedFrame {
+    /// NT handle to the shared R8G8B8A8 texture.
+    pub texture: usize,
+    /// NT handle to the shared D3D12 fence.
+    pub fence: usize,
+    /// The fence value the texture write completes at.
+    pub value: u64,
+    /// Unique per ring instance: NT handle numbers are reused once the
+    /// engine closes and recreates its shared textures, so a handle alone
+    /// cannot key the consumer's opened views.
+    pub generation: u64,
+    /// Frame size in device pixels.
+    pub size: Size<DevicePixels>,
+}
+
+#[cfg(target_os = "windows")]
+impl From<WindowsSharedFrame> for SurfaceSource {
+    fn from(value: WindowsSharedFrame) -> Self {
+        SurfaceSource::WindowsShared(value)
     }
 }
 

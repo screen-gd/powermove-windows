@@ -903,49 +903,153 @@ impl FrameOutline {
     }
 }
 
+/// One viewer status tick: pumps the engine, keeps the presented frame for
+/// the shell view (shared GPU handles when `presented_gpu` is reported —
+/// the engine then skips its CPU readback — the `RenderImage` otherwise),
+/// and returns whether playback is running, which drives the tick cadence.
+#[cfg(windows)]
+fn tick(v: &mut Controller, cx: &mut Context<Controller>) -> bool {
+    let Some(viewer) = &v.viewer else {
+        return false;
+    };
+    let (status, _) = viewer.tick_and_status(None);
+    let playing = status
+        .clock
+        .as_ref()
+        .is_some_and(|c| c.rate != pm_protocol::common::PlaybackRate::STOPPED);
+    if let Some(shared) = status
+        .frame
+        .as_ref()
+        .and_then(|f| f.presented_gpu.clone())
+    {
+        v.host
+            .borrow()
+            .presented_gpu
+            .replace(Some(gpui::WindowsSharedFrame {
+                texture: shared.texture,
+                fence: shared.fence,
+                value: shared.value,
+                generation: shared.generation,
+                size: gpui::size(
+                    gpui::DevicePixels(shared.width as i32),
+                    gpui::DevicePixels(shared.height as i32),
+                ),
+            }));
+    } else if let Some(frame) = status
+        .frame
+        .as_ref()
+        .and_then(|f| f.presented.clone())
+    {
+        // The engine's presented CPU frame (the GPU path's fallback):
+        // premultiplied sRGB8 RGBA, tightly packed, top-down. GPUI
+        // RenderImage wants BGRA.
+        let mut bgra = frame.rgba.clone();
+        for p in bgra.chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
+        if let Some(raw) = image::RgbaImage::from_raw(frame.width, frame.height, bgra) {
+            let host = v.host.borrow();
+            host.presented_frame.replace(Some(std::sync::Arc::new(
+                gpui::RenderImage::new(vec![image::Frame::new(raw)]),
+            )));
+            // A CPU frame reporting means the shared ring is off again:
+            // the stale GPU frame must not keep painting over it.
+            host.presented_gpu.replace(None);
+        }
+    }
+    v.tell_presented(status.frame.as_ref());
+    v.watch_still(status.frame.as_ref(), cx);
+    if status.frame.is_some() {
+        cx.notify();
+    }
+    playing
+}
+
+/// Per-window frame-driven loop state for `install` (see it).
+#[cfg(windows)]
+struct FeedLoop {
+    window: Option<gpui::AnyWindowHandle>,
+    /// GPUI's adapter LUID was handed to `prefer_gpu_present`.
+    luid_reported: bool,
+    /// An `on_next_frame` chain is live; re-armed each frame while playing.
+    armed: bool,
+}
+
+/// The `on_next_frame` link of `install`'s frame chain: one status tick per
+/// drawn frame while playing; when playback stops it unarms and the ~100 ms
+/// heartbeat loop takes over (and re-arms the chain when it resumes).
+#[cfg(windows)]
+fn frame_step(
+    window: &mut gpui::Window,
+    weak: &WeakEntity<Controller>,
+    state: &std::rc::Rc<std::cell::RefCell<FeedLoop>>,
+    cx: &mut App,
+) {
+    let playing = weak.update(cx, |v, cx| tick(v, cx)).unwrap_or(false);
+    if playing {
+        let weak = weak.clone();
+        let state = state.clone();
+        window.on_next_frame(move |window, cx| frame_step(window, &weak, &state, cx));
+    } else {
+        state.borrow_mut().armed = false;
+    }
+}
+
 /// See the macOS variant. On Windows there are no CALayer overlays: the feed
-/// is a ~30 fps timer that ticks the viewer, keeps the presented CPU frame
-/// for the shell view to paint in the viewer hole, and forwards the same
-/// status the mac feed forwards. The overlays (playhead, timecode, skimmer,
-/// placeholder) stay pending.
+/// ticks the viewer, keeps the presented frame for the shell view to paint
+/// in the viewer hole, and forwards the same status the mac feed forwards.
+/// Ticking is frame-driven while playing (one tick per drawn frame via
+/// `on_next_frame`); a ~100 ms heartbeat covers pauses and scrubbing. The
+/// overlays (playhead, timecode, skimmer, placeholder) stay pending.
 #[cfg(windows)]
 pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let weak = entity.downgrade();
     cx.spawn(async move |cx| {
+        let state = std::rc::Rc::new(std::cell::RefCell::new(FeedLoop {
+            window: None,
+            luid_reported: false,
+            armed: false,
+        }));
         loop {
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(33))
+                .timer(std::time::Duration::from_millis(100))
                 .await;
             if weak
                 .update(cx, |v, cx| {
-                    let Some(viewer) = &v.viewer else {
-                        return;
-                    };
-                    let (status, _) = viewer.tick_and_status(None);
-                    // The engine's presented CPU frame (Windows phase 1):
-                    // premultiplied sRGB8 RGBA, tightly packed, top-down.
-                    // GPUI RenderImage wants BGRA.
-                    if let Some(frame) =
-                        status.frame.as_ref().and_then(|f| f.presented.clone())
-                    {
-                        let mut bgra = frame.rgba.clone();
-                        for p in bgra.chunks_exact_mut(4) {
-                            p.swap(0, 2);
-                        }
-                        if let Some(raw) =
-                            image::RgbaImage::from_raw(frame.width, frame.height, bgra)
-                        {
-                            v.host.borrow().presented_frame.replace(Some(
-                                std::sync::Arc::new(gpui::RenderImage::new(vec![
-                                    image::Frame::new(raw),
-                                ])),
-                            ));
+                    let playing = tick(v, cx);
+                    let mut feed = state.borrow_mut();
+                    if !feed.luid_reported {
+                        let hwnd = v.host.borrow().window.0;
+                        if let Some(luid) = gpui_windows::d3d11_adapter_luid(hwnd) {
+                            // Same adapter → the engine hands shared
+                            // textures; different → it keeps the CPU
+                            // readback (the probe still ran once).
+                            pm_engine_service::prefer_gpu_present(luid);
+                            feed.luid_reported = true;
                         }
                     }
-                    v.tell_presented(status.frame.as_ref());
-                    v.watch_still(status.frame.as_ref(), cx);
-                    if status.frame.is_some() {
-                        cx.notify();
+                    if playing {
+                        if feed.window.is_none() {
+                            feed.window = cx
+                                .windows()
+                                .into_iter()
+                                .find(|h| h.window_id().as_u64() == v.window_key);
+                        }
+                        if !feed.armed && let Some(handle) = feed.window {
+                            feed.armed = true;
+                            let weak2 = weak.clone();
+                            let state2 = std::rc::Rc::clone(&state);
+                            if cx
+                                .update_window(handle, move |_, window, _| {
+                                    window.on_next_frame(move |window, cx| {
+                                        frame_step(window, &weak2, &state2, cx)
+                                    });
+                                })
+                                .is_err()
+                            {
+                                feed.armed = false;
+                            }
+                        }
                     }
                 })
                 .is_err()

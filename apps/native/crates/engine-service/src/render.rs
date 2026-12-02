@@ -644,6 +644,14 @@ pub struct Engine {
     /// A capture of an SDR view: the frame presented without the delivery clip.
     #[cfg(windows)]
     capture_target: Option<wgpu::Texture>,
+    /// The shared texture ring GPUI samples when GPU presentation is on
+    /// (same adapter, `prefer_gpu_present` reported, `PM_VIEWER_CPU` unset);
+    /// `shared_present_failed` latches a failed creation so the CPU path
+    /// stays on without retrying every frame.
+    #[cfg(windows)]
+    shared_present: Option<Arc<SharedPresent>>,
+    #[cfg(windows)]
+    shared_present_failed: bool,
     pub cache_enabled: bool,
     /// Document edition and the equivalent edition for setup-only reads.
     setup_edition: Option<(u64, u64)>,
@@ -824,6 +832,333 @@ struct Staging {
 #[cfg(windows)]
 type Slot = Arc<std::sync::Mutex<Option<Vec<u8>>>>;
 
+/// The ring of shared R8G8B8A8 presentation targets GPUI samples on the
+/// D3D11 side, plus the shared fence whose value guards each write.
+/// `SharedPresent::new` opens them on the engine's D3D12 device once
+/// `prefer_gpu_present` confirms GPUI draws on the same adapter; a failed
+/// creation (or `PM_VIEWER_CPU=1`) keeps the CPU readback. The half-float
+/// presentation target is blitted into a slot per frame — the unorm
+/// conversion gives the same bytes `frame_u8` produced.
+#[cfg(windows)]
+struct SharedPresent {
+    slots: Vec<SharedSlot>,
+    fence: windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    fence_handle: windows::Win32::Foundation::HANDLE,
+    /// Presentation sequence: `fetch_add` picks the slot (`seq % len`) and
+    /// the fence value (`seq + 1`) in one step.
+    next: std::sync::atomic::AtomicU64,
+    /// The engine adapter's packed DXGI LUID, reported with each frame so
+    /// the consumer can re-check it matches its own adapter.
+    luid: u64,
+    /// Unique per ring instance (`SHARED_RING`): reported with each frame
+    /// so the consumer keys its opened views by `(generation, handle)` —
+    /// handle numbers alone are reused once a resized ring's are closed.
+    generation: u64,
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    width: u32,
+    height: u32,
+}
+/// Per-process ring instances: `fetch_add` on each `SharedPresent::new`.
+#[cfg(windows)]
+static SHARED_RING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// One ring slot: the wgpu handle over a shared D3D12 texture and the NT
+/// handle the consumer opens. The handle is engine-owned (closed on drop).
+#[cfg(windows)]
+struct SharedSlot {
+    /// Held only for lifetime: dropping it releases the D3D12 resource.
+    #[expect(dead_code)]
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    handle: windows::Win32::Foundation::HANDLE,
+}
+/// Fullscreen blit: Rgba16Float source → Rgba8Unorm shared slot (the unorm
+/// conversion clamps and rounds exactly as `frame_u8` did).
+#[cfg(windows)]
+const SHARED_BLIT_WGSL: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+struct VertexOut {
+    @builtin(position) position: vec4f,
+    @location(0) uv: vec2f,
+};
+@vertex fn vs(@builtin(vertex_index) index: u32) -> VertexOut {
+    var out: VertexOut;
+    let p = vec2f(
+        f32((index << 1u) & 2u) * 2.0 - 1.0,
+        f32(index & 2u) * 2.0 - 1.0,
+    );
+    out.position = vec4f(p, 0.0, 1.0);
+    out.uv = vec2f((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
+    return out;
+}
+@fragment fn fs(in: VertexOut) -> @location(0) vec4f {
+    let size = vec2i(textureDimensions(src));
+    return textureLoad(src, vec2i(in.uv * vec2f(size)), 0);
+}
+"#;
+#[cfg(windows)]
+impl SharedPresent {
+    fn new(gpu: &Gpu, width: u32, height: u32) -> Result<Self> {
+        use anyhow::Context;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::PCWSTR;
+        /// `GENERIC_ALL`: the consuming D3D11 device opens with full access.
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        unsafe {
+            let hal = gpu
+                .device
+                .as_hal::<wgpu_hal::api::Dx12>()
+                .context("engine device is not D3D12")?;
+            let raw = hal.raw_device().clone();
+            drop(hal);
+            let size = wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
+                CreationNodeMask: 1,
+                VisibleNodeMask: 1,
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Alignment: 0,
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: width as u64,
+                Height: height,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                    | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+            };
+            let mut slots = Vec::with_capacity(3);
+            for _ in 0..3 {
+                let mut resource: Option<ID3D12Resource> = None;
+                raw.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_SHARED,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut resource,
+                )?;
+                let resource =
+                    resource.context("shared texture creation returned nothing")?;
+                let handle =
+                    raw.CreateSharedHandle(&resource, None, GENERIC_ALL, PCWSTR::null())?;
+                let hal_texture = wgpu_hal::dx12::Device::texture_from_raw(
+                    resource,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    wgpu::TextureDimension::D2,
+                    size,
+                    1,
+                    1,
+                );
+                let texture = gpu
+                    .device
+                    .create_texture_from_hal::<wgpu_hal::api::Dx12>(
+                        hal_texture,
+                        &wgpu::TextureDescriptor {
+                            label: Some("viewer shared present"),
+                            size,
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                            view_formats: &[],
+                        },
+                        wgpu::TextureUses::UNINITIALIZED,
+                    );
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                slots.push(SharedSlot {
+                    texture,
+                    view,
+                    handle,
+                });
+            }
+            let fence = raw.CreateFence(0, D3D12_FENCE_FLAG_SHARED)?;
+            let fence_handle =
+                raw.CreateSharedHandle(&fence, None, GENERIC_ALL, PCWSTR::null())?;
+            let layout = gpu
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("viewer shared blit"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    }],
+                });
+            let module = gpu
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("viewer shared blit"),
+                    source: wgpu::ShaderSource::Wgsl(SHARED_BLIT_WGSL.into()),
+                });
+            let pipeline_layout =
+                gpu.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("viewer shared blit"),
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    });
+            let pipeline = gpu
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("viewer shared blit"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            Ok(Self {
+                slots,
+                fence,
+                fence_handle,
+                next: std::sync::atomic::AtomicU64::new(0),
+                luid: gpu.registry_id.unwrap_or(0),
+                generation: SHARED_RING.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                layout,
+                pipeline,
+                width,
+                height,
+            })
+        }
+    }
+    /// Encode the blit of `src` (the mastered Rgba16Float frame) into the
+    /// next ring slot; returns `(slot, fence value)` for the report.
+    fn blit(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        device: &wgpu::Device,
+        src: &wgpu::Texture,
+    ) -> (usize, u64) {
+        let seq = self
+            .next
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let slot = (seq as usize) % self.slots.len();
+        let view = src.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("viewer shared blit"),
+            layout: &self.layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("viewer shared blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.slots[slot].view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        (slot, seq + 1)
+    }
+    /// Stage a `Signal` on `queue` for the value `blit` returned, so the
+    /// consumer's fence wait unblocks when this submission completes.
+    fn signal(&self, queue: &wgpu::Queue, value: u64) {
+        unsafe {
+            if let Some(hal) = queue.as_hal::<wgpu_hal::api::Dx12>() {
+                hal.add_signal_fence(self.fence.clone(), value);
+            }
+        }
+    }
+}
+#[cfg(windows)]
+impl Drop for SharedPresent {
+    fn drop(&mut self) {
+        unsafe {
+            for slot in &self.slots {
+                let _ = windows::Win32::Foundation::CloseHandle(slot.handle);
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(self.fence_handle);
+        }
+    }
+}
+#[cfg(windows)]
+unsafe impl Send for SharedPresent {}
+#[cfg(windows)]
+unsafe impl Sync for SharedPresent {}
+
+#[cfg(windows)]
+impl Engine {
+    /// The shared presentation ring for `output`, created on first use once
+    /// `crate::gpu_present_wanted` approves (GPUI's adapter reported by
+    /// `prefer_gpu_present` matches the engine's, `PM_VIEWER_CPU` unset).
+    /// `None` keeps the CPU readback; a creation failure latches so it is
+    /// not retried every frame.
+    fn shared_present(&mut self, width: u32, height: u32) -> Option<Arc<SharedPresent>> {
+        if self.shared_present_failed || !crate::gpu_present_wanted(self.gpu.registry_id) {
+            return None;
+        }
+        match &self.shared_present {
+            Some(shared) if shared.width == width && shared.height == height => {
+                return Some(shared.clone())
+            }
+            _ => {}
+        }
+        match SharedPresent::new(&self.gpu, width, height) {
+            Ok(shared) => {
+                self.shared_present = Some(Arc::new(shared));
+                eprintln!("viewer: shared GPU presentation on ({width}x{height})");
+                self.shared_present.clone()
+            }
+            Err(error) => {
+                self.shared_present_failed = true;
+                eprintln!("viewer: shared GPU presentation off, CPU readback stays: {error:#}");
+                None
+            }
+        }
+    }
+}
+
 pub struct Submission {
     #[cfg(target_os = "macos")]
     pub drawable: Option<metal::MetalDrawable>,
@@ -857,6 +1192,14 @@ pub struct Submission {
     /// The presented frame's CPU image at completion (`drawable.is_some()`).
     #[cfg(windows)]
     frame_slot: Arc<std::sync::Mutex<Option<Arc<crate::PresentedFrame>>>>,
+    /// GPU presentation: the ring this frame blitted into, its slot and the
+    /// fence value to signal at submit (`drawable.is_some()` when GPU
+    /// presentation is active — then `staging` carries no `Frame`).
+    #[cfg(windows)]
+    shared: Option<(Arc<SharedPresent>, usize, u64)>,
+    /// The `SharedPresented` for `FrameReport::presented_gpu`, set at submit.
+    #[cfg(windows)]
+    gpu_frame_slot: Arc<std::sync::Mutex<Option<Arc<crate::SharedPresented>>>>,
     /// The readback's half-float bytes at completion (`readback.is_some()`).
     #[cfg(windows)]
     pixels_slot: Slot,
@@ -1570,6 +1913,10 @@ impl Engine {
             media_look: crate::render_cache::MEDIA_RECHECK,
             offscreen: None,
             capture_target: None,
+            #[cfg(windows)]
+            shared_present: None,
+            #[cfg(windows)]
+            shared_present_failed: false,
             cache_enabled: true,
             setup_edition: None,
             camera_motion: false,
@@ -2983,6 +3330,14 @@ impl Engine {
             trace.lock().unwrap().drawable_asked = now();
             let drawable = layer.map(|_| CpuDrawable);
             trace.lock().unwrap().drawable_acquired = now();
+            // GPU presentation: when GPUI can sample shared textures (same
+            // adapter reported through `prefer_gpu_present`) each drawable
+            // frame blits into the ring below and the CPU readback is
+            // skipped. Looked up before the `offscreen` borrow begins.
+            let gpu_shared = drawable
+                .is_some()
+                .then(|| self.shared_present(output.width, output.height))
+                .flatten();
             // The presentation target: what the macOS drawable holds,
             // RGBA16F. CPU-readback output keeps the configured size.
             if self
@@ -3001,8 +3356,11 @@ impl Engine {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba16Float,
+                    // TEXTURE_BINDING: the shared-presentation blit samples
+                    // this texture (Windows; a no-op cost elsewhere).
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::COPY_SRC,
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 }));
             }
@@ -3124,6 +3482,10 @@ impl Engine {
                 destination,
                 &params,
             );
+            let shared = gpu_shared.map(|shared| {
+                let (slot, value) = shared.blit(&mut encoder, &self.gpu.device, destination);
+                (shared, slot, value)
+            });
             // wgpu copies to a buffer in 256-byte rows.
             let copy_out = |encoder: &mut wgpu::CommandEncoder,
                             device: &wgpu::Device,
@@ -3167,8 +3529,9 @@ impl Engine {
             };
             let mut staging = Vec::new();
             // The frame the app paints is the presented picture: read back
-            // whatever this frame's destination is.
-            if drawable.is_some() {
+            // whatever this frame's destination is — unless GPU
+            // presentation already handed it to GPUI (`shared`).
+            if drawable.is_some() && shared.is_none() {
                 staging.push(copy_out(
                     &mut encoder,
                     &self.gpu.device,
@@ -3241,6 +3604,8 @@ impl Engine {
                 queue: self.gpu.queue.clone(),
                 staging,
                 frame_slot: Arc::default(),
+                shared,
+                gpu_frame_slot: Arc::default(),
                 pixels_slot: Arc::default(),
                 done: Arc::default(),
                 width: output.width,
@@ -3806,6 +4171,10 @@ impl Submission {
     pub fn cpu_frame(&self) -> Option<Arc<crate::PresentedFrame>> {
         self.frame_slot.lock().unwrap().clone()
     }
+    /// The presented frame as shared GPU handles, once `submit` ran.
+    pub fn gpu_frame(&self) -> Option<Arc<crate::SharedPresented>> {
+        self.gpu_frame_slot.lock().unwrap().clone()
+    }
     /// The readback's tightly packed little-endian half floats.
     fn halves(&self) -> Vec<u16> {
         let slot = self.pixels_slot.lock().unwrap();
@@ -3836,7 +4205,25 @@ impl Submission {
         if self.drawable.is_some() {
             self.trace.lock().unwrap().present_requested = now();
         }
+        // GPU presentation: the signal is enqueued after this submit's
+        // command lists, so GPUI's fence wait unblocks exactly when the
+        // blit (and the rest of the frame) is done on the GPU.
+        if let Some((shared, _, value)) = &self.shared {
+            shared.signal(&self.queue, *value);
+        }
         self.queue.submit([encoder.finish()]);
+        if let Some((shared, slot, value)) = &self.shared {
+            *self.gpu_frame_slot.lock().unwrap() =
+                Some(Arc::new(crate::SharedPresented {
+                    texture: shared.slots[*slot].handle.0 as usize,
+                    fence: shared.fence_handle.0 as usize,
+                    value: *value,
+                    generation: shared.generation,
+                    width: shared.width,
+                    height: shared.height,
+                    adapter_luid: shared.luid,
+                }));
+        }
         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(self.staging.len()));
         for staging in &self.staging {
             let pending = pending.clone();
