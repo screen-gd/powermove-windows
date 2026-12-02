@@ -49,6 +49,7 @@ fn seek_fixtures() {
 
 /// Cancellation can stop a seek after reset, before any picture is fed.
 /// EOS must also finish when the next operation is another reset or teardown.
+#[cfg(target_os = "macos")]
 #[test]
 fn videotoolbox_reset_without_a_following_picture() {
     use pm_media::decode::service::MediaSource;

@@ -175,6 +175,13 @@ impl PlanarLayout {
 
 struct Opaque {
     pool: FramePool,
+    /// The decoder asks for D3D11VA surfaces in `get_format`.
+    #[cfg(windows)]
+    hardware: bool,
+    /// FFmpeg offered no D3D11VA surfaces (its hwaccel failed to start), so
+    /// the decoder fell back to a software format.
+    #[cfg(windows)]
+    refused: std::sync::atomic::AtomicBool,
 }
 
 unsafe extern "C" fn get_buffer2(
@@ -234,12 +241,33 @@ unsafe extern "C" fn release(opaque: *mut c_void, _data: *mut u8) {
     unsafe { drop(Box::from_raw(opaque as *mut SlotRef)) }
 }
 
-/// Picks the first software format the decoder offers.
+/// Picks the first software format the decoder offers. A hardware decoder
+/// (Windows) picks D3D11VA surfaces when they are offered; FFmpeg leaves
+/// them out after its hwaccel fails to start, and the decoder then goes on
+/// in software.
 unsafe extern "C" fn get_format(
     _ctx: *mut ff::AVCodecContext,
     fmt: *const ff::AVPixelFormat,
 ) -> ff::AVPixelFormat {
     unsafe {
+        #[cfg(windows)]
+        {
+            let op = &*((*_ctx).opaque as *const Opaque);
+            if op.hardware {
+                let mut p = fmt;
+                while *p != ff::AV_PIX_FMT_NONE {
+                    if *p == ff::AV_PIX_FMT_D3D11 {
+                        return *p;
+                    }
+                    p = p.add(1);
+                }
+                if !op.refused.swap(true, std::sync::atomic::Ordering::Relaxed)
+                    && std::env::var_os("PM_MEDIA_TRACE").is_some()
+                {
+                    eprintln!("D3D11VA refused; decoding in software");
+                }
+            }
+        }
         let mut p = fmt;
         while *p != ff::AV_PIX_FMT_NONE {
             let d = ff::av_pix_fmt_desc_get(*p);
@@ -293,6 +321,13 @@ pub struct FfDecoder {
     pub corrupt: usize,
     /// Interlacing of the last decoded frame.
     pub last_fields: FieldFlags,
+    /// A D3D11VA decoder's copier of surfaces to the CPU (Windows).
+    #[cfg(windows)]
+    download: Option<super::hw::Download>,
+    /// The hardware decoder stands for one whose device was lost: every
+    /// later call fails (Windows; see [`FfDecoder::invalidate_hardware`]).
+    #[cfg(windows)]
+    lost: bool,
 }
 
 unsafe impl Send for FfDecoder {}
@@ -328,6 +363,64 @@ impl FfDecoder {
         threads: i32,
         purpose: crate::vt::DecodePurpose,
     ) -> Result<Self> {
+        Self::open(input, stream, name, pool, threads, purpose, false)
+    }
+
+    /// Opens a D3D11VA hardware decoder for stream `stream` (H.264, HEVC,
+    /// VP9 or AV1) on the process's shared device. Fails when the GPU has
+    /// no decoder for the stream's profile, size and depth, or the decoder
+    /// does not open; the caller then uses a software backend. Frames come
+    /// out as the software decoders' (planar `yuv420p` or `yuv420p10le`).
+    #[cfg(windows)]
+    pub fn new_d3d11va(
+        input: &Input,
+        stream: usize,
+        pool: FramePool,
+        threads: i32,
+        purpose: crate::vt::DecodePurpose,
+    ) -> Result<Self> {
+        let par = input.par(stream);
+        let name = super::hw::decoder_name(unsafe { (*par).codec_id })
+            .ok_or_else(|| MediaError::unsupported("D3D11VA decodes H.264, HEVC, VP9 and AV1"))?;
+        unsafe { super::hw::supports(par) }.map_err(MediaError::unsupported)?;
+        Self::open(input, stream, Some(name), pool, threads, purpose, true)
+    }
+
+    /// Whether the decoder decodes on the GPU: it was opened with
+    /// [`FfDecoder::new_d3d11va`] and FFmpeg has not fallen back to software.
+    pub fn hardware(&self) -> bool {
+        #[cfg(windows)]
+        unsafe {
+            let op = &*((*self.ctx).opaque as *const Opaque);
+            op.hardware && !op.refused.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        #[cfg(not(windows))]
+        false
+    }
+
+    /// Makes a hardware decoder fail from now on, as it does when the GPU
+    /// resets or the device is removed, so the caller replaces it. `false`
+    /// (and no change) for software decoders. For tests.
+    pub fn invalidate_hardware(&mut self) -> bool {
+        #[cfg(windows)]
+        if self.download.is_some() {
+            self.lost = true;
+            return true;
+        }
+        false
+    }
+
+    fn open(
+        input: &Input,
+        stream: usize,
+        name: Option<&str>,
+        pool: FramePool,
+        threads: i32,
+        purpose: crate::vt::DecodePurpose,
+        hardware: bool,
+    ) -> Result<Self> {
+        #[cfg(not(windows))]
+        let _ = hardware;
         unsafe {
             let par = input.par(stream);
             let codec = match name {
@@ -363,7 +456,32 @@ impl FfDecoder {
             {
                 (*ctx).thread_type = ff::FF_THREAD_SLICE as i32;
             }
-            let op = Box::into_raw(Box::new(Opaque { pool: pool.clone() }));
+            #[cfg(windows)]
+            if hardware {
+                let device = super::hw::device()
+                    .and_then(|d| {
+                        if super::hw::has_d3d11va(codec) {
+                            Ok(d)
+                        } else {
+                            Err("the FFmpeg decoder has no D3D11VA hwaccel".into())
+                        }
+                    })
+                    .map_err(MediaError::unsupported);
+                match device {
+                    Ok(d) => (*ctx).hw_device_ctx = ff::av_buffer_ref(d),
+                    Err(e) => {
+                        ff::avcodec_free_context(&mut ctx);
+                        return Err(e);
+                    }
+                }
+            }
+            let op = Box::into_raw(Box::new(Opaque {
+                pool: pool.clone(),
+                #[cfg(windows)]
+                hardware,
+                #[cfg(windows)]
+                refused: Default::default(),
+            }));
             (*ctx).opaque = op as *mut c_void;
             (*ctx).get_format = Some(get_format);
             (*ctx).get_buffer2 = Some(get_buffer2);
@@ -390,6 +508,10 @@ impl FfDecoder {
                 copies: 0,
                 corrupt: 0,
                 last_fields: FieldFlags::default(),
+                #[cfg(windows)]
+                download: hardware.then(super::hw::Download::new),
+                #[cfg(windows)]
+                lost: false,
             })
         }
     }
@@ -405,6 +527,10 @@ impl FfDecoder {
 
     /// Sends one packet (`None` drains) and appends every frame now available.
     pub fn send(&mut self, p: Option<&Packet>, out: &mut Vec<DecodedFrame>) -> Result<()> {
+        #[cfg(windows)]
+        if self.lost {
+            return Err(MediaError::unsupported("the D3D11VA device was lost"));
+        }
         unsafe {
             match p {
                 Some(p) => {
@@ -485,9 +611,32 @@ impl FfDecoder {
                 } else {
                     (*self.frame).best_effort_timestamp
                 };
+                // D3D11VA surfaces: queued for copying to the CPU, where they
+                // are laid out as software frames; the surface goes back to
+                // the decoder at once.
+                #[cfg(windows)]
+                if let Some(download) = &mut self.download {
+                    if (*self.frame).format == ff::AV_PIX_FMT_D3D11 {
+                        let full = (*self.frame).color_range == ff::AVCOL_RANGE_JPEG;
+                        let range = if full { Range::Full } else { Range::Limited };
+                        let r = download.push(&self.pool, self.frame, pts, range, out);
+                        ff::av_frame_unref(self.frame);
+                        r?;
+                        self.copies += 1;
+                        continue;
+                    }
+                    // Software frames after FFmpeg dropped the hwaccel.
+                    download.finish(&self.pool, out)?;
+                }
                 let f = ff::av_frame_alloc();
                 ff::av_frame_move_ref(f, self.frame);
                 out.push(self.adopt(pts, f)?);
+            }
+            #[cfg(windows)]
+            if self.draining
+                && let Some(download) = &mut self.download
+            {
+                download.finish(&self.pool, out)?;
             }
         }
         Ok(())
@@ -581,6 +730,10 @@ impl FfDecoder {
     pub fn flush(&mut self) {
         unsafe { ff::avcodec_flush_buffers(self.ctx) };
         self.draining = false;
+        #[cfg(windows)]
+        if let Some(download) = &mut self.download {
+            download.clear();
+        }
     }
 }
 

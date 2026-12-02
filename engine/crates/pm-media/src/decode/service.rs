@@ -496,8 +496,11 @@ impl SessionGuard<'_> {
         stop: &mut dyn FnMut(super::session::Progress) -> bool,
         failed: Result<Option<DecodedFrame>>,
     ) -> Result<Option<DecodedFrame>> {
+        // D3D11VA (Windows) recovers the same way, from a failed surface
+        // transfer or a lost device.
+        let hardware = |b: Backend| matches!(b, Backend::VideoToolbox | Backend::D3d11va);
         let old = self.session.as_mut().unwrap();
-        if old.replacement || old.decoder_info().backend != Backend::VideoToolbox {
+        if old.replacement || !hardware(old.decoder_info().backend) {
             return failed;
         }
         // Its hardware session is the replacement's to take.
@@ -505,7 +508,7 @@ impl SessionGuard<'_> {
         old.replacement = true;
         let software = super::backends(&self.source.info, &self.source.index)
             .into_iter()
-            .find(|b| *b != Backend::VideoToolbox);
+            .find(|b| !hardware(*b));
         let mut last = failed;
         for prefer in [None, software] {
             if prefer.is_none() && last.is_ok() {
