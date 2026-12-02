@@ -61,6 +61,26 @@ impl Gpu {
     pub fn new(label: &str) -> Result<Gpu, DeviceError> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = BACKENDS;
+        #[cfg(windows)]
+        {
+            // wgpu's `Auto` resolves to FXC when no dxcompiler.dll is found on
+            // the loader path, and FXC takes minutes per shader on the render
+            // graph's programs — a first render looks hung. The engine cache
+            // ships DXC (`env.ps1` also puts it on PATH); point at it directly
+            // so a dev run without the environment loaded still uses DXC.
+            let dxc = std::env::var_os("PM_ENGINE_CACHE")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("LOCALAPPDATA")
+                        .map(|d| std::path::PathBuf::from(d).join("powermove-engine"))
+                })
+                .map(|cache| cache.join("dxc").join("dxcompiler.dll"));
+            if let Some(dxc) = dxc.filter(|p| p.is_file()) {
+                desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc {
+                    dxc_path: dxc.to_string_lossy().into_owned(),
+                };
+            }
+        }
         let instance = wgpu::Instance::new(desc);
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
