@@ -3,6 +3,7 @@
 pub mod canvas_text;
 pub mod host;
 pub mod native_control;
+pub mod overlay;
 pub mod popup;
 pub mod sheet;
 pub mod text;

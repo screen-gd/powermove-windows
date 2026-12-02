@@ -204,6 +204,16 @@ pub fn chrome(
     for (i, (command, icon, label)) in segments.iter().enumerate() {
         let selected = *command == tool;
         let menu = i == SHAPE_SEGMENT as usize && !vector;
+        // The shape segment shows the chosen variant's glyph.
+        let icon = if menu {
+            SHAPES
+                .iter()
+                .find(|(variant, ..)| *variant == host.borrow().shape_variant.borrow().as_str())
+                .map(|(.., glyph)| glyph)
+                .unwrap_or(icon)
+        } else {
+            icon
+        };
         let width = TOOL_SEGMENT as f32 + if menu { SEGMENT_MENU_INDICATOR as f32 } else { 0. };
         let host_for_tool = host.clone();
         let host_for_menu = host.clone();
