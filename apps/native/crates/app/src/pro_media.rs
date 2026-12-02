@@ -772,7 +772,10 @@ fn earlier_recipe(inner: &Inner, content: &str, original: &Path) -> Vec<Renditio
 /// The FFmpeg pair pm-proxy encodes with.
 pub(crate) fn ffmpeg() -> Option<(PathBuf, PathBuf)> {
     let pair = |dir: &Path| {
-        let (f, p) = (dir.join("ffmpeg"), dir.join("ffprobe"));
+        let (f, p) = (
+            dir.join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX)),
+            dir.join(format!("ffprobe{}", std::env::consts::EXE_SUFFIX)),
+        );
         (f.is_file() && p.is_file()).then_some((f, p))
     };
     if let Some(f) = std::env::var_os("POWERMOVE_FFMPEG").map(PathBuf::from)

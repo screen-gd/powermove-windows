@@ -39,7 +39,7 @@ fn helper() -> PathBuf {
             if directory.ends_with("deps") {
                 directory.pop();
             }
-            directory.join("pm-store-helper")
+            directory.join(format!("pm-store-helper{}", std::env::consts::EXE_SUFFIX))
         })
 }
 

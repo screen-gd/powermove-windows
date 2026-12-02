@@ -147,8 +147,9 @@ pub use macos::{
 };
 #[cfg(windows)]
 pub use win::{
-    Finish, Gate, OpenUrls, left_button_held, open_editor, run, run_gated, run_integrated,
-    run_with_device, smoke, tokens,
+    Finish, Gate, OpenUrls, forward_to_running, instance_key, left_button_held,
+    listen_for_instances,
+    open_editor, run, run_gated, run_integrated, run_with_device, smoke, tokens,
 };
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub use macos::capture_app;

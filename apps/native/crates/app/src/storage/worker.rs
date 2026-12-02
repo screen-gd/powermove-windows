@@ -65,7 +65,27 @@ pub(super) fn record_first(profile: &Path, bytes: u64) -> std::io::Result<()> {
     writeln!(receipt, "{bytes}")?;
     receipt.as_file().sync_all()?;
     receipt.persist(profile.join(RECEIPT))?;
-    fs::File::open(profile)?.sync_all()
+    sync_dir(profile)
+}
+
+/// `File::open(dir).sync_all()` makes a directory's entries durable on
+/// Unix; on Windows a directory handle needs backup semantics and write
+/// access to flush.
+fn sync_dir(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(path)?.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?
+            .sync_all()
+    }
 }
 
 /// The receipt uses the same disk-block measurement as Settings › Storage.

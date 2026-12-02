@@ -36,12 +36,16 @@ pub fn store() -> Option<&'static Store> {
 /// The runtime folder: the bundle's `Resources/transcribe`, else
 /// `PM_TRANSCRIBE_RUNTIME` (development).
 fn runtime_dir() -> Option<PathBuf> {
-    let bundled = std::env::current_exe()
-        .ok()?
-        .parent()?
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    // macOS: Contents/MacOS/exe → Contents/Resources/transcribe.
+    // Windows: the runtime folder ships next to the exe.
+    #[cfg(target_os = "macos")]
+    let bundled = exe_dir
         .parent()
-        .map(|c| c.join("Resources").join("transcribe"))
-        .filter(|d| d.join("contract.json").is_file());
+        .map(|c| c.join("Resources").join("transcribe"));
+    #[cfg(not(target_os = "macos"))]
+    let bundled = Some(exe_dir.join("transcribe"));
+    let bundled = bundled.filter(|d| d.join("contract.json").is_file());
     bundled.or_else(|| {
         std::env::var_os("PM_TRANSCRIBE_RUNTIME")
             .map(PathBuf::from)

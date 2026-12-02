@@ -2213,7 +2213,6 @@ dependencies = [
  "ctor",
  "derive_more",
  "derive_setters",
- "embed-resource",
  "etagere",
  "foreign-types",
  "futures",
@@ -5749,6 +5748,7 @@ dependencies = [
  "blake3",
  "block2 0.6.2",
  "ed25519-dalek",
+ "embed-resource",
  "flate2",
  "foreign-types",
  "fs2",
@@ -6294,6 +6294,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

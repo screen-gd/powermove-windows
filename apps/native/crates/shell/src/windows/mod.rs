@@ -45,6 +45,8 @@ pub type Gate = Box<dyn FnOnce(Finish, &mut App)>;
 /// in arrival order.
 pub type OpenUrls = Rc<dyn Fn(Vec<String>, &mut App)>;
 /// As `run_integrated`, with no editor window until `gate` calls its `Finish`.
+/// With `listen_for_instances` active, a second launch's
+/// `forward_to_running` hands its documents here instead.
 pub fn run_gated(
     factory: integration::Factory,
     gate: Gate,
@@ -58,6 +60,146 @@ pub fn run_gated(
         Some(open_urls),
         Some(drop_directory),
     )
+}
+/// A named pipe per profile carries a second launch's documents to the
+/// running app (`forward_to_running`).
+fn instance_pipe(key: &str) -> String {
+    format!(r"\\.\pipe\powermove-open-{key}")
+}
+/// The `key` of `instance_pipe` for a profile folder: its canonical path's
+/// hash, so two profiles never share a pipe.
+pub fn instance_key(profile: &std::path::Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let canonical =
+        std::fs::canonicalize(profile).unwrap_or_else(|_| profile.to_path_buf());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    canonical
+        .to_string_lossy()
+        .to_lowercase()
+        .hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+/// A second launch writes its documents (file URLs, `powermove://` links,
+/// one per line) to the running app's pipe. True when a running app took
+/// them: this launch exits, the running one opens them.
+pub fn forward_to_running(key: &str, urls: &[String]) -> bool {
+    use std::io::Write;
+    let name = instance_pipe(key);
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // ERROR_FILE_NOT_FOUND fast when no app listens; ERROR_PIPE_BUSY while
+    // it is mid-connection gets the wait.
+    // The running app listens from its first seconds
+    // (`listen_for_instances`); a launch racing that start waits briefly
+    // for the pipe to appear rather than opening a second app over the
+    // same profile.
+    let mut ready = false;
+    for _ in 0..10 {
+        ready = unsafe {
+            windows::Win32::System::Pipes::WaitNamedPipeW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                500,
+            )
+        }
+        .as_bool();
+        if ready {
+            break;
+        }
+        // No pipe at all means the other process is either absent or still
+        // starting; wait briefly, then give up to it being absent.
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(231) | Some(2) => std::thread::sleep(std::time::Duration::from_millis(200)),
+            _ => return false,
+        }
+    }
+    if !ready {
+        return false;
+    }
+    let Ok(mut pipe) = std::fs::OpenOptions::new().write(true).open(&name) else {
+        eprintln!(
+            "single-instance forward: open: {}",
+            std::io::Error::last_os_error()
+        );
+        return false;
+    };
+    for url in urls {
+        if writeln!(pipe, "{url}").is_err() {
+            return false;
+        }
+    }
+    true
+}
+/// Deliveries a `listen_for_instances` pipe collected before `run` began.
+static INSTANCE_RX: std::sync::OnceLock<async_channel::Receiver<Vec<String>>> =
+    std::sync::OnceLock::new();
+/// Starts this profile's instance pipe: a second launch's
+/// `forward_to_running` lands on the queue `launch` drains into the
+/// OpenUrls callback. Call it early — the pipe must exist before the app
+/// finishes starting, not once its windows are up.
+pub fn listen_for_instances(key: String) {
+    let (tx, rx) = async_channel::unbounded();
+    if INSTANCE_RX.set(rx).is_err() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("pm-instance".into())
+        .spawn(move || serve_instance(key, tx));
+}
+/// The running app's end of `forward_to_running`: a fresh pipe instance
+/// per connection, each read to EOF as UTF-8 lines fed into `urls`.
+fn serve_instance(key: String, urls: async_channel::Sender<Vec<String>>) {
+    use std::io::Read;
+    use std::os::windows::io::FromRawHandle;
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
+        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+    /// `PIPE_ACCESS_INBOUND` of the open mode: the app only reads clients'
+    /// documents.
+    const INBOUND: FILE_FLAGS_AND_ATTRIBUTES = FILE_FLAGS_AND_ATTRIBUTES(0x0000_0001);
+    let name = instance_pipe(&key);
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    loop {
+        // SAFETY: a valid NUL-terminated name and plain pipe constants.
+        let handle = unsafe {
+            CreateNamedPipeW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                INBOUND,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                1 << 15,
+                1 << 15,
+                0,
+                None,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            eprintln!(
+                "single-instance pipe: CreateNamedPipeW: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        // Blocks for a client; an already-connected one counts.
+        let connected = unsafe { ConnectNamedPipe(handle, None) };
+        if connected.is_err()
+            && std::io::Error::last_os_error().raw_os_error() != Some(535)
+        {
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
+            continue;
+        }
+        // SAFETY: `handle` is a live pipe handle this thread owns.
+        let mut file = unsafe { std::fs::File::from_raw_handle(handle.0 as _) };
+        let mut text = String::new();
+        let _ = file.read_to_string(&mut text);
+        let received: Vec<String> = text
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let _ = urls.try_send(received);
+    }
 }
 fn launch(
     smoke: bool,
@@ -78,9 +220,19 @@ fn launch(
     // A cold start delivers its documents before `run`'s callback: listen
     // first, hand them over once the app exists.
     let (urls_tx, urls_rx) = async_channel::unbounded::<Vec<String>>();
+    let instance_tx = urls_tx.clone();
     app.on_open_urls(move |urls| {
         let _ = urls_tx.try_send(urls);
     });
+    // Documents a second launch forwarded before `run` began.
+    if let Some(instance_rx) = INSTANCE_RX.get().cloned() {
+        let tx = instance_tx;
+        std::thread::spawn(move || {
+            while let Ok(urls) = instance_rx.recv_blocking() {
+                let _ = tx.send_blocking(urls);
+            }
+        });
+    }
     if !smoke {
         app.on_reopen(move |cx| {
             reopen_editor(cx);
@@ -90,7 +242,15 @@ fn launch(
         if let Some(open_urls) = open_urls {
             cx.spawn(async move |cx| {
                 while let Ok(urls) = urls_rx.recv().await {
-                    cx.update(|cx| open_urls(urls, cx));
+                    cx.update(|cx| {
+                        // An empty delivery is a bare second launch: bring a
+                        // window up, as the Dock click's reopen does.
+                        if urls.is_empty() {
+                            reopen_editor(cx);
+                        } else {
+                            open_urls(urls, cx);
+                        }
+                    });
                 }
             })
             .detach();

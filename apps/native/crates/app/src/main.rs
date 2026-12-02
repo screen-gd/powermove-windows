@@ -1,4 +1,5 @@
 #![cfg_attr(test, recursion_limit = "256")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 // Rust allocations use the system allocator. The bundle launches with
 // `MallocLargeCache=0` (Info.plist LSEnvironment, `packaging/package.py`), so
@@ -531,6 +532,7 @@ fn main() -> Result<()> {
     let eval_host = args.iter().any(|a| a == "--listen");
     let mut eval_exports = None;
     let mut launch = None;
+    let mut launch_link = None;
     let mut agent_run = None;
     let mut profile = std::env::var_os("PM_NATIVE_PROFILE").map(PathBuf::from);
     let mut lane_flags: Vec<&'static str> = Vec::new();
@@ -564,8 +566,17 @@ fn main() -> Result<()> {
         } else if args[i].to_string_lossy().starts_with('-') {
             anyhow::bail!("Unknown argument: {}", args[i].to_string_lossy());
         } else {
-            anyhow::ensure!(launch.is_none(), "Open one launch path at a time");
-            launch = Some(PathBuf::from(&args[i]));
+            anyhow::ensure!(
+                launch.is_none() && launch_link.is_none(),
+                "Open one launch path at a time"
+            );
+            // A protocol handler's argument is a link (`powermove://…`), a
+            // shell association's is a file path.
+            if args[i].to_string_lossy().contains("://") {
+                launch_link = Some(args[i].to_string_lossy().into_owned());
+            } else {
+                launch = Some(PathBuf::from(&args[i]));
+            }
         }
         i += 1;
     }
@@ -612,6 +623,25 @@ fn main() -> Result<()> {
         "Use an absolute isolated native profile"
     );
     let exports = export_folder(&profile, std::env::var_os("HOME"));
+    // Windows: one running app per profile opens the documents a later
+    // launch was started with (Explorer's .pmv association, a
+    // powermove:// link); that launch forwards and exits.
+    #[cfg(windows)]
+    let _instance_gate = {
+        let key = pm_shell::instance_key(&profile);
+        let mut urls: Vec<String> = launch_link.iter().cloned().collect();
+        if let Some(file) = &launch
+            && let Ok(url) = url::Url::from_file_path(file)
+        {
+            urls.push(url.to_string());
+        }
+        if pm_shell::forward_to_running(&key, &urls) {
+            return Ok(());
+        }
+        // No running app: this one listens from here on, before the engine
+        // start costs the seconds a racing launch would wait through.
+        pm_shell::listen_for_instances(key);
+    };
     if mcp_mode {
         if pm_mcp::transport::has_running_host(&profile)? {
             anyhow::ensure!(
@@ -729,6 +759,9 @@ fn main() -> Result<()> {
     pm_shell::set_tabs_mode(tabs::setting(&handle));
     // The command-line project opens in the first window only.
     let launch = Cell::new(launch);
+    // A protocol-handler link queues through the same OpenUrls entry as a
+    // second launch's forwarded documents.
+    let launch_link = Cell::new(launch_link);
     let drop_directory = profile.join("media/received");
     let factory: pm_shell::integration::Factory = Rc::new({
             let engine = engine.clone();
@@ -828,6 +861,9 @@ fn main() -> Result<()> {
                 playback::install(&entity, cx);
                 #[cfg(debug_assertions)]
                 memory_review::install(&entity, service.clone(), cx);
+                if let Some(link) = launch_link.take() {
+                    entry::receive(vec![link], cx);
+                }
                 let opening = entry::take_for_new_window(cx)
                     .or_else(|| launch.take().map(entry::Pending::File));
                 entity.update(cx, |v, cx| v.initialize(opening, cx));
