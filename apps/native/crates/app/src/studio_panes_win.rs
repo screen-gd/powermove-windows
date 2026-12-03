@@ -1,23 +1,41 @@
-//! Windows: the AppKit pane popouts and their menus are macOS-only. The
-//! portable bookkeeping (`PaneScenes`, looks, the flat-view snapshot) is
-//! verbatim; the pane sync methods are pending.
+//! Studio 3D views (3d-studio.md §2) on Windows: 1, 2 or 4 panes in the
+//! viewer, verbatim with the macOS bookkeeping. Each extra pane is a
+//! borderless GPUI window owned by the editor and kept over its viewer
+//! tile (`viewer2::Popout::embed`); its camera and Fast/Quality are chosen
+//! from a pull-down in its corner, a `v4_native` menu in the editor window
+//! where AppKit has an `NSPopUpButton`. The panes follow the document and
+//! transport but never edit the shot or Undo.
 use crate::session::Controller;
+use crate::viewer2::{PaneMenu, Popout};
 use gpui::Context;
-use pm_engine_service::studio::{Axis, Preview};
+use pm_engine_service::studio::{Axis, Pane as EnginePane, Preview, ViewCamera};
 use pm_scene3d::navigation::Vec3;
+use std::rc::Rc;
 
-/// Studio 3D views beyond the first: none can open on Windows yet.
-pub struct Pane;
-
-/// Whether the scene worker should run for `views` panes. A single view never
-/// enters it, including while a closed extra pane winds down.
 #[derive(Default)]
-pub(crate) struct PaneScenes;
+pub(crate) struct PaneScenes {
+    owner: Option<(u64, String)>,
+    ready: Option<(u64, Option<PaneScene>)>,
+    pending: bool,
+}
+
 impl PaneScenes {
-    /// See the macOS variant.
+    /// Single view never enters the scene worker, including when one is
+    /// still winding down after the user closed the extra panes.
     pub(crate) fn wants_scene(&mut self, views: usize) -> bool {
-        views != 1
+        if views == 1 {
+            self.ready = None;
+            self.owner = None;
+            return false;
+        }
+        true
     }
+}
+
+#[derive(Clone)]
+struct PaneScene {
+    bounds: [Vec3; 2],
+    flat: pm_kernel::Snapshot,
 }
 
 /// What a pane looks through: the shot, or a flat view along an axis.
@@ -26,7 +44,6 @@ pub enum Look {
     Shot,
     Axis(Axis),
 }
-#[allow(dead_code)]
 const LOOKS: [(Look, &str); 7] = [
     (Look::Shot, "Shot Camera"),
     (Look::Axis(Axis::Top), "Top"),
@@ -38,7 +55,6 @@ const LOOKS: [(Look, &str); 7] = [
 ];
 /// Default looks for the extra panes: two views add Top; four add Top,
 /// Front and Right (the usual product-shot set).
-#[allow(dead_code)]
 fn default_look(index: usize, count: usize) -> Look {
     match (count, index) {
         (2, _) => Look::Axis(Axis::Top),
@@ -48,17 +64,511 @@ fn default_look(index: usize, count: usize) -> Look {
     }
 }
 
+pub struct Pane {
+    popout: Popout,
+    look: Look,
+    tier: Preview,
+    /// A flat view's own framing: pan in view units (right, up) and zoom.
+    pan: [f64; 2],
+    zoom: f64,
+    /// The press in progress: where it began, the last point, and whether
+    /// it moved (a click selects; a drag pans).
+    press: Option<([f64; 2], [f64; 2], bool)>,
+    /// What the engine viewer was last given, and for which document.
+    applied: Option<(ViewCamera, Preview)>,
+    document: Option<String>,
+    menu_label: Option<(Look, Preview)>,
+}
+
+/// The pull-down's title row: the look and the speed, as the Mac's
+/// `NSPopUpButton` title shows them.
+fn menu_title(look: Look, tier: Preview) -> String {
+    let name = LOOKS.iter().find(|(l, _)| *l == look).map_or("", |(_, n)| n);
+    let speed = if tier == Preview::Live { "Fast" } else { "Quality" };
+    format!("{name} · {speed}")
+}
+
+/// The pull-down's rows as `v4_native::menu_at` options: the looks, a
+/// separator, then Fast and Quality, each checked where the pane is it —
+/// the rows and checkmarks the Mac's `title()` sets on the button.
+fn menu_options(look: Look, tier: Preview) -> Vec<serde_json::Value> {
+    let mut options: Vec<serde_json::Value> = LOOKS
+        .iter()
+        .map(|(l, label)| serde_json::json!({"label": label, "checked": *l == look}))
+        .collect();
+    options.push(serde_json::json!({"label": "-"}));
+    options.push(serde_json::json!({"label": "Fast", "checked": tier == Preview::Live}));
+    options.push(serde_json::json!({"label": "Quality", "checked": tier == Preview::Refine}));
+    options
+}
+
+/// What a pull-down row chooses (the Mac's menu item index scheme).
+enum Choice {
+    Look(Look),
+    Tier(Preview),
+}
+/// The flattened menu index as a choice: 1..=7 are the looks, after the
+/// separator `looks + 2` is Fast and `looks + 3` Quality; anything else
+/// (the title row, the separator) chooses nothing.
+fn choice(index: isize) -> Option<Choice> {
+    let looks = LOOKS.len() as isize;
+    match index {
+        i if (1..=looks).contains(&i) => Some(Choice::Look(LOOKS[(i - 1) as usize].0)),
+        i if i == looks + 2 => Some(Choice::Tier(Preview::Live)),
+        i if i == looks + 3 => Some(Choice::Tier(Preview::Refine)),
+        _ => None,
+    }
+}
+
+const EMPTY_BOUNDS: [Vec3; 2] = [[-1.; 3], [1.; 3]];
+
+fn scene_bounds(scene: &pm_panel_studio3d::viewport::Scene) -> [Vec3; 2] {
+    let mut lo: Vec3 = [f64::MAX; 3];
+    let mut hi: Vec3 = [f64::MIN; 3];
+    for item in &scene.items {
+        // Skies, terrains and lights don't set the frame.
+        if item.role != pm_scene3d::schema::Role::Object {
+            continue;
+        }
+        for a in 0..3 {
+            lo[a] = lo[a].min(item.bounds.min[a]);
+            hi[a] = hi[a].max(item.bounds.max[a]);
+        }
+    }
+    if lo[0] > hi[0] {
+        EMPTY_BOUNDS
+    } else {
+        [lo, hi]
+    }
+}
+
+/// Where a flat view looks and how much it shows, with a margin.
+fn ortho(axis: Axis, [lo, hi]: [Vec3; 2]) -> ViewCamera {
+    let center = std::array::from_fn(|a| (lo[a] + hi[a]) / 2.);
+    let size = |a: usize| (hi[a] - lo[a]).abs();
+    // Vertical extent on screen: Top and Bottom look down Y, so Z is up.
+    let (up, across) = match axis {
+        Axis::Top | Axis::Bottom => (size(2), size(0)),
+        Axis::Front | Axis::Back => (size(1), size(0)),
+        Axis::Left | Axis::Right => (size(1), size(2)),
+    };
+    // A margin around what's there, and never closer than a few units: text
+    // and shapes the bounds don't list still read in the frame.
+    let span = (up.max(across * 9. / 16.) * 1.6).clamp(4., 1e5);
+    ViewCamera::Orthographic { axis, center, span }
+}
+
+
 impl Controller {
-    pub(crate) fn sync_studio_panes(&mut self, _cx: &mut Context<Self>) {
-        pm_shell::pending("studio panes");
+    /// Per display tick: panes follow `studioViews`, the shell's tiles, the
+    /// document and their own choices.
+    pub(crate) fn sync_studio_panes(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.published.clone() else {
+            self.close_studio_panes();
+            return;
+        };
+        // View ▸ 3D checkmarks follow the same settings as the bar, walked
+        // only when one of the 5 values actually changes.
+        let ui = |key: &str, default: &'static str| {
+            p.ui_state.viewer.get(key).and_then(pm_model::Value::as_str).unwrap_or(default)
+        };
+        let views = ui("studioViews", "1");
+        let current = [
+            ("look", ui("studioLook", "camera")),
+            ("tool", ui("studioTool", "move")),
+            ("axes", ui("studioAxes", "scene")),
+            ("views", views),
+            ("tier", ui("studioTier", "fast")),
+        ];
+        thread_local! {
+            static LAST_VIEW3D: std::cell::RefCell<Option<[String; 5]>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let values = current.map(|(_, value)| value);
+        let changed = LAST_VIEW3D.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|key| key.each_ref().map(String::as_str) == values) {
+                false
+            } else {
+                *slot = Some(values.map(str::to_owned));
+                true
+            }
+        });
+        if changed {
+            pm_shell::check_view3d(&|group, value| {
+                current.iter().any(|(g, v)| *g == group && *v == value)
+            });
+        }
+        let requested = match views {
+            "2" => 2,
+            "4" => 4,
+            _ => 1,
+        };
+        let studio = self.cached_studio_scene(&p, requested, cx);
+        let count = if studio.is_some() { requested } else { 1 };
+        {
+            let host = self.host.borrow();
+            if host.viewer_split.get() as usize != count {
+                host.viewer_split.set(count as u8);
+                drop(host);
+                if let Some(shell) = self.shell.as_ref().and_then(|s| s.upgrade()) {
+                    shell.update(cx, |_, cx| cx.notify());
+                }
+            }
+        }
+        let Some(studio) = studio else {
+            self.hide_studio_panes();
+            return;
+        };
+        // Grow or shrink to count - 1 extra panes.
+        while self.studio_panes.len() > count - 1 {
+            if let Some(pane) = self.studio_panes.pop() {
+                pane.popout.shutdown();
+            }
+        }
+        while self.studio_panes.len() < count - 1 {
+            let index = self.studio_panes.len();
+            let window = self.host.borrow().window;
+            let Ok(popout) = Popout::embed(&self.engine.device(), window, cx) else {
+                break;
+            };
+            let (input, received) = async_channel::unbounded();
+            popout.listen(input);
+            cx.spawn(async move |this, cx| {
+                while let Ok(event) = received.recv().await {
+                    if this
+                        .update(cx, |v, cx| v.studio_pane_input(index, event, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            self.studio_panes.push(Pane {
+                popout,
+                look: default_look(index, count),
+                tier: Preview::Live,
+                pan: [0.; 2],
+                zoom: 1.,
+                press: None,
+                applied: None,
+                document: None,
+                menu_label: None,
+            });
+        }
+        let menu_sender = self.studio_pane_events(cx);
+        let tiles = self.host.borrow().viewer_tiles.borrow().clone();
+        let document = format!("{}:{:?}", p.snapshot.doc_id, p.snapshot.render_comp());
+        let dims = self.dimensions;
+        let inset = self.host.borrow().tokens.metrics.inset;
+        for (i, pane) in self.studio_panes.iter_mut().enumerate() {
+            if let Some(tile) = tiles.get(i + 1) {
+                // The tile in the viewer's ground; the picture inset and
+                // fitted in it, as the main viewer frames its composition.
+                let t = pm_shell::layout::Rect {
+                    x: tile.x + inset,
+                    y: tile.y + inset,
+                    w: (tile.w - inset * 2.).max(1.),
+                    h: (tile.h - inset * 2.).max(1.),
+                };
+                let (tw, th) = (t.w as f64, t.h as f64);
+                let aspect = (dims[0] / dims[1]).max(1e-3);
+                let (w, h) = if tw / th > aspect {
+                    (th * aspect, th)
+                } else {
+                    (tw, tw / aspect)
+                };
+                pane.popout.place(
+                    [
+                        t.x as f64 + (tw - w) / 2.,
+                        t.y as f64 + (th - h) / 2.,
+                        w,
+                        h,
+                    ],
+                    [tile.x as f64, tile.y as f64, tile.w as f64, tile.h as f64],
+                );
+            } else {
+                // No tile (Home is over the editor): nothing of it shows.
+                pane.popout.hide();
+            }
+            if pane.document.as_deref() != Some(document.as_str()) {
+                // A new document or composition: a new viewer for it.
+                let viewer = self.engine.viewer(pm_engine_service::ViewerConfig {
+                    snapshot: if pane.look == Look::Shot {
+                        p.snapshot.clone()
+                    } else {
+                        studio.flat.clone()
+                    },
+                    composition: p.snapshot.render_comp(),
+                    media: self.media.clone(),
+                    output: pane.popout.initial_output(),
+                    layer: Some(pane.popout.layer.clone()),
+                    rate: self.rate,
+                    end: Some((crate::session::composition_duration(&p) * pm_protocol::common::TICKS_PER_SECOND as f64) as i64),
+                    audio: false,
+                });
+                match viewer {
+                    Ok(viewer) => {
+                        let _ = viewer.resources(self.extensions.resources.clone());
+                        pane.popout.bind(viewer, 120.);
+                        pane.document = Some(document.clone());
+                        pane.applied = None;
+                    }
+                    Err(e) => {
+                        self.message = format!("3D view: {e}");
+                        continue;
+                    }
+                }
+            }
+            let camera = match pane.look {
+                Look::Shot => ViewCamera::Active,
+                Look::Axis(axis) => framed(ortho(axis, studio.bounds), axis, pane.pan, pane.zoom),
+            };
+            if pane.applied.as_ref() != Some(&(camera.clone(), pane.tier)) {
+                if let Some(viewer) = &*pane.popout.viewer.borrow() {
+                    let _ = viewer.studio_pane(EnginePane {
+                        camera: camera.clone(),
+                        tier: pane.tier,
+                    });
+                }
+                pane.applied = Some((camera, pane.tier));
+            }
+            if pane.menu_label != Some((pane.look, pane.tier)) {
+                let pick_sender = menu_sender.clone();
+                pane.popout.set_menu(PaneMenu {
+                    title: menu_title(pane.look, pane.tier),
+                    options: menu_options(pane.look, pane.tier),
+                    pick: Rc::new(move |pick| {
+                        let _ = pick_sender.try_send((i, pick as isize + 1));
+                    }),
+                });
+                pane.menu_label = Some((pane.look, pane.tier));
+            }
+        }
     }
-    pub(crate) fn publish_studio_panes(&self, _p: &pm_kernel::Published) {}
-    pub(crate) fn sync_studio_pane_clock(
+    fn cached_studio_scene(
         &mut self,
-        _clock: &pm_protocol::clock::ClockSample,
-    ) {
+        published: &std::sync::Arc<pm_kernel::Published>,
+        requested: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneScene> {
+        let cache = &mut self.studio_pane_scenes;
+        if !cache.wants_scene(requested) {
+            return None;
+        }
+        let owner = (published.snapshot.doc_id, published.snapshot.render_comp());
+        if cache.owner.as_ref() != Some(&owner) {
+            cache.ready = None;
+            cache.owner = Some(owner.clone());
+        }
+        let edition = published.snapshot.document.edition();
+        if !cache.pending && cache.ready.as_ref().is_none_or(|(key, _)| *key != edition) {
+            cache.pending = true;
+            let published = published.clone();
+            cx.spawn(async move |this, cx| {
+                let scene = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let scene = pm_panel_studio3d::viewport::scene(&published, 0.)
+                            .ok()
+                            .filter(|scene| !scene.items.is_empty())?;
+                        Some(PaneScene {
+                            bounds: scene_bounds(&scene),
+                            flat: flat_view_snapshot(&published),
+                        })
+                    })
+                    .await;
+                let _ = this.update(cx, |v, cx| {
+                    let cache = &mut v.studio_pane_scenes;
+                    cache.pending = false;
+                    if cache.owner.as_ref() == Some(&owner) {
+                        if let Some(result) = &scene {
+                            for pane in v.studio_panes.iter().filter(|pane| pane.look != Look::Shot)
+                            {
+                                if let Some(viewer) = &*pane.popout.viewer.borrow() {
+                                    let _ = viewer.snapshot(result.flat.clone());
+                                }
+                            }
+                        }
+                        cache.ready = Some((edition, scene));
+                    }
+                    v.sync_studio_panes(cx);
+                });
+            })
+            .detach();
+        }
+        cache.ready.as_ref().and_then(|(_, scene)| scene.clone())
     }
-    pub(crate) fn close_studio_panes(&mut self) {}
+
+    /// Shot panes take the full document immediately. Flat panes take their
+    /// filtered snapshot with the matching bounds from the scene worker.
+    pub(crate) fn publish_studio_panes(&self, p: &pm_kernel::Published) {
+        for pane in self
+            .studio_panes
+            .iter()
+            .filter(|pane| pane.look == Look::Shot)
+        {
+            if let Some(viewer) = &*pane.popout.viewer.borrow() {
+                let _ = viewer.snapshot(p.snapshot.clone());
+            }
+        }
+    }
+    /// The panes mirror the editor's transport, as the popout does.
+    pub(crate) fn sync_studio_pane_clock(&mut self, clock: &pm_protocol::clock::ClockSample) {
+        use pm_protocol::clock::{SeekMode, TransportCommand, TransportState};
+        let playing = clock.state != TransportState::Stopped && clock.rate.num != 0;
+        let time = clock.media_time.get();
+        let want = (playing, if playing { 0 } else { time });
+        for pane in &mut self.studio_panes {
+            if pane.popout.mirrored == Some(want) {
+                continue;
+            }
+            let Some(viewer) = pane.popout.viewer.borrow().clone() else {
+                continue;
+            };
+            let result = if playing {
+                viewer
+                    .command(TransportCommand::Seek {
+                        time: clock.media_time,
+                        mode: SeekMode::Exact,
+                    })
+                    .and_then(|_| viewer.command(TransportCommand::Play { rate: clock.rate }))
+            } else {
+                viewer.scrub(clock.media_time)
+            };
+            if result.is_ok() {
+                pane.popout.mirrored = Some(want);
+            }
+            pane.popout.set_link_paused(!playing);
+        }
+    }
+    /// A pane's pointer: drag pans a flat view, scroll zooms it, and a click
+    /// selects what's under it (the engine's pick in that pane).
+    fn studio_pane_input(
+        &mut self,
+        index: usize,
+        event: crate::viewer2::PaneInput,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::viewer2::PaneInput;
+        let aspect = (self.dimensions[0] / self.dimensions[1]).max(1e-3);
+        let span = |pane: &Pane, bounds| match pane.look {
+            Look::Axis(axis) => match ortho(axis, bounds) {
+                ViewCamera::Orthographic { span, .. } => span * pane.zoom,
+                _ => 1.,
+            },
+            Look::Shot => 1.,
+        };
+        let bounds = self
+            .studio_pane_scenes
+            .ready
+            .as_ref()
+            .and_then(|(_, s)| s.as_ref())
+            .map_or(EMPTY_BOUNDS, |s| s.bounds);
+        let Some(pane) = self.studio_panes.get_mut(index) else {
+            return;
+        };
+        match event {
+            PaneInput::Down(uv) => pane.press = Some((uv, uv, false)),
+            PaneInput::Drag(uv) => {
+                let flat = pane.look != Look::Shot;
+                let s = span(pane, bounds);
+                if let Some((_, last, moved)) = pane.press.as_mut() {
+                    let (du, dv) = (uv[0] - last[0], uv[1] - last[1]);
+                    if flat {
+                        // The picture follows the pointer.
+                        pane.pan[0] -= du * s * aspect;
+                        pane.pan[1] += dv * s;
+                    }
+                    *last = uv;
+                    *moved = true;
+                }
+            }
+            PaneInput::Scroll(dy) => {
+                if pane.look != Look::Shot {
+                    pane.zoom = (pane.zoom * (1. - dy * 0.01).clamp(0.5, 1.5)).clamp(0.02, 50.);
+                }
+            }
+            PaneInput::Up(uv) => {
+                let click = pane.press.take().is_some_and(|(_, _, moved)| !moved);
+                let viewer = pane.popout.viewer.borrow().clone();
+                if click
+                    && let Some(viewer) = viewer
+                    && let Some(frame) = viewer.status().frame
+                    && let Ok(rx) = viewer.pick_surface(
+                        frame.stamp,
+                        frame.time,
+                        uv.map(|v| v as f32),
+                        pm_engine_service::SurfaceQueryKind::Click,
+                    )
+                {
+                    cx.spawn(async move |this, cx| {
+                        if let Ok(Ok(reply)) = rx.recv().await {
+                            let ids = reply.hit.map(|h| vec![h.layer]).unwrap_or_default();
+                            let _ = this.update(cx, |v, cx| {
+                                v.call(
+                                    pm_kernel::SelectionCall::Layers { ids, add: false }
+                                        .user()
+                                        .into(),
+                                    cx,
+                                )
+                            });
+                        }
+                    })
+                    .detach();
+                }
+            }
+        }
+        self.sync_studio_panes(cx);
+    }
+    pub(crate) fn close_studio_panes(&mut self) {
+        self.studio_pane_scenes.ready = None;
+        self.studio_pane_scenes.owner = None;
+        self.hide_studio_panes();
+    }
+
+    fn hide_studio_panes(&mut self) {
+        for pane in self.studio_panes.drain(..) {
+            pane.popout.shutdown();
+        }
+        let host = self.host.borrow();
+        if host.viewer_split.get() != 1 {
+            host.viewer_split.set(1);
+        }
+    }
+    /// One channel per window for the panes' pull-downs.
+    fn studio_pane_events(&mut self, cx: &mut Context<Self>) -> async_channel::Sender<(usize, isize)> {
+        if let Some(tx) = &self.studio_pane_sender {
+            return tx.clone();
+        }
+        let (tx, rx) = async_channel::unbounded::<(usize, isize)>();
+        self.studio_pane_sender = Some(tx.clone());
+        cx.spawn(async move |this, cx| {
+            while let Ok((pane, index)) = rx.recv().await {
+                let _ = this.update(cx, |v, cx| {
+                    let Some(p) = v.studio_panes.get_mut(pane) else {
+                        return;
+                    };
+                    match choice(index) {
+                        Some(Choice::Look(look)) => {
+                            // The shot draws 2D layers and flat views don't:
+                            // switching between them needs the other document.
+                            if (look == Look::Shot) != (p.look == Look::Shot) {
+                                p.document = None;
+                            }
+                            p.look = look;
+                        }
+                        Some(Choice::Tier(tier)) => p.tier = tier,
+                        None => {}
+                    }
+                    v.sync_studio_panes(cx);
+                });
+            }
+        })
+        .detach();
+        tx
+    }
 }
 
 /// What a flat (Top, Front, ...) view draws: the composition with its 2D
@@ -159,5 +669,114 @@ pub(crate) fn flat_view_snapshot(p: &pm_kernel::Published) -> pm_kernel::documen
     pm_kernel::document::Snapshot {
         document: std::sync::Arc::new(document),
         ..snapshot
+    }
+}
+
+/// A flat view panned and zoomed by its pane: `pan` is along the view's
+/// right and up, in scene units.
+fn framed(camera: ViewCamera, axis: Axis, pan: [f64; 2], zoom: f64) -> ViewCamera {
+    let ViewCamera::Orthographic { center, span, .. } = camera else {
+        return camera;
+    };
+    // Screen right and up for each flat view (Front looks down -Z).
+    let (right, up): (Vec3, Vec3) = match axis {
+        Axis::Front => ([1., 0., 0.], [0., 1., 0.]),
+        Axis::Back => ([-1., 0., 0.], [0., 1., 0.]),
+        Axis::Right => ([0., 0., -1.], [0., 1., 0.]),
+        Axis::Left => ([0., 0., 1.], [0., 1., 0.]),
+        Axis::Top => ([1., 0., 0.], [0., 0., -1.]),
+        Axis::Bottom => ([1., 0., 0.], [0., 0., 1.]),
+    };
+    let center = std::array::from_fn(|a| center[a] + right[a] * pan[0] + up[a] * pan[1]);
+    ViewCamera::Orthographic {
+        axis,
+        center,
+        span: (span * zoom).clamp(1e-3, 1e5),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_view_skips_scene_work_even_with_a_pending_read() {
+        let mut scenes = PaneScenes {
+            owner: Some((42, String::new())),
+            ready: Some((7, None)),
+            pending: true,
+        };
+        assert!(!scenes.wants_scene(1));
+        assert!(scenes.ready.is_none());
+        assert!(scenes.owner.is_none());
+        assert!(scenes.pending);
+    }
+
+    #[test]
+    fn default_looks_are_the_product_shot_set() {
+        assert_eq!(default_look(0, 2), Look::Axis(Axis::Top));
+        assert_eq!(default_look(0, 4), Look::Axis(Axis::Top));
+        assert_eq!(default_look(1, 4), Look::Axis(Axis::Front));
+        assert_eq!(default_look(2, 4), Look::Axis(Axis::Right));
+    }
+
+    #[test]
+    fn every_menu_index_chooses_its_row() {
+        for (i, (look, _)) in LOOKS.iter().enumerate() {
+            assert!(matches!(choice(i as isize + 1), Some(Choice::Look(l)) if l == *look));
+        }
+        let looks = LOOKS.len() as isize;
+        // The title row and the separator choose nothing.
+        assert!(choice(0).is_none());
+        assert!(choice(looks + 1).is_none());
+        assert!(matches!(choice(looks + 2), Some(Choice::Tier(Preview::Live))));
+        assert!(matches!(choice(looks + 3), Some(Choice::Tier(Preview::Refine))));
+        assert!(choice(looks + 4).is_none());
+    }
+
+    #[test]
+    fn menu_options_check_the_look_and_tier() {
+        let options = menu_options(Look::Axis(Axis::Front), Preview::Refine);
+        assert_eq!(options.len(), LOOKS.len() + 3);
+        for (i, (look, label)) in LOOKS.iter().enumerate() {
+            assert_eq!(options[i]["label"].as_str(), Some(*label));
+            assert_eq!(
+                options[i]["checked"].as_bool().unwrap_or(false),
+                *look == Look::Axis(Axis::Front),
+                "{label}"
+            );
+        }
+        assert_eq!(options[LOOKS.len()]["label"].as_str(), Some("-"));
+        assert_eq!(options[LOOKS.len() + 1]["label"].as_str(), Some("Fast"));
+        assert!(!options[LOOKS.len() + 1]["checked"].as_bool().unwrap_or(true));
+        assert_eq!(options[LOOKS.len() + 2]["label"].as_str(), Some("Quality"));
+        assert!(options[LOOKS.len() + 2]["checked"].as_bool().unwrap_or(false));
+        assert_eq!(menu_title(Look::Axis(Axis::Front), Preview::Refine), "Front · Quality");
+    }
+
+    #[test]
+    fn ortho_frames_with_a_margin_and_never_closer_than_a_few_units() {
+        let camera = ortho(Axis::Front, [[-1.; 3], [1.; 3]]);
+        let ViewCamera::Orthographic { span, .. } = camera else {
+            panic!("a flat view is orthographic");
+        };
+        assert!(span >= 4., "{span}");
+    }
+
+    #[test]
+    fn panning_moves_the_center_along_the_views_right_and_up() {
+        let camera = ortho(Axis::Front, [[-1.; 3], [1.; 3]]);
+        let moved = framed(camera.clone(), Axis::Front, [2., 3.], 1.);
+        let (
+            ViewCamera::Orthographic { center: before, .. },
+            ViewCamera::Orthographic { center: after, .. },
+        ) = (camera, moved)
+        else {
+            panic!("flat views are orthographic");
+        };
+        // Front's right is +X and its up is +Y; Z stays.
+        assert!((after[0] - before[0] - 2.).abs() < 1e-9);
+        assert!((after[1] - before[1] - 3.).abs() < 1e-9);
+        assert!((after[2] - before[2]).abs() < 1e-9);
     }
 }
