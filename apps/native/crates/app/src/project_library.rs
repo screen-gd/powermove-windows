@@ -1117,7 +1117,7 @@ impl ProjectLibrary {
         id: &'static str,
         symbol: &str,
         label: &'static str,
-        tip: &'static str,
+        tip: impl Into<SharedString>,
     ) -> Stateful<Div> {
         kit.icon_button(id, symbol, tip, false)
             .aria_label(label)
@@ -2173,7 +2173,10 @@ impl Render for ProjectLibrary {
             .search
             .clone()
             .map_or_else(
-                || kit.search(None, Some("⌘F")),
+                || {
+                    let hint = crate::shortcuts::platform_label("⌘F");
+                    kit.search(None, Some(&hint))
+                },
                 |field| {
                     div()
                         .flex_none()
@@ -2218,7 +2221,7 @@ impl Render for ProjectLibrary {
                                 "home-open",
                                 "doc",
                                 "Open File…",
-                                "Open File… ⌘O",
+                                crate::shortcuts::platform_label("Open File… ⌘O"),
                             )
                             .on_click(cx.listener(|v, _, _, cx| {
                                 (v.sink)(Outbound::Command("open"), cx)
@@ -2232,7 +2235,7 @@ impl Render for ProjectLibrary {
                                 "home-new",
                                 "plus",
                                 "New Project",
-                                "New Project ⌥⌘N",
+                                crate::shortcuts::platform_label("New Project ⌥⌘N"),
                             )
                             .on_click(cx.listener(|v, _, _, cx| {
                                 (v.sink)(Outbound::Command("newProject"), cx)
@@ -2840,7 +2843,10 @@ impl ProjectLibrary {
             )
             .child(
                 section("Search, switch, checkbox, radio, slider, progress")
-                    .child(kit.search(None, Some("⌘F")))
+                    .child({
+                        let hint = crate::shortcuts::platform_label("⌘F");
+                        kit.search(None, Some(&hint))
+                    })
                     .child(
                         line()
                             .child(kit.switch("g-switch-off", false))
@@ -2867,12 +2873,15 @@ impl ProjectLibrary {
                             .child(kit.menu_light("g-menu", Some(t.metrics.row)))
                             .child(kit.menu_row("g-menu-a", "Recently edited", Some(true), None))
                             .child(kit.menu_row("g-menu-b", "Name", Some(false), None))
-                            .child(kit.menu_row(
-                                "g-menu-c",
-                                "Open in New Window",
-                                Some(false),
-                                Some("⌘O"),
-                            )),
+                            .child({
+                                let shortcut = crate::shortcuts::platform_label("⌘O");
+                                kit.menu_row(
+                                    "g-menu-c",
+                                    "Open in New Window",
+                                    Some(false),
+                                    Some(&shortcut),
+                                )
+                            }),
                     ),
             )
             .child(

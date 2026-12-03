@@ -5865,11 +5865,10 @@ impl Controller {
                 }
                 let paused = self.mcp.toggle_pause(&session.project);
                 self.message = if paused {
-                    "Agent paused · ⇧⌘. to resume"
+                    crate::shortcuts::platform_label("Agent paused · ⇧⌘. to resume")
                 } else {
-                    "Agent resumed"
-                }
-                .into();
+                    "Agent resumed".into()
+                };
                 // A paused run sends nothing new: the toolbar pill reads the
                 // pause now, not at the run's next event.
                 self.drain_builtins(cx);
