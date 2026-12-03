@@ -325,11 +325,11 @@ impl Drop for FileLock {
 }
 
 /// Where every build and every profile of the app that this user runs on
-/// this Mac keeps its local project locks: one folder per user, so the
+/// this computer keeps its local project locks: one folder per user, so the
 /// shipped app, a development build and a second profile exclude each other
-/// from a project file. In the user's Application Support (not a temporary
-/// or cache folder, which the system may clean under a held lock), found
-/// through the user's account, not the environment.
+/// from a project file. In the user's application data (not a temporary or
+/// cache folder, which the system may clean under a held lock), found through
+/// the user's account rather than the environment where the platform allows.
 pub fn user_lock_root() -> PathBuf {
     // Windows: the user's local application data, also found through
     // their account.

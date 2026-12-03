@@ -34,10 +34,16 @@ pub fn expand_path(raw: &str) -> Result<PathBuf, String> {
 }
 
 pub fn home_dir() -> Result<PathBuf, String> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
+    pm_first_launch::user_home()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| "HOME directory is not set".into())
+        .ok_or_else(|| {
+            let message = if cfg!(windows) {
+                "Home directory is not set"
+            } else {
+                "HOME directory is not set"
+            };
+            message.into()
+        })
 }
 
 fn modified_ms(meta: &fs::Metadata) -> Option<u64> {

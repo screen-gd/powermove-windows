@@ -117,26 +117,54 @@ impl Drop for Scope {
     }
 }
 
-/// This Mac's guarded folders, by the name Finder shows.
+/// The signed-in user's home folder, including Windows' standard variables.
+fn user_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .or_else(|| {
+                let mut combined = std::env::var_os("HOMEDRIVE")?;
+                combined.push(std::env::var_os("HOMEPATH")?);
+                Some(combined)
+            })
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+/// This computer's guarded user folders, by the name its shell shows.
 pub fn default_roots() -> Vec<(PathBuf, String)> {
     let mut roots = Vec::new();
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        let home = PathBuf::from(home);
+    if let Some(home) = user_home() {
         for (relative, name) in [
             ("Desktop", "Desktop"),
             ("Documents", "Documents"),
             ("Downloads", "Downloads"),
-            ("Library/Mobile Documents", "iCloud Drive"),
         ] {
             roots.push((home.join(relative), name.to_owned()));
         }
-        if let Ok(entries) = std::fs::read_dir(home.join("Library/CloudStorage")) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                roots.push((entry.path(), name));
+        #[cfg(target_os = "macos")]
+        {
+            roots.push((
+                home.join("Library/Mobile Documents"),
+                "iCloud Drive".to_owned(),
+            ));
+            if let Ok(entries) = std::fs::read_dir(home.join("Library/CloudStorage")) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    roots.push((entry.path(), name));
+                }
             }
         }
     }
+    #[cfg(target_os = "macos")]
     if let Ok(entries) = std::fs::read_dir("/Volumes") {
         for entry in entries.flatten() {
             // The startup disk's entry links back to `/`, which isn't guarded.

@@ -48,9 +48,7 @@ pub fn export_directory(
         .unwrap_or_else(|| home.join("Movies"))
 }
 fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
+    pm_first_launch::user_home().unwrap_or_default()
 }
 /// Saved documents use their file identity across sessions; untitled ones use
 /// the library identity until their first file save.

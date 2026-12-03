@@ -32,15 +32,77 @@ pub struct CreativePaths {
     pub applications: PathBuf,
     pub system_cep: PathBuf,
 }
+/// The signed-in user's home folder, including Windows' standard variables.
+fn user_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .or_else(|| {
+                let mut combined = std::env::var_os("HOMEDRIVE")?;
+                combined.push(std::env::var_os("HOMEPATH")?);
+                Some(combined)
+            })
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+/// Windows' roaming application-data folder, when it is available.
+#[cfg(windows)]
+fn roaming_app_data(home: &Path) -> PathBuf {
+    std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData/Roaming"))
+}
+
+/// Windows' shared CEP extension folder. Both Program Files roots are in use;
+/// prefer one that exists and otherwise use the current 64-bit convention.
+#[cfg(windows)]
+fn windows_system_cep() -> PathBuf {
+    let program_files = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let program_files_x86 = std::env::var_os("ProgramFiles(x86)")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
+    let standard = program_files.join("Common Files/Adobe/CEP/extensions");
+    let x86 = program_files_x86.join("Common Files/Adobe/CEP/extensions");
+    if standard.exists() || !x86.exists() {
+        standard
+    } else {
+        x86
+    }
+}
+
 impl Default for CreativeReader {
     fn default() -> Self {
         #[cfg(target_os = "macos")]
-        let paths = std::env::var_os("HOME").map(|home| CreativePaths {
-            home: PathBuf::from(home),
+        let paths = user_home().map(|home| CreativePaths {
+            home,
             applications: PathBuf::from("/Applications"),
             system_cep: PathBuf::from("/Library/Application Support/Adobe/CEP/extensions"),
         });
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        let paths = user_home().map(|home| {
+            let program_files = std::env::var_os("ProgramFiles")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+            CreativePaths {
+                home,
+                applications: program_files.join("Adobe"),
+                system_cep: windows_system_cep(),
+            }
+        });
+        #[cfg(not(any(target_os = "macos", windows)))]
         let paths = None;
         Self { paths }
     }
@@ -508,7 +570,32 @@ impl Tool {
 }
 impl CreativePaths {
     fn preferences(&self) -> PathBuf {
-        self.home.join("Library/Preferences/Adobe/After Effects")
+        let mac = self.home.join("Library/Preferences/Adobe/After Effects");
+        #[cfg(windows)]
+        {
+            let under_home = self.home.join("AppData/Roaming/Adobe/After Effects");
+            if under_home.exists() || mac.exists() {
+                return if under_home.exists() { under_home } else { mac };
+            }
+            return roaming_app_data(&self.home).join("Adobe/After Effects");
+        }
+        #[cfg(not(windows))]
+        mac
+    }
+    fn user_cep(&self) -> PathBuf {
+        let mac = self
+            .home
+            .join("Library/Application Support/Adobe/CEP/extensions");
+        #[cfg(windows)]
+        {
+            let under_home = self.home.join("AppData/Roaming/Adobe/CEP/extensions");
+            if under_home.exists() || mac.exists() {
+                return if under_home.exists() { under_home } else { mac };
+            }
+            return roaming_app_data(&self.home).join("Adobe/CEP/extensions");
+        }
+        #[cfg(not(windows))]
+        mac
     }
     fn tools(&self) -> Result<Vec<Tool>> {
         let mut scripts = Vec::new();
@@ -527,7 +614,12 @@ impl CreativePaths {
             .take(12)
         {
             let base = self.applications.join(&app.name);
-            scripts.push((base.join("Scripts/ScriptUI Panels"), "application"));
+            let application_scripts = if cfg!(windows) {
+                base.join("Support Files/Scripts/ScriptUI Panels")
+            } else {
+                base.join("Scripts/ScriptUI Panels")
+            };
+            scripts.push((application_scripts, "application"));
             plugins.extend([base.join("Support Files/Plug-ins"), base.join("Plug-ins")]);
             for bundle in entries(&base)?
                 .into_iter()
@@ -559,11 +651,7 @@ impl CreativePaths {
             }
         }
         for (folder, location) in [
-            (
-                self.home
-                    .join("Library/Application Support/Adobe/CEP/extensions"),
-                "user",
-            ),
+            (self.user_cep(), "user"),
             (self.system_cep.clone(), "system"),
         ] {
             for entry in entries(&folder)?

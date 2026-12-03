@@ -184,7 +184,9 @@ fn worker(profile: &Path, rx: mpsc::Receiver<Persist>, rows: async_channel::Send
             return;
         }
     };
-    let mut redactor = Home(std::env::var("HOME").ok());
+    let mut redactor = Home(
+        pm_first_launch::user_home().and_then(|home| home.into_os_string().into_string().ok()),
+    );
     launch(&mut storage, profile, &mut redactor);
     let earlier = Diagnostics::recent(&storage, KEPT_ROWS)
         .unwrap_or_default()

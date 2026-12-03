@@ -35,7 +35,18 @@ pub struct Report {
 }
 
 pub fn reports_folder() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Logs/DiagnosticReports"))
+    #[cfg(target_os = "macos")]
+    {
+        return std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|h| PathBuf::from(h).join("Library/Logs/DiagnosticReports"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Windows Error Reporting uses another format; this importer reads
+        // only macOS .ips reports, so there is no folder to scan yet.
+        None
+    }
 }
 
 /// Report files worth reading, oldest first: `.ips`, from the last week, not

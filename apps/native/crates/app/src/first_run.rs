@@ -38,6 +38,9 @@ use std::{
     time::Duration,
 };
 
+#[cfg(all(test, windows))]
+const APPLICATION_SUPPORT: &str = "AppData/Roaming";
+#[cfg(all(test, not(windows)))]
 const APPLICATION_SUPPORT: &str = "Library/Application Support";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,12 +62,9 @@ impl Plan {
     pub fn resolve(
         profile: Option<PathBuf>,
         electron: Option<PathBuf>,
-        home: Option<std::ffi::OsString>,
+        application_support: Option<PathBuf>,
     ) -> Option<Self> {
-        let support = home
-            .clone()
-            .filter(|home| !home.is_empty())
-            .map(|home| PathBuf::from(home).join(APPLICATION_SUPPORT));
+        let support = application_support.filter(|support| !support.as_os_str().is_empty());
         let isolated = profile.is_some();
         let defaults = support.as_deref().map(pm_first_launch::default_paths);
         let profile = profile.or_else(|| defaults.as_ref().map(|c| c.native_profile.clone()))?;
@@ -100,7 +100,12 @@ impl Plan {
         // The hub cache variables count only for this process's own home,
         // which a development build never looks in (only a review's scratch
         // home, `PM_NATIVE_REVIEW_SPEECH_HOME`).
-        let own = home.as_deref() == std::env::var_os("HOME").as_deref();
+        let own = support == pm_first_launch::application_support();
+        let home = if own {
+            pm_first_launch::user_home().map(PathBuf::into_os_string)
+        } else {
+            support.as_deref().and_then(|path| path.ancestors().nth(2)).map(|p| p.as_os_str().to_owned())
+        };
         let speech_home = match own && cfg!(debug_assertions) {
             true => std::env::var_os("PM_NATIVE_REVIEW_SPEECH_HOME"),
             false => home.clone(),

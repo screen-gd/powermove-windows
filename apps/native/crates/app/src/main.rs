@@ -283,20 +283,23 @@ use pm_render::text::host::RenderFonts;
 use pm_text::host::{FontBroker, FontService};
 use std::{
     cell::{Cell, RefCell},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
 };
 
 /// MCP's host export folder is ~/Powermove for the default native profile.
 /// An explicit test or lane profile keeps its exports to itself.
-fn export_folder(profile: &std::path::Path, home: Option<std::ffi::OsString>) -> PathBuf {
-    let home = home.filter(|home| !home.is_empty()).map(PathBuf::from);
-    match home {
-        Some(home)
-            if pm_first_launch::default_paths(&home.join("Library/Application Support"))
-                .native_profile
-                == profile =>
+fn export_folder(
+    profile: &Path,
+    home: Option<&Path>,
+    application_support: Option<&Path>,
+) -> PathBuf {
+    let home = home.filter(|home| !home.as_os_str().is_empty());
+    let support = application_support.filter(|support| !support.as_os_str().is_empty());
+    match (home, support) {
+        (Some(home), Some(support))
+            if pm_first_launch::default_paths(support).native_profile == profile =>
         {
             home.join("Powermove")
         }
@@ -309,8 +312,8 @@ fn export_folder(profile: &std::path::Path, home: Option<std::ffi::OsString>) ->
 /// `PMRequireProfile`, or `PM_NATIVE_REQUIRE_PROFILE=1`, or a lane's older
 /// `PMLaneProfile`) runs only on a profile it was given (`--profile`, or
 /// `PM_NATIVE_PROFILE`), and never on the product's own profiles (the
-/// native one and v1's) under `home`. Started bare (macOS reopening it, an
-/// activation by bundle id) it would open the person's real library.
+/// native one and v1's) in application data. Started bare (macOS reopening
+/// it, an activation by bundle id) it would open the person's real library.
 /// Children the app starts itself (`--engine-job`, the 3D estimate probe)
 /// and the smoke tools open no profile and pass.
 fn profile_refusal(
@@ -318,7 +321,7 @@ fn profile_refusal(
     info_plist: Option<&str>,
     require_env: Option<&std::ffi::OsStr>,
     profile_env: Option<&std::ffi::OsStr>,
-    home: Option<&std::ffi::OsStr>,
+    application_support: Option<&Path>,
     debug: bool,
 ) -> Option<String> {
     if args.first().is_some_and(|a| {
@@ -382,8 +385,7 @@ fn profile_refusal(
             }
         }
     };
-    let home = home.filter(|h| !h.is_empty()).map(PathBuf::from)?;
-    let support = home.join("Library/Application Support");
+    let support = application_support.filter(|support| !support.as_os_str().is_empty())?;
     let mine = resolved(&given);
     // Both apps' native profiles (Powermove and Powermove Preview) and v1's.
     [
@@ -416,7 +418,8 @@ mod profile_guard_tests {
     #[test]
     fn a_development_build_runs_only_on_a_profile_it_was_given() {
         let home = tempfile::tempdir().unwrap();
-        let h = Some(home.path().as_os_str());
+        let support_path = pm_first_launch::application_support_for_home(home.path());
+        let h = Some(support_path.as_path());
         let refuse = |a: &[&str], plist: Option<&str>, debug: bool| {
             super::profile_refusal(&args(a), plist, None, None, h, debug).is_some()
         };
@@ -452,7 +455,7 @@ mod profile_guard_tests {
         );
         // The product's native (Powermove and Preview) and v1 profiles,
         // spelled any way, refuse.
-        let support = home.path().join("Library/Application Support");
+        let support = support_path.clone();
         std::fs::create_dir_all(support.join("com.zellzoi.powermove.native-beta")).unwrap();
         let native = support.join("com.zellzoi.powermove.native-beta");
         let roundabout = support.join("Powermove/../com.zellzoi.powermove.native-beta");
@@ -523,13 +526,15 @@ fn main() -> Result<()> {
     let _ = pm_builtins::EDIT_PLANNER.set(Box::new(|snapshot, selection, raw, time, state| {
         pm_mcp::commands::plan_for_extension(snapshot, selection, raw, time, state)
     }));
+    let user_home = pm_first_launch::user_home();
+    let application_support = pm_first_launch::application_support();
     {
         if let Some(refusal) = profile_refusal(
             &args,
             info_plist.as_deref(),
             std::env::var_os("PM_NATIVE_REQUIRE_PROFILE").as_deref(),
             std::env::var_os("PM_NATIVE_PROFILE").as_deref(),
-            std::env::var_os("HOME").as_deref(),
+            application_support.as_deref(),
             cfg!(debug_assertions),
         ) {
             eprintln!("{refusal}");
@@ -662,7 +667,7 @@ fn main() -> Result<()> {
         let profile = profile.context("Supply --profile with an isolated eval profile")?;
         let exports = eval_exports.context("Supply --exports with an isolated eval output folder")?;
         anyhow::ensure!(profile.is_absolute() && exports.is_absolute(), "Use absolute eval paths");
-        let checked = first_run::Plan::resolve(Some(profile.clone()), None, std::env::var_os("HOME"))
+        let checked = first_run::Plan::resolve(Some(profile.clone()), None, application_support.clone())
             .context("Use an isolated native eval profile")?;
         anyhow::ensure!(checked.launch != pm_first_launch::Launch::Migrate, "Eval never migrates a profile");
         // Headless hosts transcribe with the profile's speech models, as the app does.
@@ -688,9 +693,11 @@ fn main() -> Result<()> {
     let plan = first_run::Plan::resolve(
         profile,
         std::env::var_os("PM_NATIVE_ELECTRON_PROFILE").map(PathBuf::from),
-        std::env::var_os("HOME"),
+        application_support.clone(),
     )
-    .context("HOME is required when no native profile override is provided")?;
+    .context(
+        "a user application-data folder is required when no native profile override is provided",
+    )?;
     let profile = plan.profile.clone();
     // The editing skills every agent reads: the shipped ones, then the
     // person's own in this profile.
@@ -704,7 +711,11 @@ fn main() -> Result<()> {
         profile.is_absolute(),
         "Use an absolute isolated native profile"
     );
-    let exports = export_folder(&profile, std::env::var_os("HOME"));
+    let exports = export_folder(
+        &profile,
+        user_home.as_deref(),
+        application_support.as_deref(),
+    );
     // Windows: one running app per profile opens the documents a later
     // launch was started with (Explorer's .pmv association, a
     // powermove:// link); that launch forwards and exits.

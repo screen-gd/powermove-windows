@@ -3492,6 +3492,20 @@ pub(crate) fn layer_numbers(p: &Published) -> bool {
 
 /// The home folder `~/` paths in replies resolve against.
 fn reply_home() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        return std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .or_else(|| {
+                let mut combined = std::env::var_os("HOMEDRIVE")?;
+                combined.push(std::env::var_os("HOMEPATH")?);
+                Some(combined)
+            })
+            .filter(|home| !home.is_empty())
+            .map(Into::into)
+            .unwrap_or_default();
+    }
+    #[cfg(not(windows))]
     std::env::var_os("HOME").map(Into::into).unwrap_or_default()
 }
 /// Every row of a stored message that can carry agent prose.
