@@ -30,7 +30,7 @@ pub const VIEW_PANEL: u64 = 1;
 pub const VIEW_GENERATION: u32 = 1;
 
 /// Next to the app in a build, or named by the environment in a test.
-fn helper() -> PathBuf {
+pub(crate) fn helper() -> PathBuf {
     std::env::var_os("PM_STORE_HELPER_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| {

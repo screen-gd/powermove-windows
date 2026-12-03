@@ -9,7 +9,6 @@ use pm_store_host::{
     permission::{MethodPolicy, Permission},
 };
 use serde_json::{Value, json};
-use std::io::Read;
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -42,6 +41,48 @@ pub trait StoreViews: Send + Sync {
     /// Restart only this helper, retiring partial mounts and owned callbacks.
     fn reload(&self);
 }
+/// Store UUID entropy uses the platform system RNG; Windows has no `/dev/urandom`.
+fn random_bytes(bytes: &mut [u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(bytes))
+            .map_err(|_| Error::Host("Store entropy unavailable".into()))
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                algorithm: *mut c_void,
+                buffer: *mut u8,
+                length: u32,
+                flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(Error::Host("Store entropy unavailable".into()))
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(Error::Host("Store entropy unavailable".into()))
+    }
+}
+
 pub struct StoreRuntimeHost {
     kernel: Arc<dyn StoreAuthority>,
     session: StoreSession,
@@ -125,7 +166,10 @@ impl StoreRuntimeHost {
             if args.as_array().is_none_or(|args| !args.is_empty()) {
                 return Err(Error::Invalid("Store reload arguments"));
             }
-            self.views.as_ref().ok_or(Error::Invalid("Store views are not attached"))?.reload();
+            self.views
+                .as_ref()
+                .ok_or(Error::Invalid("Store views are not attached"))?
+                .reload();
             return Ok(Some(json!({})));
         }
         if ["runtime-error", "sandbox-report", "log"].contains(&method) {
@@ -254,9 +298,7 @@ impl EngineProxy for StoreRuntimeHost {
         if operation == "store.uuid" {
             self.admit(&*self.kernel, "storage.get")?;
             let mut bytes = [0u8; 16];
-            std::fs::File::open("/dev/urandom")
-                .and_then(|mut file| file.read_exact(&mut bytes))
-                .map_err(|_| Error::Host("Store entropy unavailable".into()))?;
+            random_bytes(&mut bytes)?;
             bytes[6] = (bytes[6] & 15) | 64;
             bytes[8] = (bytes[8] & 63) | 128;
             let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -789,17 +831,7 @@ mod tests {
             store_method_policy().unwrap(),
             dispatch.clone(),
         ));
-        let executable = std::env::var_os("PM_STORE_HELPER_BIN")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::current_exe()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .join("pm-store-helper")
-            });
+        let executable = crate::store_host::helper();
         let runner =
             StoreCompatRunner::new(&executable, host.clone(), crate::STORE_BUNDLE, &init).unwrap();
         let result=runner.activate("var ExtCheckModule={async default(api){api.commands.register({id:'calculate',label:'Synthetic calculate',when:()=>false,run:(n)=>n+7});api.commands.register({id:'throws',label:'Synthetic throw',run:()=>{throw Error('synthetic callback error')}});globalThis.result=await api.commands.run('calculate',35);globalThis.fallback=(await api.commands.run('throws'))===undefined;}}").unwrap();
@@ -849,17 +881,7 @@ mod tests {
     {
         let (_kernel, host, _dispatch, init) = fixture();
         let bundle = crate::STORE_BUNDLE;
-        let executable = std::env::var_os("PM_STORE_HELPER_BIN")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::current_exe()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .join("pm-store-helper")
-            });
+        let executable = crate::store_host::helper();
         assert!(
             executable.is_file(),
             "build pm-runtime-v8's pm-store-helper before this suite"

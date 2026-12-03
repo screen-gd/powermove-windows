@@ -323,9 +323,32 @@ fn store_worker(rx: mpsc::Receiver<ParentEvent>, worker: StoreWorker) {
     let remote_realm = format!("{scope}:{:?}", RealmKind::Store(cluster.clone()));
     let mut leases = HashMap::new();
     let run = (|| -> Result<()> {
-        let mut process = Command::new(executable)
-            .env_clear()
-            .current_dir("/")
+        let mut command = Command::new(executable);
+        command.env_clear();
+        #[cfg(windows)]
+        {
+            // A fully empty Windows environment can make process startup fail;
+            // pass only the small set the OS needs, not the host's variables.
+            for key in [
+                "SystemRoot",
+                "windir",
+                "ComSpec",
+                "PATHEXT",
+                "TEMP",
+                "TMP",
+                "PATH",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let working_directory = Path::new("/");
+        #[cfg(windows)]
+        let working_directory = Path::new(r"C:\Windows\System32");
+        let mut process = command
+            .current_dir(working_directory)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
