@@ -125,7 +125,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(&temporary, path)?;
-    File::open(parent)?.sync_all()
+    pm_native_migrate::platform::open_dir(parent)?.sync_all()
 }
 pub(crate) fn real_dir(path: &Path) -> io::Result<()> {
     if let Some(parent) = path
@@ -284,7 +284,7 @@ pub fn install(
         let staged = root.join(format!(".{}-{}", pin.provider.name(), unique()));
         symlink(&target, &staged)?;
         fs::rename(staged, root.join(pin.provider.name()))?;
-        File::open(&root)?.sync_all()?;
+        pm_native_migrate::platform::open_dir(&root)?.sync_all()?;
     }
     cleanup.armed = false;
     // Legacy metadata remains compatible; discovery validates metadata embedded
@@ -707,5 +707,5 @@ fn sync_tree(root: &Path) -> io::Result<()> {
             sync_tree(&entry.path())?;
         }
     }
-    File::open(root)?.sync_all()
+    pm_native_migrate::platform::open_dir(root)?.sync_all()
 }

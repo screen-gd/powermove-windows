@@ -23,6 +23,7 @@ libc = "0.2"
 url = "2"
 toml_edit = "0.25"
 pm-aero-core = { path = "../aero-core" }
+pm-native-migrate = { path = "../migrate" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking"] }
 
 # Anchored workspace paths on Windows (workspace::open_relative).

@@ -80,7 +80,9 @@ impl Sync {
                     let handles: BTreeMap<_, _> = roots
                         .iter()
                         .filter_map(|(id, path)| {
-                            std::fs::File::open(path).ok().map(|f| (id.clone(), f))
+                            pm_native_migrate::platform::open_dir(path)
+                                .ok()
+                                .map(|f| (id.clone(), f))
                         })
                         .collect();
                     let mut trees: BTreeMap<String, Tree> = BTreeMap::new();
@@ -233,13 +235,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let before = dir.path().join("Before");
         std::fs::create_dir(&before).unwrap();
-        let handle = std::fs::File::open(&before).unwrap();
+        let handle = pm_native_migrate::platform::open_dir(&before).unwrap();
         let after = dir.path().join("After");
         std::fs::rename(&before, &after).unwrap();
-        assert_eq!(
-            super::directory_path(&handle),
-            Some(after.canonicalize().unwrap())
+        // Windows `canonicalize` keeps the `\\?\` prefix `directory_path`
+        // strips; macOS paths never carry it.
+        let expected = after.canonicalize().unwrap();
+        let expected = std::path::PathBuf::from(
+            expected
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_string(),
         );
+        assert_eq!(super::directory_path(&handle), Some(expected));
     }
 }
 

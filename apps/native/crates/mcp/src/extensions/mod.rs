@@ -1054,7 +1054,7 @@ pub fn fork(
         &dest.join("manifest.json"),
         &pretty(&Value::Object(rewritten)),
     )?;
-    File::open(&dest)?.sync_all()?;
+    crate::platform::open_dir(&dest)?.sync_all()?;
     Ok(
         json!({"dir":dest,"forkId":fork_id,"files":tree.files.keys().collect::<Vec<_>>(),
         "forkedFrom":forked_from,

@@ -5255,6 +5255,7 @@ dependencies = [
  "flate2",
  "libc",
  "pm-aero-core",
+ "pm-native-migrate",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
