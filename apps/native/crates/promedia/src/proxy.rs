@@ -4,7 +4,6 @@
 //! unsupported profile fails rather than silently changing authored semantics.
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::File,
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -598,14 +597,13 @@ impl RenditionEncoder for SoftwareEncoder {
                     if !status.success() {
                         return Err(invalid("software encode failed"));
                     }
-                    File::open(&request.output)?.sync_all()?;
-                    File::open(
+                    crate::storage::sync_file(&request.output)?;
+                    crate::storage::sync_dir(
                         request
                             .output
                             .parent()
                             .ok_or_else(|| invalid("output parent"))?,
-                    )?
-                    .sync_all()?;
+                    )?;
                     return Ok(EncodeOutcome::Complete);
                 }
             }

@@ -1,5 +1,5 @@
 //! Immutable, checksummed disk render cache. Only derived frames can be evicted.
-use crate::storage::{invalid, no_links, owned_root, publish, regular};
+use crate::storage::{invalid, no_links, owned_root, publish, regular, sync_dir};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -145,7 +145,7 @@ impl RenderCache {
             Ok(_) => regular(&path)?,
         }
         fs::remove_file(&path)?;
-        File::open(&self.root)?.sync_all()
+        sync_dir(&self.root)
     }
     /// Marks a frame as just used: eviction goes least recently used first.
     pub fn touch(&self, key: &RenderKey) -> io::Result<()> {
@@ -176,7 +176,7 @@ impl RenderCache {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
-            File::open(&self.root)?.sync_all()?;
+            sync_dir(&self.root)?;
         }
         Ok(())
     }
@@ -267,7 +267,7 @@ impl RenderCache {
         let partial = self.root.join(format!(".schema-{}", std::process::id()));
         fs::write(&partial, schema)?;
         fs::rename(&partial, &record)?;
-        File::open(&self.root)?.sync_all()?;
+        sync_dir(&self.root)?;
         Ok((entries, bytes))
     }
     /// Removes every frame not marked Keep Rendered; returns the bytes freed.
@@ -320,7 +320,7 @@ impl RenderCache {
             fs::remove_file(path)?;
             removed += size;
         }
-        File::open(&self.root)?.sync_all()?;
+        sync_dir(&self.root)?;
         Ok(removed)
     }
 }
