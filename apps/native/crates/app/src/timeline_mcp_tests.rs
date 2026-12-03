@@ -1592,7 +1592,9 @@ fn timeline_mcp_drag_recovers_when_the_mouse_up_is_lost(cx: &mut TestAppContext)
         modifiers: Modifiers::none(),
     });
     stage.idle(cx);
-    assert_eq!(stage.start_of("l0"), start);
+    // A buttonless move ends the drag where it stands: a lost mouse-up
+    // commits the move, as the release would have (Escape cancels).
+    assert!(stage.start_of("l0") > start);
     assert_strip_edits(&mut stage, "l1", cx);
 }
 
