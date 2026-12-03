@@ -183,7 +183,9 @@ fn capture_covers(
                 }
                 #[cfg(windows)]
                 {
-                    None
+                    gpui_windows::DirectXHeadlessRenderer::new()
+                        .ok()
+                        .map(|renderer| Box::new(renderer) as Box<dyn PlatformHeadlessRenderer>)
                 }
             },
         );
