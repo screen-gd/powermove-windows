@@ -5,7 +5,8 @@
 //! shipped connect policy (HTTPS only) and may not reach this Mac or its network.
 //! Trusted extensions and agents keep full freedom. A hostname is resolved and
 //! checked at the request and at every redirect; a name that changes its answer
-//! between that check and NSURLSession's own lookup is not caught.
+//! between that check and the system stack's own lookup (NSURLSession's,
+//! WinHTTP's) is not caught.
 use pm_runtime_v8::{Cancellation, Error, FetchRequest, FetchResponse, HostRequest, Result};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs},
@@ -114,9 +115,405 @@ fn same_origin(a: &str, b: &str) -> bool {
 
 type Slot = Arc<Mutex<Option<Result<FetchResponse>>>>;
 
-// Windows: the extension sandbox has no OS sandbox yet and never runs code
-// that could ask the host to fetch, so the system backend only reports that.
-#[cfg(not(target_os = "macos"))]
+/// WinHTTP, the Windows system stack (its trust store and proxy settings):
+/// one session per request on its own thread, synchronous, with no cookies,
+/// automatic logon or automatic redirects. Each hop is `admit`ted here before
+/// it is contacted, as NSURLSession's redirect delegate does on macOS.
+#[cfg(windows)]
+mod system {
+    use super::*;
+    use std::ffi::c_void;
+    use windows::Win32::Networking::WinHttp::*;
+    use windows::core::{HSTRING, PCWSTR};
+
+    /// WINHTTP_DECOMPRESSION_FLAG_ALL: gzip and deflate, as NSURLSession decodes.
+    const DECOMPRESS_ALL: u32 = 3;
+    /// Headers WinHTTP writes itself, as NSURLSession reserves them.
+    const RESERVED: [&str; 3] = ["Content-Length", "Host", "Connection"];
+    const CREDENTIALS: [&str; 3] = ["Authorization", "Cookie", "Proxy-Authorization"];
+
+    /// The request handle in flight; `cancel` closes it, which aborts the
+    /// blocking WinHTTP call on the request's thread.
+    #[derive(Default)]
+    struct Live {
+        handle: Mutex<usize>,
+        cancelled: AtomicBool,
+    }
+    pub struct Task(Arc<Live>);
+    impl Task {
+        pub fn cancel(&self) {
+            self.0.cancelled.store(true, Ordering::Release);
+            close_live(&self.0);
+        }
+    }
+    fn close_live(live: &Live) {
+        let mut handle = live.handle.lock().unwrap();
+        if *handle != 0 {
+            // SAFETY: a request handle this module opened and has not closed.
+            let _ = unsafe { WinHttpCloseHandle(*handle as *mut c_void) };
+            *handle = 0;
+        }
+    }
+
+    /// A session or connection handle, closed when dropped.
+    struct Handle(*mut c_void);
+    impl Handle {
+        fn new(raw: *mut c_void) -> Result<Self> {
+            if raw.is_null() {
+                Err(failure(windows::core::Error::from_thread()))
+            } else {
+                Ok(Self(raw))
+            }
+        }
+        fn set(&self, option: u32, value: u32) -> windows::core::Result<()> {
+            // SAFETY: a live handle and a u32 option value.
+            unsafe {
+                WinHttpSetOption(
+                    Some(self.0.cast_const()),
+                    option,
+                    Some(&value.to_ne_bytes()),
+                )
+            }
+        }
+    }
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: a handle this module opened, closed once.
+            let _ = unsafe { WinHttpCloseHandle(self.0) };
+        }
+    }
+
+    /// NSURLSession's wording for the common failures.
+    fn failure(error: windows::core::Error) -> Error {
+        let code = error.code().0 as u32 & 0xffff;
+        Error::Host(match code {
+            12002 => "The request timed out.".into(),
+            12007 => "A server with the specified hostname could not be found.".into(),
+            12029 | 12030 => "Could not connect to the server.".into(),
+            12017 => "cancelled".into(),
+            12037 | 12038 | 12044 | 12045 | 12169 | 12175 => {
+                "An SSL error has occurred and a secure connection to the server cannot be made."
+                    .into()
+            }
+            _ => format!("The network request failed (WinHTTP error {code})."),
+        })
+    }
+
+    pub fn start(
+        input: &FetchRequest,
+        reach: Reach,
+        result: Slot,
+        chunks: Option<std::sync::mpsc::Sender<Streamed>>,
+    ) -> Result<Task> {
+        Url::parse(&input.url).map_err(|_| Error::Invalid("request URL"))?;
+        let live = Arc::new(Live::default());
+        let (input, task) = (input.clone(), live.clone());
+        std::thread::spawn(move || {
+            let outcome = run(&input, reach, &task, chunks.as_ref());
+            let outcome = if task.cancelled.load(Ordering::Acquire) {
+                Err(Error::Host("cancelled".into()))
+            } else {
+                outcome
+            };
+            *result.lock().unwrap() = Some(outcome);
+        });
+        Ok(Task(live))
+    }
+
+    fn field<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn run(
+        input: &FetchRequest,
+        reach: Reach,
+        live: &Live,
+        chunks: Option<&std::sync::mpsc::Sender<Streamed>>,
+    ) -> Result<FetchResponse> {
+        // SAFETY: a null-terminated agent name and no named proxy.
+        let session = Handle::new(unsafe {
+            WinHttpOpen(
+                &HSTRING::from("Powermove"),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            )
+        })?;
+        let _ = session.set(WINHTTP_OPTION_DECOMPRESSION, DECOMPRESS_ALL);
+        let limit = if reach == Reach::Media {
+            MEDIA_REDIRECTS
+        } else {
+            MAX_REDIRECTS
+        };
+        let (mut url, mut method) = (input.url.clone(), input.method.clone());
+        let (mut headers, mut body) = (input.headers.clone(), &input.body[..]);
+        let mut redirects = 0;
+        loop {
+            let exchange = Exchange::send(&session, &url, &method, &headers, body, input, live)?;
+            let status = exchange.status()?;
+            let fields = exchange.headers()?;
+            let location = matches!(status, 301 | 302 | 303 | 307 | 308)
+                .then(|| field(&fields, "Location"))
+                .flatten();
+            let Some(location) = location else {
+                if let Some(chunks) = chunks {
+                    let _ = chunks.send(Streamed::Status(status));
+                }
+                // A declared size over the limit stops before any body arrives.
+                let declared = field(&fields, "Content-Length").and_then(|v| v.trim().parse().ok());
+                if declared.is_some_and(|size: u64| size > input.max_response_bytes as u64) {
+                    return Err(Error::Quota("response bytes"));
+                }
+                let body = exchange.read(input.max_response_bytes, chunks)?;
+                return Ok(FetchResponse {
+                    status,
+                    url,
+                    headers: fields,
+                    body,
+                });
+            };
+            let next = Url::parse(&url)
+                .and_then(|base| base.join(location))
+                .map_err(|_| Error::Host("The redirect's location is invalid".into()))?
+                .to_string();
+            redirects += 1;
+            if redirects > limit {
+                return Err(Error::Host("Too many redirects".into()));
+            }
+            admit(&next, reach)?;
+            if !same_origin(&url, &next) {
+                headers
+                    .retain(|(name, _)| !CREDENTIALS.iter().any(|c| name.eq_ignore_ascii_case(c)));
+            }
+            // As browsers and NSURLSession: 303, and POST across 301 or 302, become GET.
+            if (status == 303 && method != "HEAD")
+                || (matches!(status, 301 | 302) && method == "POST")
+            {
+                method = "GET".into();
+                body = &[];
+                headers.retain(|(name, _)| !name.eq_ignore_ascii_case("Content-Type"));
+            }
+            url = next;
+        }
+    }
+
+    /// One request and its response on a connection of `session`.
+    struct Exchange<'a> {
+        _connect: Handle,
+        request: *mut c_void,
+        live: &'a Live,
+    }
+    impl Drop for Exchange<'_> {
+        fn drop(&mut self) {
+            close_live(self.live);
+        }
+    }
+    impl<'a> Exchange<'a> {
+        fn send(
+            session: &Handle,
+            url: &str,
+            method: &str,
+            headers: &[(String, String)],
+            body: &[u8],
+            input: &FetchRequest,
+            live: &'a Live,
+        ) -> Result<Self> {
+            let parsed = Url::parse(url).map_err(|_| Error::Invalid("request URL"))?;
+            let secure = match parsed.scheme() {
+                "https" => true,
+                "http" => false,
+                _ => return Err(Error::Host(format!("Unsupported URL {url}"))),
+            };
+            let host = match parsed.host() {
+                Some(Host::Ipv6(ip)) => ip.to_string(),
+                Some(host) => host.to_string(),
+                None => return Err(Error::Invalid("request URL")),
+            };
+            let port = parsed
+                .port_or_known_default()
+                .unwrap_or(if secure { 443 } else { 80 });
+            let path = &parsed[url::Position::BeforePath..url::Position::AfterQuery];
+            let mut lines = String::new();
+            for (name, value) in headers {
+                if [name, value].iter().any(|s| s.contains(['\r', '\n'])) {
+                    return Err(Error::Invalid("request header"));
+                }
+                if !RESERVED.iter().any(|r| name.eq_ignore_ascii_case(r)) {
+                    lines.push_str(&format!("{name}: {value}\r\n"));
+                }
+            }
+            let lines: Vec<u16> = lines.encode_utf16().collect();
+            let length = u32::try_from(body.len()).map_err(|_| Error::Invalid("request body"))?;
+            let timeout = input
+                .deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis();
+            if timeout == 0 {
+                return Err(Error::Host("Request timed out".into()));
+            }
+            let timeout = timeout.min(i32::MAX as u128) as i32;
+            let flags =
+                WINHTTP_FLAG_ESCAPE_DISABLE.0 | if secure { WINHTTP_FLAG_SECURE.0 } else { 0 };
+            // SAFETY: live handles and null-terminated strings that outlive each call.
+            unsafe {
+                let connect =
+                    Handle::new(WinHttpConnect(session.0, &HSTRING::from(host), port, 0))?;
+                let request = WinHttpOpenRequest(
+                    connect.0,
+                    &HSTRING::from(method),
+                    &HSTRING::from(path),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    std::ptr::null(),
+                    WINHTTP_OPEN_REQUEST_FLAGS(flags),
+                );
+                let request = Handle::new(request)?;
+                let raw = request.0;
+                std::mem::forget(request);
+                {
+                    let mut handle = live.handle.lock().unwrap();
+                    *handle = raw as usize;
+                }
+                let exchange = Self {
+                    _connect: connect,
+                    request: raw,
+                    live,
+                };
+                if live.cancelled.load(Ordering::Acquire) {
+                    return Err(Error::Host("cancelled".into()));
+                }
+                let set = |option: u32, value: u32| {
+                    WinHttpSetOption(Some(raw.cast_const()), option, Some(&value.to_ne_bytes()))
+                };
+                set(
+                    WINHTTP_OPTION_DISABLE_FEATURE,
+                    WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS,
+                )
+                .map_err(failure)?;
+                set(
+                    WINHTTP_OPTION_AUTOLOGON_POLICY,
+                    WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
+                )
+                .map_err(failure)?;
+                WinHttpSetTimeouts(raw, timeout, timeout, timeout, timeout).map_err(failure)?;
+                WinHttpSendRequest(
+                    raw,
+                    (!lines.is_empty()).then_some(&lines[..]),
+                    (!body.is_empty()).then_some(body.as_ptr().cast()),
+                    length,
+                    length,
+                    0,
+                )
+                .map_err(failure)?;
+                WinHttpReceiveResponse(raw, std::ptr::null_mut()).map_err(failure)?;
+                Ok(exchange)
+            }
+        }
+
+        fn status(&self) -> Result<u16> {
+            let (mut status, mut size) = (0u32, 4u32);
+            // SAFETY: a u32 buffer of the size given.
+            unsafe {
+                WinHttpQueryHeaders(
+                    self.request,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    PCWSTR::null(),
+                    Some((&raw mut status).cast()),
+                    &mut size,
+                    std::ptr::null_mut(),
+                )
+            }
+            .map_err(failure)?;
+            Ok(status as u16)
+        }
+
+        /// The response's headers, repeated names joined with ", " as
+        /// NSHTTPURLResponse's `allHeaderFields` does.
+        fn headers(&self) -> Result<Vec<(String, String)>> {
+            let query = |buffer: Option<&mut [u16]>, size: &mut u32| {
+                // SAFETY: a buffer of `size` bytes, or none to ask for the size.
+                unsafe {
+                    WinHttpQueryHeaders(
+                        self.request,
+                        WINHTTP_QUERY_RAW_HEADERS_CRLF,
+                        PCWSTR::null(),
+                        buffer.map(|b| b.as_mut_ptr().cast()),
+                        size,
+                        std::ptr::null_mut(),
+                    )
+                }
+            };
+            let mut size = 0u32;
+            let _ = query(None, &mut size);
+            let mut buffer = vec![0u16; size as usize / 2 + 1];
+            query(Some(&mut buffer), &mut size).map_err(failure)?;
+            let raw = String::from_utf16_lossy(&buffer[..size as usize / 2]);
+            let mut headers: Vec<(String, String)> = vec![];
+            for line in raw.split("\r\n").skip(1) {
+                let Some((name, value)) = line.split_once(':') else {
+                    continue;
+                };
+                let (name, value) = (name.trim(), value.trim());
+                match headers
+                    .iter_mut()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                {
+                    Some((_, existing)) => {
+                        existing.push_str(", ");
+                        existing.push_str(value);
+                    }
+                    None => headers.push((name.to_owned(), value.to_owned())),
+                }
+            }
+            Ok(headers)
+        }
+
+        /// The body, refused once it passes `limit`; a streamed one goes to
+        /// `chunks` as it arrives (counted against the limit, never kept).
+        fn read(
+            &self,
+            limit: usize,
+            chunks: Option<&std::sync::mpsc::Sender<Streamed>>,
+        ) -> Result<Vec<u8>> {
+            let mut buffer = vec![0u8; 64 * 1024];
+            let (mut body, mut total) = (vec![], 0usize);
+            loop {
+                let mut read = 0u32;
+                // SAFETY: a buffer of the length given.
+                unsafe {
+                    WinHttpReadData(
+                        self.request,
+                        buffer.as_mut_ptr().cast(),
+                        buffer.len() as u32,
+                        &mut read,
+                    )
+                }
+                .map_err(failure)?;
+                if read == 0 {
+                    return Ok(body);
+                }
+                let data = &buffer[..read as usize];
+                total = total.saturating_add(data.len());
+                if total > limit {
+                    return Err(Error::Quota("response bytes"));
+                }
+                match chunks {
+                    Some(chunks) => {
+                        let _ = chunks.send(Streamed::Data(data.to_vec()));
+                    }
+                    None => body.extend_from_slice(data),
+                }
+            }
+        }
+    }
+}
+
+// Elsewhere there is no system network stack yet.
+#[cfg(not(any(target_os = "macos", windows)))]
 mod system {
     use super::*;
 
