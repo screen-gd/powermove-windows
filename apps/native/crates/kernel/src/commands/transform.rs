@@ -80,9 +80,8 @@ pub enum TransformCommand {
     /// Vertically center Anchor Point (`anchor.y`) in layer content without
     /// moving the picture or changing `anchor.x` (e.g. keeping text alignment).
     CenterAnchorVertical { layer_ids: Vec<String>, time: f64 },
-    /// Align the selected layers' projected anchor extent to the composition
-    /// frame (preserving relative spacing across multi-layer selections).
-    /// Position writes form one undo step.
+    /// Align projected anchors to the comp for one editable layer, or to the
+    /// selected anchor extent for several. Position writes form one undo step.
     Align {
         layer_ids: Vec<String>,
         mode: AlignMode,
@@ -393,17 +392,21 @@ fn align(
         .fold(f64::NEG_INFINITY, f64::max);
     let mut targets = Vec::new();
     if let Some(mode) = mode {
-        let extent = if horizontal { size.0 } else { size.1 };
-        let delta = match mode {
-            Mode::Left | Mode::Top => 0.0 - lo,
-            Mode::Right | Mode::Bottom => extent - hi,
-            _ => extent / 2.0 - (lo + hi) / 2.0,
+        let (lo, hi) = if points.len() == 1 {
+            (0.0, if horizontal { size.0 } else { size.1 })
+        } else {
+            (lo, hi)
+        };
+        let target = match mode {
+            Mode::Left | Mode::Top => lo,
+            Mode::Right | Mode::Bottom => hi,
+            _ => (lo + hi) / 2.0,
         };
         for &(i, x, y, depth) in &points {
             targets.push((
                 i,
-                if horizontal { x + delta } else { x },
-                if horizontal { y } else { y + delta },
+                if horizontal { target } else { x },
+                if horizontal { y } else { target },
                 depth,
             ));
         }
