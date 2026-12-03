@@ -1042,7 +1042,9 @@ fn place_file(from: &Path, target: &Path, entry: &disk::FileEntry, native: &Path
     let copied = disk::copy_staged(from, &temp)?;
     ensure!(copied.hash == entry.hash, "checkpoint copy differs");
     fs::rename(temp, target)?;
-    disk::sync_staged(&File::open(target.parent().unwrap())?)?;
+    disk::sync_staged(&pm_native_migrate::platform::open_dir(
+        target.parent().unwrap(),
+    )?)?;
     Ok(())
 }
 const PROJECT_FAMILIES: [&str; 9] = [

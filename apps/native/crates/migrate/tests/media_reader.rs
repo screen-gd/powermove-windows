@@ -53,8 +53,11 @@ fn flat_and_linked_ranges_keep_unknown_metadata_and_refuse_changed_or_unsafe_sou
         adapter.status("media:linked").unwrap(),
         pm_native_migrate::library_media::SourceStatus::Missing
     );
-    std::os::unix::fs::symlink(root.join(&owned), &source).unwrap();
-    assert!(adapter.read_range("media:linked", 0, 1).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join(&owned), &source).unwrap();
+        assert!(adapter.read_range("media:linked", 0, 1).is_err());
+    }
     assert_eq!(adapter.read_range("media:owned", 0, 6).unwrap(), b"abcdef");
 }
 

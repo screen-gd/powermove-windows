@@ -258,13 +258,16 @@ fn checkpoint_recovery_refuses_foreign_stage_linked_parent_and_destination_colli
     fs::write(stage.join("unrelated"), b"keep").unwrap();
     assert!(pm_first_launch::recovery::restore_checkpoint(&source, &dest, || Ok(())).is_err());
     assert_eq!(fs::read(stage.join("unrelated")).unwrap(), b"keep");
-    let alias = root.join("alias");
-    std::os::unix::fs::symlink(&root, &alias).unwrap();
-    assert!(
-        pm_first_launch::recovery::restore_checkpoint(&source, &alias.join("linked"), || Ok(()))
-            .is_err()
-    );
-    assert!(!root.join("linked").exists());
+    #[cfg(unix)]
+    {
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        assert!(
+            pm_first_launch::recovery::restore_checkpoint(&source, &alias.join("linked"), || Ok(()))
+                .is_err()
+        );
+        assert!(!root.join("linked").exists());
+    }
     let collision = root.join("collision");
     let mut once = false;
     assert!(
@@ -283,9 +286,12 @@ fn checkpoint_recovery_refuses_foreign_stage_linked_parent_and_destination_colli
 }
 
 fn private_tempdir() -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
     directory
 }
 

@@ -180,17 +180,20 @@ fn snapshot_rejects_symlinks_overlapping_output_and_insufficient_space() {
     let source = t.path().join("db");
     database(&source, "leveldb.BytewiseComparator", &[]);
     assert!(Snapshot::capture(&source, None, &source.join("inside"), BlobCopy::All).is_err());
-    std::os::unix::fs::symlink(source.join("CURRENT"), source.join("unsafe.log")).unwrap();
-    assert_error(
-        Snapshot::capture(&source, None, &t.path().join("symlink"), BlobCopy::All),
-        "symlink",
-    );
-    fs::remove_file(source.join("unsafe.log")).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(source.join("CURRENT"), source.join("unsafe.log")).unwrap();
+        assert_error(
+            Snapshot::capture(&source, None, &t.path().join("symlink"), BlobCopy::All),
+            "symlink",
+        );
+        fs::remove_file(source.join("unsafe.log")).unwrap();
+    }
     // Space is demanded up front only for bytes a copy must write: on one APFS
     // volume the snapshot is a clone, so this check applies off APFS only.
     if !pm_native_migrate::snapshot::clone_volume(&source, t.path()) {
-        let f = fs::File::create(source.join("999999.log")).unwrap();
-        f.set_len(1_000_000_000_000).unwrap();
+        pm_native_migrate::platform::sparse_file(&source.join("999999.log"), 1_000_000_000_000)
+            .unwrap();
         assert_error(
             Snapshot::capture(&source, None, &t.path().join("space"), BlobCopy::All),
             "free space",
@@ -293,6 +296,7 @@ fn unfinished_chromium_scopes_are_not_mistaken_for_committed_transactions() {
     assert_error(indexeddb::read(&s), "unfinished IndexedDB scope");
 }
 
+#[cfg(unix)]
 #[test]
 fn sample_skips_unreadable_blobs_but_full_capture_fails() {
     use std::os::unix::fs::PermissionsExt;

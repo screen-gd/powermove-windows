@@ -9,10 +9,11 @@ use pm_kernel::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt, symlink};
 use support::*;
 use tempfile::tempdir;
 
@@ -160,6 +161,7 @@ fn generated_profile_migrates_copies_history_agents_gzip_local_storage_and_media
     let local: Vec<pm_native_migrate::local_storage::Entry> =
         read(&config.native_profile.join("local-storage.json"));
     assert_eq!(local.len(), 1);
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(
             config
@@ -176,6 +178,7 @@ fn generated_profile_migrates_copies_history_agents_gzip_local_storage_and_media
     assert!(!config.native_profile.join("Agent Workspaces").exists());
     assert_eq!(events.last(), Some(&Event::Complete));
 }
+#[cfg(unix)]
 #[test]
 fn running_electron_waits_without_creating_native_or_writing_source() {
     let t = tempdir().unwrap();
@@ -303,9 +306,12 @@ fn rejects_overlap_symlink_destination_tampered_checkpoint_and_low_space() {
     };
     assert!(run(&bad, |_| Ok(())).is_err());
     fs::create_dir_all(config.native_profile.parent().unwrap()).unwrap();
-    symlink(&config.electron_profile, &config.native_profile).unwrap();
-    assert!(run(&config, |_| Ok(())).is_err());
-    fs::remove_file(&config.native_profile).unwrap();
+    #[cfg(unix)]
+    {
+        symlink(&config.electron_profile, &config.native_profile).unwrap();
+        assert!(run(&config, |_| Ok(())).is_err());
+        fs::remove_file(&config.native_profile).unwrap();
+    }
     run(&config, |e| {
         if e == Event::Published(Step::Checkpoint) {
             anyhow::bail!("stop");
@@ -326,8 +332,11 @@ fn rejects_overlap_symlink_destination_tampered_checkpoint_and_low_space() {
     // Up-front space is only demanded for bytes that must be written: on one
     // APFS volume the copy is a clone, so this check applies off APFS only.
     if !pm_native_migrate::snapshot::clone_volume(&config.electron_profile, t.path()) {
-        let f = fs::File::create(config.electron_profile.join("Agent State/huge")).unwrap();
-        f.set_len(1_000_000_000_000).unwrap();
+        pm_native_migrate::platform::sparse_file(
+            &config.electron_profile.join("Agent State/huge"),
+            1_000_000_000_000,
+        )
+        .unwrap();
         assert!(format!("{:#}", run(&config, |_| Ok(())).unwrap_err()).contains("6 GiB"));
     }
 }
@@ -710,6 +719,7 @@ fn telemetry_files_written_before_the_gate_still_count_as_fresh() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn linked_native_file_parent_cannot_create_folders_in_electron() {
     let t = tempdir().unwrap();
@@ -1382,6 +1392,7 @@ fn a_captured_payload_means_its_protected_original_is_never_opened() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn agent_work_links_and_special_files_are_left_behind_not_refused() {
     let t = tempdir().unwrap();
@@ -1430,6 +1441,7 @@ fn agent_work_links_and_special_files_are_left_behind_not_refused() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_family_moved_behind_a_link_is_read_through_it() {
     let t = tempdir().unwrap();

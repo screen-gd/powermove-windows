@@ -161,6 +161,17 @@ pub fn open_dir(dir: &Path) -> io::Result<File> {
     }
 }
 
+/// Creates a zero-filled file of `len` bytes without committing its zero
+/// blocks where the filesystem supports sparse files. Unix `set_len` leaves
+/// the hole sparse; NTFS needs the file marked sparse before it is extended.
+pub fn sparse_file(path: &Path, len: u64) -> io::Result<File> {
+    let file = File::create(path)?;
+    #[cfg(windows)]
+    windows::mark_sparse(&file)?;
+    file.set_len(len)?;
+    Ok(file)
+}
+
 /// `fsync` without the drive-cache barrier of `sync_all` on macOS. Windows
 /// has one flush (`FlushFileBuffers`).
 pub fn fsync(file: &File) -> io::Result<()> {
@@ -201,6 +212,30 @@ mod windows {
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
         FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
     };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+
+    /// Marks a new file sparse so extending it does not commit its zero hole.
+    pub fn mark_sparse(file: &File) -> io::Result<()> {
+        let mut returned = 0;
+        // SAFETY: a live file handle; the control takes no input or output buffer.
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 
     /// `std::fs::Metadata` plus the identity Windows keeps on the handle.
     /// Derefs to the metadata for everything else.

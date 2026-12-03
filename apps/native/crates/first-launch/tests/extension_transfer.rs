@@ -179,6 +179,7 @@ fn existing_youtube_conflict_never_overwritten() {
         "native"
     );
 }
+#[cfg(unix)]
 #[test]
 fn missing_or_unreadable_source_has_reason_and_run_writes_nothing() {
     use std::os::unix::fs::PermissionsExt;
@@ -235,15 +236,18 @@ fn overlapping_profiles_and_destination_links_are_refused() {
         })
         .is_err()
     );
-    let (_t, c) = fixture();
-    fs::remove_dir_all(c.native_profile.join("extensions")).unwrap();
-    std::os::unix::fs::symlink(
-        c.electron_profile.join("extensions"),
-        c.native_profile.join("extensions"),
-    )
-    .unwrap();
-    assert!(run(&c, |_| {}, check).is_err());
-    assert!(!c.native_profile.join("extension-import").exists());
+    #[cfg(unix)]
+    {
+        let (_t, c) = fixture();
+        fs::remove_dir_all(c.native_profile.join("extensions")).unwrap();
+        std::os::unix::fs::symlink(
+            c.electron_profile.join("extensions"),
+            c.native_profile.join("extensions"),
+        )
+        .unwrap();
+        assert!(run(&c, |_| {}, check).is_err());
+        assert!(!c.native_profile.join("extension-import").exists());
+    }
 }
 
 #[test]
