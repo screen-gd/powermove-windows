@@ -348,6 +348,36 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
             }
             continue;
         }
+        // `review/lab` rasterizes one contact-sheet label through the GDI
+        // text path and writes it next to the log: white Segoe UI text must
+        // land in the top half and the score in the bottom right.
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/lab" {
+            match crate::effect_lab::paint_label(160, 44, "3 · amount 32", Some("0.98")) {
+                Ok((pixels, label)) => {
+                    let lit = |y0: u32, y1: u32| {
+                        pixels
+                            .chunks_exact(160 * 4)
+                            .skip(y0 as usize)
+                            .take((y1 - y0) as usize)
+                            .flatten()
+                            .step_by(4)
+                            .filter(|r| **r > 100)
+                            .count()
+                    };
+                    let path = std::env::temp_dir().join("pm-lab-label.png");
+                    let wrote = crate::mcp_services::png(&pixels, 160, 44)
+                        .map(|png| std::fs::write(&path, png).is_ok());
+                    eprintln!(
+                        "review: lab '{label}' title-lit={} score-lit={} wrote={wrote:?} {path:?}",
+                        lit(0, 22),
+                        lit(22, 44),
+                    );
+                }
+                Err(e) => eprintln!("review: lab failed: {e}"),
+            }
+            continue;
+        }
         #[cfg(all(debug_assertions, windows))]
         if raw == "powermove://review/fonts" {
             let families = crate::colour_panel::font_families();
