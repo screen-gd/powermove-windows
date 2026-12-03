@@ -5662,7 +5662,63 @@ impl Controller {
                 };
                 let time = self.time();
                 #[cfg(windows)]
-                pm_shell::pending("precompose sheet");
+                {
+                    let surface = draft.surface(
+                        crate::dialogs::DialogId("precompose".into()),
+                        crate::dialogs::WindowId("editor".into()),
+                    );
+                    let sheet = crate::sheets::OpenSheet::present(
+                        crate::sheets::from_surface(&surface, &pm_shell::tokens()),
+                        &self.host.borrow().window,
+                        Some("name"),
+                    );
+                    sheet.use_sheet_keys();
+                    cx.spawn(async move |this, cx| {
+                        // The id stream mirrors the AppKit `control:` target:
+                        // a toggle sends its own id, the footer "confirm"/
+                        // "cancel", Return/Escape "apply"/"cancel".
+                        let answer = loop {
+                            let Ok(id) = sheet.actions.recv().await else {
+                                break None;
+                            };
+                            match id.as_str() {
+                                // Keep the pair exclusive; the overlay draws
+                                // each switch the row's label carries.
+                                "leave" | "move" => {
+                                    let other = if id == "leave" { "move" } else { "leave" };
+                                    if sheet.text(&id) == "true"
+                                        && let Some(c) = sheet.sheet.controls.get(other)
+                                    {
+                                        c.on.set(false);
+                                    }
+                                }
+                                "confirm" | "apply" => {
+                                    let on = |id: &str| sheet.text(id) == "true";
+                                    break Some(crate::dialogs::PrecomposeDraft {
+                                        name: sheet.text("name"),
+                                        leave: on("leave"),
+                                        adjust_duration: on("adjust"),
+                                        size_to_selection: on("size"),
+                                        open_after: on("open"),
+                                        ..draft.clone()
+                                    });
+                                }
+                                "cancel" | "escape" => break None,
+                                _ => {}
+                            }
+                        };
+                        sheet.close();
+                        if let Some(draft) = answer {
+                            let _ = this.update(cx, |v, cx| {
+                                let plan = crate::layer_commands::precompose_plan(
+                                    &published, &draft, time,
+                                );
+                                v.run_layer_plan(plan, cx);
+                            });
+                        }
+                    })
+                    .detach();
+                }
                 #[cfg(target_os = "macos")]
                 {
                     let sheet = crate::dialogs::appkit::precompose_sheet(

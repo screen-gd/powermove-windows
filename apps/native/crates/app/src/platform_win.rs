@@ -236,15 +236,51 @@ pub fn end_sheet(window: &Native, _sheet: &Native) {
     }
 }
 
-/// WM_* messages Powermove answers itself: the SIGTERM-alike queue the quit
-/// coordinator listens on. Windows console control events reach the process
-/// through SetConsoleCtrlHandler; until then nothing is delivered.
-pub fn route_sigterm() {}
+/// The sender `SetConsoleCtrlHandler` signals; `terminations` fills it once.
+#[cfg(windows)]
+static TERMINATION_TX: std::sync::Mutex<Option<async_channel::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Windows console control events stand in for SIGTERM: logoff, shutdown and
+/// console close arrive here, the SIGTERM-alike queue the quit coordinator
+/// listens on. A GUI app still gets the logoff/shutdown events.
+#[cfg(windows)]
+unsafe extern "system" fn console_ctrl(ctrl: u32) -> windows::core::BOOL {
+    use windows::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
+        CTRL_SHUTDOWN_EVENT,
+    };
+    if matches!(
+        ctrl,
+        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT
+            | CTRL_SHUTDOWN_EVENT
+    ) {
+        if let Some(tx) = TERMINATION_TX.lock().unwrap().as_ref() {
+            let _ = tx.try_send(());
+        }
+        // Answered: Windows stops routing the event to other handlers. The
+        // close/shutdown events still end the process after the system's own
+        // grace period, as a SIGTERM window does.
+        return windows::core::BOOL(1);
+    }
+    windows::core::BOOL(0)
+}
+
+/// Installs the console control handler; `terminations` delivers its events.
+pub fn route_sigterm() {
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(
+            Some(console_ctrl),
+            true,
+        );
+    }
+}
 
 /// Signals from [`route_sigterm`], for the quit coordinator.
 pub fn terminations() -> async_channel::Receiver<()> {
-    pm_shell::pending("terminations");
-    let (_tx, rx) = async_channel::bounded(1);
+    let (tx, rx) = async_channel::bounded(1);
+    *TERMINATION_TX.lock().unwrap() = Some(tx);
     rx
 }
 

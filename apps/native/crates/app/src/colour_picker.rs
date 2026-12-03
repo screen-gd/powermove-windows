@@ -1127,6 +1127,7 @@ impl Render for Picker {
                     div()
                         .flex_1()
                         .min_w(px(0.))
+                        .when(cfg!(windows), |d| d.rounded(px(t.metrics.inner_radius)))
                         .track_focus(&self.stops[Self::field_stop(i)])
                         .focus_visible_style(move |s| {
                             s.border(px(focus_width)).border_color(rgb(focus_color))
@@ -1202,6 +1203,7 @@ impl Render for Picker {
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
+                                .when(cfg!(windows), |d| d.rounded(px(t.metrics.inner_radius)))
                                 .track_focus(&self.stops[VALUE_STOP])
                                 .focus_visible_style(move |s| {
                                     s.border(px(focus_width)).border_color(rgb(focus_color))

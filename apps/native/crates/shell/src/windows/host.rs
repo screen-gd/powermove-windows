@@ -102,6 +102,8 @@ pub struct Host {
     /// The pages open in the strip (Settings, the Store): id and title, and
     /// the one showing over the project, if any.
     pages: RefCell<(Vec<(String, String)>, Option<usize>)>,
+    /// Home is showing over the project (`set_home`).
+    home: Cell<bool>,
     pub tokens: Tokens,
     pub viewer_rect: Rc<Cell<Option<crate::layout::Rect>>>,
     /// Studio 3D views: 1, 2 or 4 panes.
@@ -160,6 +162,12 @@ pub struct Host {
     pub task: RefCell<Option<TaskStatus>>,
     /// The agent button's status (a `set_agent_status`).
     pub agent_status: RefCell<crate::host_model::AgentStatus>,
+    /// Bumped per `begin_agent_undo`: the version a pending undo is checked
+    /// against, so a newer begin supersedes the older snapshot.
+    pub agent_undo_version: Cell<u64>,
+    /// Settings › Shortcuts is taking a key: the next key-down is sent as
+    /// `shortcuts.recorded` instead of running anything.
+    pub recording: Cell<bool>,
     /// Whether the agent button shows (project open, panel visible).
     pub agent_button_context: Cell<(bool, bool)>,
     /// Asks of the GPUI pop-up surface (`crate::win::popup`), drained by
@@ -191,6 +199,10 @@ pub struct Host {
     pub shape_variant: RefCell<String>,
     /// The viewer's caption label (`set_viewer_label`).
     pub viewer_label: RefCell<String>,
+    /// The live-region text a screen reader announces next paint
+    /// (`v4_native::announce`; VoiceOver on macOS, a UIA Status node's
+    /// changing name here).
+    pub announce: RefCell<String>,
 }
 
 impl Host {
@@ -215,6 +227,7 @@ impl Host {
             window_id: Cell::new(0),
             document: RefCell::new((String::new(), String::new())),
             pages: RefCell::new((Vec::new(), None)),
+            home: Cell::new(false),
             tokens: t,
             viewer_rect: Rc::new(Cell::new(None)),
             viewer_split: Cell::new(1),
@@ -244,6 +257,8 @@ impl Host {
             export_activity: RefCell::new(None),
             task: RefCell::new(None),
             agent_status: RefCell::new(crate::host_model::AgentStatus::default()),
+            agent_undo_version: Cell::new(0),
+            recording: Cell::new(false),
             agent_button_context: Cell::new((false, false)),
             popup_requests: RefCell::new(Vec::new()),
             palette_recents: RefCell::new(Vec::new()),
@@ -254,6 +269,7 @@ impl Host {
             vector_points: Cell::new(false),
             shape_variant: RefCell::new(String::new()),
             viewer_label: RefCell::new(String::new()),
+            announce: RefCell::new(String::new()),
             receiving_drops: 1,
             menubar_anchors: RefCell::new(vec![]),
             sheet: RefCell::new(None),
@@ -297,6 +313,11 @@ impl Host {
             let n = GetWindowTextW(self.hwnd, &mut buf);
             String::from_utf16_lossy(&buf[..n as usize])
         }
+    }
+
+    /// The window's DPI scale (logical points per physical pixel).
+    pub fn scale(&self) -> f64 {
+        self.scale
     }
 
     pub fn focus(&self) {
@@ -771,24 +792,32 @@ impl Host {
                 recents: Vec::new(),
             });
     }
+    /// A screen-reader announcement (VoiceOver's equivalent): the shell
+    /// view's hidden Status node names it on the next paint.
+    pub fn announce(&self, message: &str) {
+        *self.announce.borrow_mut() = message.to_string();
+        use windows::Win32::Graphics::Gdi::InvalidateRect;
+        unsafe {
+            let _ = InvalidateRect(Some(self.window.0), None, false);
+        }
+    }
     /// The agent composer's model/effort chooser.
     pub fn open_chooser(
         &mut self,
-        _owner: Option<NativeWindow>,
-        _anchor: crate::layout::Rect,
-        _spec: crate::host_model::Spec,
-        _dismiss: Option<String>,
+        owner: Option<NativeWindow>,
+        anchor: crate::layout::Rect,
+        spec: crate::host_model::Spec,
+        dismiss: Option<String>,
     ) {
-        pending("agent chooser");
+        crate::win::chooser::open(self, owner, anchor, spec, dismiss);
     }
     /// Live-update an open chooser; false means none was open.
     pub fn update_chooser(
         &mut self,
-        _spec: crate::host_model::Spec,
-        _dismiss: Option<String>,
+        spec: crate::host_model::Spec,
+        dismiss: Option<String>,
     ) -> bool {
-        pending("agent chooser");
-        false
+        crate::win::chooser::update_open(self, spec, dismiss)
     }
     /// The model picker reads the profile's provider state. Recording the
     /// profile also gives module-level stores (`viewer_preference`) a home.
@@ -969,9 +998,11 @@ impl Host {
     pub fn set_pages(&self, pages: Vec<(String, String)>, shown: Option<usize>) {
         *self.pages.borrow_mut() = (pages, shown);
     }
-    /// Whether the window shows Home over its project.
-    pub fn set_home(&self, _home: bool) {
-        pending("home");
+    /// Whether the window shows Home over its project: the document's own
+    /// controls (tools, sidebars, Export, the title) step aside on the Mac;
+    /// here the flag is stored for the toolbar/title to read.
+    pub fn set_home(&self, home: bool) {
+        self.home.set(home);
     }
     /// The window's document title and state line.
     pub fn document_title(&self) -> (String, String) {
@@ -981,9 +1012,10 @@ impl Host {
     pub fn place_cached_viewer(&mut self) -> bool {
         false
     }
-    /// The keyboard command table the menubar resolves; pending.
-    pub fn set_keymap(&mut self, _table: Vec<crate::keyboard::Binding>) {
-        pending("keymap");
+    /// A new keymap: keys resolve against `table`, and the menubar's rows
+    /// show its chords (menus rebuild from `keymap::current()` on open).
+    pub fn set_keymap(&mut self, table: Vec<crate::keyboard::Binding>) {
+        crate::keymap::set_current(table);
     }
     /// The container view native panels install under (`gpui`'s stand-in).
     pub fn native_container(&self) -> isize {
@@ -1024,36 +1056,66 @@ impl Host {
     pub fn agent_effect_frames(&self) -> u64 {
         0
     }
-    /// Snapshot a document for agent undo; none tracked yet.
-    pub fn begin_agent_undo(&mut self, _document: Option<u64>) -> Option<u64> {
-        pending("agent undo");
-        None
+    /// Snapshot a document for agent undo: marks the composer Undoing… and
+    /// hands back the version `finish_agent_undo` is called with. A newer
+    /// `begin` supersedes the older snapshot (the Mac's presence
+    /// generation; the bump keeps one undo live at a time).
+    pub fn begin_agent_undo(&mut self, document: Option<u64>) -> Option<u64> {
+        use crate::host_model::AgentStatus;
+        {
+            let status = self.agent_status.borrow();
+            if status.working || status.undo_feedback == Some(AgentStatus::UNDOING) {
+                return None;
+            }
+        }
+        let mut status = self.agent_status.borrow().clone();
+        status.undo_document = document;
+        status.undo_feedback = Some(AgentStatus::UNDOING);
+        *self.agent_status.borrow_mut() = status;
+        let version = self.agent_undo_version.get() + 1;
+        self.agent_undo_version.set(version);
+        Some(version)
     }
     /// Whether a snapshot's redo is pending.
-    pub fn agent_undo_pending(&self, _document: Option<u64>, _version: u64) -> bool {
-        false
+    pub fn agent_undo_pending(&self, document: Option<u64>, version: u64) -> bool {
+        use crate::host_model::AgentStatus;
+        version == self.agent_undo_version.get()
+            && {
+                let status = self.agent_status.borrow();
+                status.undo_document == document
+                    && status.undo_feedback == Some(AgentStatus::UNDOING)
+            }
     }
     /// Apply or discard the snapshot; whether it applied.
     pub fn finish_agent_undo(
         &mut self,
-        _document: Option<u64>,
-        _version: u64,
-        _title: &'static str,
-        _retry: bool,
+        document: Option<u64>,
+        version: u64,
+        title: &'static str,
+        retry: bool,
     ) -> bool {
-        false
+        if !self.agent_undo_pending(document, version) {
+            return false;
+        }
+        let mut status = self.agent_status.borrow().clone();
+        status.undo_feedback = Some(title);
+        status.undo_available = retry;
+        *self.agent_status.borrow_mut() = status;
+        true
     }
     /// A released tool key (`on_release`): whether it was handled.
     pub fn on_release(&self, _token: u64, _name: &str, _args: Vec<serde_json::Value>) -> bool {
         false
     }
-    /// Record the next key press for shortcut capture; pending.
-    pub fn record_next_key(&mut self, _on: bool) {
-        pending("record next key");
+    /// The next key pressed is sent as `shortcuts.recorded` with its chord
+    /// (Escape included, which cancels) instead of running anything.
+    pub fn record_next_key(&mut self, on: bool) {
+        self.recording.set(on);
     }
-    /// Reset the title to the Home title; pending.
+    /// The window shows no project (Home alone): titled Home. A project's
+    /// own metadata (`set_document_metadata`) ends it.
     pub fn set_home_title(&self) {
-        pending("home title");
+        self.set_document_metadata("Home", "", false, None);
     }
     /// Whether the window accepts file drops. gpui_windows registers its
     /// IDropTarget at window creation and OS-level toggling would re-enter

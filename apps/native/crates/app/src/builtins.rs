@@ -5756,7 +5756,31 @@ impl SurfaceWindow {
             ));
         div()
             .track_focus(&self.keys.focus)
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _w, _cx| {
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _w, cx| {
+                // Settings › Shortcuts is taking a key: send it as
+                // `shortcuts.recorded` (Escape included, which cancels)
+                // instead of running anything — the same interception the
+                // editor view's key handler does, for this window's keys.
+                let host = this.owner.read(cx).host.clone();
+                if host.borrow().recording.get() {
+                    let m = &e.keystroke.modifiers;
+                    let mut key = String::new();
+                    if m.control {
+                        key.push_str("cmd+");
+                    }
+                    if m.alt {
+                        key.push_str("alt+");
+                    }
+                    if m.shift {
+                        key.push_str("shift+");
+                    }
+                    key.push_str(&e.keystroke.key);
+                    host.borrow().recording.set(false);
+                    host.borrow()
+                        .send_command("shortcuts.recorded", vec![serde_json::json!(key)]);
+                    cx.stop_propagation();
+                    return;
+                }
                 if PopoverKeys::dismisses(e)
                     && let Some(chrome) = &this.chrome
                 {

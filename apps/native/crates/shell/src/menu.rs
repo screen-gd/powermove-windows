@@ -309,6 +309,9 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
             "Powermove",
             vec![
                 Item::role("About Powermove", "orderFrontStandardAboutPanel:", ""),
+                // Windows has no updater (no Sparkle equivalent); the item
+                // would run a dead command.
+                #[cfg(not(windows))]
                 Item::command("Check for Updates…", "checkForUpdates", ""),
                 Item::command("What’s New…", "whatsNew", ""),
                 sep(),

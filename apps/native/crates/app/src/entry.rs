@@ -153,10 +153,51 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
             .detach();
             continue;
         }
+        // `review/toast` shows a system notification directly, to check
+        // whether toasts deliver unpackaged (AUMID set by `install`).
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/toast" {
+            cx.show_system_notification(gpui::SystemNotification {
+                tag: "review".into(),
+                title: "Export complete".into(),
+                body: "review toast".into(),
+                actions: vec![],
+            });
+            eprintln!("review: toast shown");
+            continue;
+        }
         #[cfg(all(debug_assertions, windows))]
         if raw == "powermove://review/fonts" {
             let families = crate::colour_panel::font_families();
             eprintln!("review: fonts: {} families; first: {:?}", families.len(), families.iter().take(8).collect::<Vec<_>>());
+            continue;
+        }
+        // `review/chooser` opens the agent chooser card with a fabricated
+        // model spec, to check its layout without an agent session.
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/chooser" {
+            use pm_shell::host_model::{Menu, Part, Row, Spec};
+            let spec = Spec {
+                menu: Menu::Models,
+                placeholder: "Search models".into(),
+                usage: vec![
+                    ("Plan".into(), "Pro".into()),
+                    ("Session credits".into(), "1,240".into()),
+                ],
+                rows: vec![
+                    Row { part: Some(Part::Harness), label: "Claude".into(), icon: Some("sparkles".into()), checked: true, ..Default::default() },
+                    Row { part: Some(Part::Add), label: "Add a provider…".into(), ..Default::default() },
+                    Row { part: Some(Part::Heading), label: "Claude".into(), ..Default::default() },
+                    Row { part: Some(Part::Model), label: "Sonnet 4.6".into(), detail: "default".into(), checked: true, ..Default::default() },
+                    Row { part: Some(Part::Model), label: "Opus 4.6".into(), detail: "largest".into(), ..Default::default() },
+                    Row { part: Some(Part::Model), label: "Haiku 4.5".into(), detail: "fastest".into(), ..Default::default() },
+                ],
+            };
+            if let Some(host) = pm_shell::any_host() {
+                let anchor = pm_shell::layout::Rect { x: 40., y: 120., w: 160., h: 30. };
+                host.borrow_mut().open_chooser(None, anchor, spec, None);
+                eprintln!("review: chooser opened");
+            }
             continue;
         }
         #[cfg(debug_assertions)]

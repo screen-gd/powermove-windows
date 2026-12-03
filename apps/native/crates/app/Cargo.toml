@@ -171,7 +171,10 @@ windows = { version = "0.62", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_UI_Shell",
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_Security_Credentials",
+    "UI_Notifications",
+    "Data_Xml_Dom",
 ] }
 windows-registry = "0.6.1"
 

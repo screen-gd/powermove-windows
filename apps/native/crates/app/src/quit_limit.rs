@@ -264,8 +264,41 @@ pub fn stop_jobs_and_exit(status: i32) -> ! {
     // itself (blocked in every thread, waited for by one).
     #[cfg(windows)]
     {
-        // Windows: no process-group signal; a Job Object kill is pending.
-        pm_shell::pending("quit limit job kill");
+        // Windows has no process-group signal: kill the processes this app
+        // started (its children, as a launched app's process group is on
+        // macOS), then exit. Children that outlive a reparent are missed,
+        // as on macOS.
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        use windows::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+        };
+        unsafe {
+            if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+                let mut entry = PROCESSENTRY32W {
+                    dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                    ..Default::default()
+                };
+                if Process32FirstW(snap, &mut entry).is_ok() {
+                    loop {
+                        if entry.th32ParentProcessID == std::process::id() {
+                            if let Ok(child) =
+                                OpenProcess(PROCESS_TERMINATE, false, entry.th32ProcessID)
+                            {
+                                let _ = TerminateProcess(child, status as u32);
+                                let _ = windows::Win32::Foundation::CloseHandle(child);
+                            }
+                        }
+                        if Process32NextW(snap, &mut entry).is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = windows::Win32::Foundation::CloseHandle(snap);
+            }
+        }
         std::process::exit(status)
     }
     #[cfg(target_os = "macos")]

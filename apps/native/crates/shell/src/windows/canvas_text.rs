@@ -133,12 +133,70 @@ impl CanvasTextInput {
     pub fn set_font(&self, family: &str, points: f64) {
         self.inner.borrow_mut().font = (family.to_owned(), points);
     }
-    /// Misspellings need the system checker; pending until ISpellChecker.
+    /// Misspellings as UTF-16 ranges, from the user's ISpellChecker
+    /// (the squiggles the host draws in `danger`).
     pub fn misspelled(&self) -> Vec<(usize, usize)> {
-        vec![]
+        let text = self.inner.borrow().model.text().to_owned();
+        spell::errors(&text)
     }
-    pub fn context_menu(&self, _word: (usize, usize)) {
-        crate::platform::pending("spellcheck");
+    /// The spelling menu on a word (UTF-16 range): the checker's
+    /// suggestions; a pick replaces the word in the model.
+    pub fn context_menu(&self, word: (usize, usize)) {
+        let text = self.inner.borrow().model.text().to_owned();
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let Some(slice) = units.get(word.0..word.1.min(units.len())) else {
+            return;
+        };
+        let misspelling = String::from_utf16_lossy(slice);
+        let suggestions = spell::suggestions(&misspelling);
+        if suggestions.is_empty() {
+            return;
+        }
+        let Some(host) = crate::any_host() else {
+            return;
+        };
+        let items: Vec<crate::host_model::MenuEntry> = suggestions
+            .iter()
+            .enumerate()
+            .map(|(i, s)| crate::host_model::MenuEntry::item(s, format!("pick:{i}")))
+            .collect();
+        // The cursor's window-content point anchors the menu.
+        let at = {
+            use windows::Win32::Foundation::POINT;
+            use windows::Win32::Graphics::Gdi::ScreenToClient;
+            use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+            let mut p = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut p);
+                let _ = ScreenToClient(host.borrow().window.0, &mut p);
+            }
+            let s = host.borrow().scale() as f32;
+            [p.x as f32 / s, p.y as f32 / s, 0., 0.]
+        };
+        let input = self.clone();
+        let suggestions = suggestions.clone();
+        let pick: crate::popup::Pick = Rc::new(RefCell::new(Some(Box::new(
+            move |chosen: Option<usize>, _cx: &mut App| {
+                let Some(i) = chosen else { return };
+                let Some(replacement) = suggestions.get(i).cloned() else {
+                    return;
+                };
+                let mut inner = input.inner.borrow_mut();
+                let (start, end) = (
+                    text_model::utf16_to_utf8(inner.model.text(), word.0),
+                    text_model::utf16_to_utf8(inner.model.text(), word.1),
+                );
+                if start < end {
+                    inner.model.replace(start..end, &replacement);
+                    Self::changed(&mut inner);
+                }
+            },
+        )
+            as Box<dyn FnOnce(Option<usize>, &mut App)>)));
+        host.borrow()
+            .popup_requests
+            .borrow_mut()
+            .push(crate::popup::Request::MenuPick { items, at, pick });
     }
     /// The session's bounds/clip over the viewer (AppKit's `stage`).
     pub fn place(&self, _bounds: Bounds<Pixels>, _clip: Bounds<Pixels>) {}
@@ -480,5 +538,106 @@ impl InputHandler for CanvasTextInput {
             )
         };
         inner.model.set_selection(start, end);
+    }
+}
+
+/// The user's ISpellChecker (COM, made once): `errors` marks misspellings
+/// as UTF-16 ranges for the host's squiggles, `suggestions` answers the
+/// context menu's rows. Everything is `None`/empty without a checker.
+mod spell {
+    use std::cell::RefCell;
+    use windows::Win32::Globalization::{
+        GetUserDefaultLocaleName, ISpellChecker, ISpellCheckerFactory, SpellCheckerFactory,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    };
+
+    thread_local! {
+        static CHECKER: RefCell<Option<ISpellChecker>> = const { RefCell::new(None) };
+        static TRIED: RefCell<bool> = const { RefCell::new(false) };
+    }
+    fn checker() -> Option<ISpellChecker> {
+        if TRIED.with(|t| *t.borrow()) {
+            return CHECKER.with(|c| c.borrow().clone());
+        }
+        TRIED.with(|t| *t.borrow_mut() = true);
+        let made = unsafe {
+            // Already STA in the app; the call is a no-op then.
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            (|| {
+                let factory: ISpellCheckerFactory =
+                    CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_ALL).ok()?;
+                let mut buf = [0u16; 85];
+                let n = GetUserDefaultLocaleName(&mut buf);
+                let tag: Vec<u16> = if n > 1 {
+                    buf[..(n - 1) as usize].to_vec()
+                } else {
+                    "en-US".encode_utf16().collect()
+                };
+                let tag: Vec<u16> = tag.into_iter().chain(Some(0)).collect();
+                if !factory.IsSupported(windows::core::PCWSTR(tag.as_ptr())).ok()?.as_bool() {
+                    return None;
+                }
+                factory
+                    .CreateSpellChecker(windows::core::PCWSTR(tag.as_ptr()))
+                    .ok()
+            })()
+        };
+        CHECKER.with(|c| *c.borrow_mut() = made.clone());
+        made
+    }
+    /// `(start, end)` UTF-16 ranges the checker flags.
+    pub fn errors(text: &str) -> Vec<(usize, usize)> {
+        let Some(checker) = checker() else {
+            return vec![];
+        };
+        let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(errors) = checker.Check(windows::core::PCWSTR(wide.as_ptr())) else {
+                return out;
+            };
+            loop {
+                let mut next = None;
+                if errors.Next(&mut next).is_err() {
+                    break;
+                }
+                let Some(error) = next else { break };
+                if let (Ok(start), Ok(length)) = (error.StartIndex(), error.Length()) {
+                    out.push((start as usize, (start + length) as usize));
+                }
+            }
+        }
+        out
+    }
+    /// The checker's suggestions for `word`, up to a menu's worth.
+    pub fn suggestions(word: &str) -> Vec<String> {
+        let Some(checker) = checker() else {
+            return vec![];
+        };
+        let wide: Vec<u16> = word.encode_utf16().chain(Some(0)).collect();
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(list) = checker.Suggest(windows::core::PCWSTR(wide.as_ptr())) else {
+                return out;
+            };
+            loop {
+                let mut item = [windows::core::PWSTR::null()];
+                let mut fetched = 0u32;
+                if list.Next(&mut item, Some(&mut fetched)).is_err() || fetched == 0 {
+                    break;
+                }
+                let text = item[0].to_string().unwrap_or_default();
+                CoTaskMemFree(Some(item[0].as_ptr().cast()));
+                if !text.is_empty() {
+                    out.push(text);
+                }
+                if out.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        out
     }
 }

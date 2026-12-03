@@ -4013,6 +4013,29 @@ impl Editor {
                 }
                 #[cfg(windows)]
                 if let Some(host) = &this.host {
+                    // Settings › Shortcuts is taking a key: it is sent as
+                    // `shortcuts.recorded` (Escape included, which cancels)
+                    // instead of running anything. Ctrl is the app's Cmd→Ctrl
+                    // mapping, so the chord is written `cmd+`.
+                    if host.borrow().recording.get() {
+                        let m = &e.keystroke.modifiers;
+                        let mut key = String::new();
+                        if m.control {
+                            key.push_str("cmd+");
+                        }
+                        if m.alt {
+                            key.push_str("alt+");
+                        }
+                        if m.shift {
+                            key.push_str("shift+");
+                        }
+                        key.push_str(&e.keystroke.key);
+                        host.borrow().recording.set(false);
+                        host.borrow()
+                            .send_command("shortcuts.recorded", vec![serde_json::json!(key)]);
+                        cx.stop_propagation();
+                        return;
+                    }
                     // A presented sheet is modal: Return presses its default
                     // button, Escape its cancel one; other keys reach it.
                     if crate::win::sheet::key(host.as_ref(), e) {
@@ -5673,6 +5696,21 @@ impl Editor {
         if let Some(host) = &self.host {
             crate::win::popup::drain(host, w, cx);
             root = root.child(crate::win::overlay::element(host.clone(), t.clone()));
+            // A hidden live region: `Host::announce`'s text names this
+            // Status node, and the accesskit tree update speaks it.
+            let announcement = host.borrow().announce.borrow().clone();
+            if !announcement.is_empty() {
+                root = root.child(
+                    div()
+                        .id("announce")
+                        .absolute()
+                        .size_0()
+                        .overflow_hidden()
+                        .role(Role::Status)
+                        .aria_live(gpui::accesskit::Live::Polite)
+                        .aria_label(announcement),
+                );
+            }
             root = root.child(crate::win_toolbar::chrome(
                 host,
                 &self.tool,

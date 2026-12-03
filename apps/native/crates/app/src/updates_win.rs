@@ -12,14 +12,11 @@ pub const PRODUCTION_ID: &str = "com.zellzoi.powermove";
 pub fn current_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
-/// Post-launch update check and What's-New presentation.
-pub fn after_launch(_profile: PathBuf, _window: Native, _cx: &mut App) {
-    pm_shell::pending("updates after_launch");
-}
-/// "Check for Updates...".
-pub fn check_now(_profile: PathBuf, _window: Native, _cx: &mut App) {
-    pm_shell::pending("update check");
-}
+/// Post-launch update check and What's-New presentation. Windows ships no
+/// updater yet: no check runs, and the menu hides "Check for Updates…".
+pub fn after_launch(_profile: PathBuf, _window: Native, _cx: &mut App) {}
+/// "Check for Updates..." — no Windows updater; unreachable (menu hides it).
+pub fn check_now(_profile: PathBuf, _window: Native, _cx: &mut App) {}
 /// "What's New" on demand.
 pub fn show_whats_new(_profile: PathBuf, _window: Native, _cx: &mut App) {
     pm_shell::pending("whats new sheet");

@@ -61,6 +61,8 @@ pub use win::sheet;
 #[cfg(windows)]
 pub use win::popup;
 #[cfg(windows)]
+pub use win::chooser;
+#[cfg(windows)]
 pub(crate) use win as platform;
 #[cfg(target_os = "macos")]
 pub(crate) use macos as platform;

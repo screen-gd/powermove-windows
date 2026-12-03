@@ -155,7 +155,11 @@ pub fn menu_at(
         choose(None, cx);
     }
 }
-/// A screen-reader announcement; VoiceOver is macOS-only for now.
-pub fn announce(_window: &Native, _message: &str) {
-    pm_shell::pending("v4 announce");
+/// A screen-reader announcement. VoiceOver on macOS; on Windows a hidden
+/// UIA Status node in the editor window's accesskit tree (`Host::announce`)
+/// names the message, and the tree update speaks it.
+pub fn announce(window: &Native, message: &str) {
+    if let Some(host) = pm_shell::host_for_native(window).or_else(pm_shell::any_host) {
+        host.borrow().announce(message);
+    }
 }

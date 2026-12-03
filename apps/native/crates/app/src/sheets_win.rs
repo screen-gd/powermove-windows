@@ -261,7 +261,10 @@ pub fn from_surface(surface: &Surface, tokens: &Tokens) -> SheetParts {
                     enabled: field.enabled,
                 });
             }
-            NativePiece::Checkbox => {
+            // A radio is the switch's look; its group stays exclusive because
+            // the caller clears the sibling when its id arrives (AppKit's
+            // radio matrix does the same inside `respond`).
+            NativePiece::Checkbox | NativePiece::Radio => {
                 let on = Rc::new(Cell::new(value == "true"));
                 sheet.controls.insert(
                     field.id.clone(),

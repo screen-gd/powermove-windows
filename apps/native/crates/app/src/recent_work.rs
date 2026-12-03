@@ -98,9 +98,29 @@ pub fn relaunch_if_requested() {
     };
     #[cfg(windows)]
     let spawned = {
-        pm_shell::pending("relaunch watchdog");
-        std::process::Command::new(exe)
-            .args(std::env::args_os().skip(1))
+        // Windows has no `exec` after wait: a detached PowerShell watches
+        // this process exit, then starts the new copy. Args go single-quoted
+        // (`'` doubled); the PID is this process's.
+        let ps_quote = |s: &std::ffi::OsStr| {
+            format!("'{}'", s.to_string_lossy().replace('\'', "''"))
+        };
+        let args = std::env::args_os()
+            .skip(1)
+            .map(|a| ps_quote(&a))
+            .collect::<Vec<_>>()
+            .join(",");
+        let script = format!(
+            "Wait-Process -Id {} -ErrorAction SilentlyContinue; & {} @({})",
+            std::process::id(),
+            ps_quote(exe.as_os_str()),
+            args,
+        );
+        use std::os::windows::process::CommandExt as _;
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command"])
+            .arg(script)
+            // CREATE_NO_WINDOW: a GUI app's child must not flash a console.
+            .creation_flags(0x08000000)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

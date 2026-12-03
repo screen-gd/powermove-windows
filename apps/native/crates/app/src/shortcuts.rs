@@ -170,7 +170,7 @@ pub fn fact(map: &Keymap, recording: Option<&str>, asked: Option<&str>) -> Value
                 "id": id,
                 "menu": title,
                 "label": label,
-                "keys": keys.iter().map(|k| menu::glyphs(k)).collect::<Vec<_>>(),
+                "keys": keys.iter().map(|k| display_glyphs(k)).collect::<Vec<_>>(),
                 "chords": keys,
                 "changed": map.bindings.iter().any(|a| a.command == *command && a.args == *args),
                 "fixed": menu::is_fixed(command),
@@ -180,7 +180,7 @@ pub fn fact(map: &Keymap, recording: Option<&str>, asked: Option<&str>) -> Value
                     .filter(|_| recording == Some(id.as_str()))
                     .and_then(|chord| {
                         let (_, other, menu_owned) = holder(map, id, chord)?;
-                        Some(json!({"keys": menu::glyphs(chord), "other": other, "menu": menu_owned}))
+                        Some(json!({"keys": display_glyphs(chord), "other": other, "menu": menu_owned}))
                     }),
             })
         })
@@ -196,7 +196,7 @@ pub fn fact(map: &Keymap, recording: Option<&str>, asked: Option<&str>) -> Value
             if let Some(menu) = clash.menu {
                 labels.push(menu);
             }
-            json!({"keys": menu::glyphs(&clash.chord), "chord": clash.chord, "labels": labels})
+            json!({"keys": display_glyphs(&clash.chord), "chord": clash.chord, "labels": labels})
         })
         .collect();
     json!({
@@ -206,6 +206,18 @@ pub fn fact(map: &Keymap, recording: Option<&str>, asked: Option<&str>) -> Value
         "conflicts": conflicts,
         "changed": !map.bindings.is_empty(),
     })
+}
+
+/// A chord drawn for this platform (`⌘` on the Mac, `Ctrl+` on Windows).
+fn display_glyphs(chord: &str) -> String {
+    #[cfg(windows)]
+    {
+        pm_shell::popup::win_glyphs(chord)
+    }
+    #[cfg(not(windows))]
+    {
+        menu::glyphs(chord)
+    }
 }
 
 /// What a Shortcuts action asks of the app.
@@ -389,7 +401,7 @@ pub fn recorded(map: Keymap, id: &str, chord: &str, asked: Option<&str>) -> Reco
     if reserved(&chord) {
         return Recorded::Error(format!(
             "macOS uses {} itself. Type another.",
-            menu::glyphs(&chord)
+            display_glyphs(&chord)
         ));
     }
     let Some((other, _, menu_owned)) = holder(&map, id, &chord) else {

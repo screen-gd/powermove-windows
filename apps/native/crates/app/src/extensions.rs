@@ -374,10 +374,13 @@ impl Default for Extensions {
             },
             forget: gpui_macos::child_window::forget_sheet,
         });
+        // No extension DOM host exists on Windows, so nothing reaches this
+        // gate (`SHEET_GATE` is set but never read in compat-host's win.rs).
+        // If that changes, answer as a declined sheet: run the cancel call.
         #[cfg(windows)]
         pm_compat_host::set_sheet_gate(pm_compat_host::SheetGate {
-            begin: |_, _, _, _| {
-                pm_shell::pending("extension sheet");
+            begin: |_, _, _, cancel| {
+                cancel();
                 false
             },
             forget: |_| {},
