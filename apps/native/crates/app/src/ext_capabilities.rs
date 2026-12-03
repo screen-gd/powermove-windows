@@ -621,15 +621,19 @@ mod tests {
     #[test]
     fn shell_exec_runs_commands_with_stdout() {
         let tmp = tempfile::tempdir().unwrap();
+        #[cfg(not(windows))]
+        let (program, args, newline) = ("/bin/echo", vec!["hello"], "\n");
+        #[cfg(windows)]
+        let (program, args, newline) = ("cmd", vec!["/c", "echo", "hello"], "\r\n");
         let out = run_worker_op(
             tmp.path(),
             "my-ext",
             "ext.shell.exec",
-            &json!({"program": "/bin/echo", "args": ["hello"]}),
+            &json!({"program": program, "args": args}),
         )
         .unwrap();
         assert_eq!(out["code"], 0);
-        assert_eq!(out["stdout"], "hello\n");
+        assert_eq!(out["stdout"], format!("hello{newline}"));
         assert_eq!(out["timedOut"], false);
     }
 }

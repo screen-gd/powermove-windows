@@ -695,7 +695,15 @@ mod tests {
     fn fake() -> Fake {
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../builtins/fixtures/fake-openai.py");
-        let mut child = std::process::Command::new(script)
+        #[cfg(not(windows))]
+        let mut command = std::process::Command::new(&script);
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = std::process::Command::new("python");
+            command.arg(&script);
+            command
+        };
+        let mut child = command
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();

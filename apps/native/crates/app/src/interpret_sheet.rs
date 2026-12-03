@@ -1153,7 +1153,8 @@ mod tests {
         let ffmpeg = std::path::PathBuf::from(
             std::env::var_os("PM_FFMPEG_DIR").expect("source the native env before this test"),
         )
-        .join("bin/ffmpeg");
+        .join("bin")
+        .join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX));
         let status = std::process::Command::new(ffmpeg)
             .args([
                 "-v",

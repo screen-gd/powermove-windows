@@ -602,7 +602,8 @@ fn testsrc(dir: &std::path::Path, w: u32, h: u32) -> std::path::PathBuf {
     let ffmpeg = std::path::PathBuf::from(
         std::env::var_os("PM_FFMPEG_DIR").expect("source native-env.sh before this test"),
     )
-    .join("bin/ffmpeg");
+    .join("bin")
+    .join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX));
     let path = dir.join("clipA-testsrc.mp4");
     let status = std::process::Command::new(ffmpeg)
         .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
