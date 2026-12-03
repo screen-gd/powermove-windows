@@ -22,7 +22,9 @@ pub use coretext::{CoreTextRegistry, FontMemoryUsage, installed_family_axes};
 #[cfg(all(windows, feature = "system"))]
 mod dwrite;
 #[cfg(all(windows, feature = "system"))]
-pub use dwrite::{CoreTextRegistry, FontMemoryUsage, installed_family_axes};
+pub use dwrite::{
+    CoreTextRegistry, FontMemoryUsage, installed_families, installed_family_axes,
+};
 
 use crate::font::{FontDesc, WebDescriptors};
 use serde::{Deserialize, Serialize};

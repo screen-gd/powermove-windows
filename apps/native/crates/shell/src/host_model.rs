@@ -23,6 +23,10 @@ pub struct MenuEntry {
     pub header: bool,
     /// The key the menu bar shows for the row's command (`menu::chord_for`).
     pub shortcut: Option<String>,
+    /// The command's arguments when they are values rather than a
+    /// `command:arg` string (`studio.view`'s `[group, value]`, `new3d`'s
+    /// kind): `Command.args` on send.
+    pub args: Vec<serde_json::Value>,
 }
 impl MenuEntry {
     pub fn item(label: impl Into<String>, command: impl Into<String>) -> Self {
@@ -34,6 +38,7 @@ impl MenuEntry {
             children: vec![],
             header: false,
             shortcut: None,
+            args: vec![],
         }
     }
     /// A section's title row.

@@ -725,9 +725,9 @@ pub fn reveal(path: &std::path::Path) {
         .arg(format!("/select,{}", path.display()))
         .spawn();
 }
-/// Undo/redo labels for the Edit menu (none until Win32 menus exist).
-pub fn history_labels(_undo: Option<&str>, _redo: Option<&str>) {
-    pm_shell::pending("history_labels");
+/// Undo/redo labels for the Edit menu: stored for the menubar's next build.
+pub fn history_labels(undo: Option<&str>, redo: Option<&str>) {
+    pm_shell::history_titles(undo, redo);
 }
 
 /// The delegate `quit_guard` returns, kept alive by the quit coordinator.

@@ -1507,6 +1507,32 @@ fn installed_family_files(dw: &Dw, family: &str) -> Vec<PathBuf> {
     candidates.into_iter().map(|(_, _, path)| path).collect()
 }
 
+/// Every installed family's name, for the font pickers (the role
+/// `NSFontManager.availableFontFamilies` fills on macOS). Unique, sorted.
+pub fn installed_families() -> Vec<String> {
+    let Some(dw) = Dw::new() else {
+        return Vec::new();
+    };
+    // SAFETY: owned collection; indices below the reported count.
+    let count = unsafe { dw.collection.GetFontFamilyCount() };
+    let mut seen = std::collections::HashSet::new();
+    let mut families = Vec::new();
+    for i in 0..count {
+        let name = unsafe {
+            dw.collection
+                .GetFontFamily(i)
+                .and_then(|f| f.GetFamilyNames())
+                .map(|n| localized(&n))
+                .unwrap_or_default()
+        };
+        if !name.is_empty() && seen.insert(name.to_lowercase()) {
+            families.push(name);
+        }
+    }
+    families.sort_unstable();
+    families
+}
+
 /// What an installed family offers for variation (`inspectFont`), as in
 /// `coretext.rs`.
 pub fn installed_family_axes(family: &str) -> Option<Vec<crate::font::Axis>> {
