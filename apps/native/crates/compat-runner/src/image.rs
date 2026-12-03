@@ -208,7 +208,70 @@ pub(crate) fn jpeg(pixels: &ImageData, quality: f64) -> Result<Vec<u8>> {
     let data: &CFData = &data;
     Ok(data.to_vec())
 }
-#[cfg(not(target_os = "macos"))]
+/// A snapshot's JPEG at `quality`, through WIC.
+#[cfg(windows)]
+pub(crate) fn jpeg(pixels: &ImageData, quality: f64) -> Result<Vec<u8>> {
+    use windows::Win32::Foundation::{E_FAIL, HGLOBAL};
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, PROPBAG2};
+    use windows::Win32::System::Com::{STREAM_SEEK_END, STREAM_SEEK_SET};
+    use windows::Win32::System::Variant::{VARIANT, VT_R4};
+    use windows::core::{PWSTR, w};
+    let (width, height) = (pixels.width(), pixels.height());
+    // JPEG has no alpha: composite over black, as a canvas's toDataURL does.
+    let bgr: Vec<u8> = pixels
+        .bytes()
+        .chunks_exact(4)
+        .flat_map(|px| {
+            let a = u32::from(px[3]);
+            let c = |v: u8| ((u32::from(v) * a + 127) / 255) as u8;
+            [c(px[2]), c(px[1]), c(px[0])]
+        })
+        .collect();
+    let encode = || -> windows::core::Result<Vec<u8>> {
+        let factory = wic::factory().ok_or(E_FAIL)?;
+        // SAFETY: COM calls on owned interfaces; `bgr` holds `height` rows of
+        // `width * 3` bytes, and `out` the stream's whole length.
+        unsafe {
+            let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
+            let encoder = factory.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())?;
+            encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+            let (mut frame, mut options) = (None, None);
+            encoder.CreateNewFrame(&mut frame, &mut options)?;
+            let (frame, options) = (frame.ok_or(E_FAIL)?, options.ok_or(E_FAIL)?);
+            let name = PROPBAG2 {
+                pstrName: PWSTR(w!("ImageQuality").as_ptr().cast_mut()),
+                ..Default::default()
+            };
+            let mut value: VARIANT = std::mem::zeroed();
+            (*value.Anonymous.Anonymous).vt = VT_R4;
+            (*value.Anonymous.Anonymous).Anonymous.fltVal = quality.clamp(0., 1.) as f32;
+            options.Write(1, &name, &value)?;
+            frame.Initialize(&options)?;
+            frame.SetSize(width, height)?;
+            let mut format = GUID_WICPixelFormat24bppBGR;
+            frame.SetPixelFormat(&mut format)?;
+            if format != GUID_WICPixelFormat24bppBGR {
+                return Err(E_FAIL.into());
+            }
+            frame.WritePixels(height, width * 3, &bgr)?;
+            frame.Commit()?;
+            encoder.Commit()?;
+            let mut size = 0u64;
+            stream.Seek(0, STREAM_SEEK_END, Some(&mut size))?;
+            stream.Seek(0, STREAM_SEEK_SET, None)?;
+            let mut out = vec![0u8; size as usize];
+            let mut read = 0u32;
+            stream
+                .Read(out.as_mut_ptr().cast(), out.len() as u32, Some(&mut read))
+                .ok()?;
+            out.truncate(read as usize);
+            Ok(out)
+        }
+    };
+    encode().map_err(|_| Error::Host("The snapshot could not be encoded".into()))
+}
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) fn jpeg(_: &ImageData, _: f64) -> Result<Vec<u8>> {
     Err(Error::Host("JPEG snapshots need ImageIO".into()))
 }
@@ -303,7 +366,21 @@ fn raster_size(bytes: &[u8]) -> Option<(u64, u64)> {
         (w, h)
     })
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn raster_size(bytes: &[u8]) -> Option<(u64, u64)> {
+    let factory = wic::factory()?;
+    let frame = wic::first_frame(&factory, bytes)?;
+    let (mut w, mut h) = (0, 0);
+    // SAFETY: valid out pointers.
+    unsafe { frame.GetSize(&mut w, &mut h) }.ok()?;
+    let (w, h) = (u64::from(w), u64::from(h));
+    (w > 0 && h > 0).then_some(if (5..=8).contains(&wic::orientation(&frame)) {
+        (h, w)
+    } else {
+        (w, h)
+    })
+}
+#[cfg(not(any(target_os = "macos", windows)))]
 fn raster_size(_: &[u8]) -> Option<(u64, u64)> {
     None
 }
@@ -382,7 +459,261 @@ pub(crate) fn rgba_of(image: &objc2_core_graphics::CGImage) -> Option<ImageData>
     ImageData::from_rgba(width as u32, height as u32, pixels).ok()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn decode_raster(bytes: &[u8], expected_width: u64, expected_height: u64) -> Option<ImageData> {
+    let factory = wic::factory()?;
+    let frame = wic::first_frame(&factory, bytes)?;
+    let (width, height, pixels) = wic::srgb_rgba(&factory, &frame)?;
+    let (width, height, pixels) = orient(width, height, pixels, wic::orientation(&frame));
+    // The header admitted this size; a stream that decodes larger is refused.
+    let most = expected_width.max(expected_height);
+    if width == 0 || height == 0 || u64::from(width) > most || u64::from(height) > most {
+        return None;
+    }
+    ImageData::from_rgba(width, height, pixels).ok()
+}
+#[cfg(not(any(target_os = "macos", windows)))]
 fn decode_raster(_: &[u8], _: u64, _: u64) -> Option<ImageData> {
     None
+}
+
+/// `pixels` (`width × height` RGBA) turned upright for EXIF `orientation`,
+/// as ImageIO's transform applies it.
+#[cfg(windows)]
+fn orient(width: u32, height: u32, pixels: Vec<u8>, orientation: u8) -> (u32, u32, Vec<u8>) {
+    if !(2..=8).contains(&orientation) {
+        return (width, height, pixels);
+    }
+    let (w, h) = (width as usize, height as usize);
+    let (ow, oh) = if orientation >= 5 { (h, w) } else { (w, h) };
+    let mut out = vec![0u8; pixels.len()];
+    for y in 0..oh {
+        for x in 0..ow {
+            // The stored pixel shown at (x, y).
+            let (sx, sy) = match orientation {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (y, h - 1 - x),
+                7 => (w - 1 - y, h - 1 - x),
+                _ => (w - 1 - y, x),
+            };
+            let (to, from) = ((y * ow + x) * 4, (sy * w + sx) * 4);
+            out[to..to + 4].copy_from_slice(&pixels[from..from + 4]);
+        }
+    }
+    (ow as u32, oh as u32, out)
+}
+
+/// WIC (the Windows Imaging Component), ImageIO's counterpart: every format
+/// Windows decodes, read from memory, its embedded profile converted to sRGB.
+#[cfg(windows)]
+pub(crate) mod wic {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    };
+    use windows::Win32::System::Variant::VT_UI2;
+    use windows::core::{Interface, w};
+
+    /// Joins this thread to the multithreaded apartment once (a thread
+    /// already in an apartment keeps it).
+    pub(crate) fn com() {
+        thread_local! {
+            // SAFETY: never uninitialized while the thread lives.
+            static COM: () = { let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }; };
+        }
+        COM.with(|_| ());
+    }
+
+    pub(super) fn factory() -> Option<IWICImagingFactory> {
+        com();
+        // SAFETY: plain COM activation of an in-process class.
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok()
+    }
+
+    /// The first frame of the image in `bytes` (a GIF's first, as ImageIO's
+    /// index 0). The frame reads `bytes` in place, so it must not outlive them.
+    pub(super) fn first_frame(
+        factory: &IWICImagingFactory,
+        bytes: &[u8],
+    ) -> Option<IWICBitmapFrameDecode> {
+        // SAFETY: COM calls on owned interfaces; callers drop the frame before `bytes`.
+        unsafe {
+            let stream = factory.CreateStream().ok()?;
+            stream.InitializeFromMemory(bytes).ok()?;
+            let decoder = factory
+                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+                .ok()?;
+            decoder.GetFrame(0).ok()
+        }
+    }
+
+    /// The EXIF orientation (1-8) the frame's metadata states, else 1.
+    pub(super) fn orientation(frame: &IWICBitmapFrameDecode) -> u8 {
+        // SAFETY: COM calls on owned interfaces with a valid out variant.
+        unsafe {
+            let Ok(reader) = frame.GetMetadataQueryReader() else {
+                return 1;
+            };
+            let mut value = PROPVARIANT::default();
+            if reader
+                .GetMetadataByName(w!("System.Photo.Orientation"), &mut value)
+                .is_err()
+            {
+                return 1;
+            }
+            let raw = &value.Anonymous.Anonymous;
+            if raw.vt != VT_UI2 {
+                return 1;
+            }
+            let o = raw.Anonymous.uiVal;
+            if (1..=8).contains(&o) { o as u8 } else { 1 }
+        }
+    }
+
+    /// The frame's embedded ICC profile, as a colour context.
+    fn profile(
+        factory: &IWICImagingFactory,
+        frame: &IWICBitmapFrameDecode,
+    ) -> Option<IWICColorContext> {
+        // SAFETY: COM calls on owned interfaces; the array holds `count` contexts.
+        unsafe {
+            let mut count = 0;
+            frame.GetColorContexts(&mut [], &mut count).ok()?;
+            let mut contexts: Vec<Option<IWICColorContext>> = (0..count)
+                .map(|_| factory.CreateColorContext().ok())
+                .collect();
+            frame.GetColorContexts(&mut contexts, &mut count).ok()?;
+            contexts
+                .into_iter()
+                .flatten()
+                .find(|c| c.GetType().ok() == Some(WICColorContextProfile))
+        }
+    }
+
+    /// The frame's straight RGBA8 pixels in sRGB, as stored (not yet
+    /// oriented): through its embedded profile when it has one.
+    pub(super) fn srgb_rgba(
+        factory: &IWICImagingFactory,
+        frame: &IWICBitmapFrameDecode,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        // SAFETY: COM calls on owned interfaces; the buffer holds `height` rows.
+        unsafe {
+            let (mut width, mut height) = (0, 0);
+            frame.GetSize(&mut width, &mut height).ok()?;
+            if width == 0 || height == 0 {
+                return None;
+            }
+            super::rgba_bytes(u64::from(width), u64::from(height)).ok()?;
+            let mut source: IWICBitmapSource = frame.cast().ok()?;
+            if let Some(embedded) = profile(factory, frame) {
+                let srgb = factory.CreateColorContext().ok()?;
+                srgb.InitializeFromExifColorSpace(1).ok()?;
+                let transform = factory.CreateColorTransformer().ok()?;
+                if transform
+                    .Initialize(&source, &embedded, &srgb, &GUID_WICPixelFormat32bppBGRA)
+                    .is_ok()
+                {
+                    source = transform.cast().ok()?;
+                }
+            }
+            let converter = factory.CreateFormatConverter().ok()?;
+            converter
+                .Initialize(
+                    &source,
+                    &GUID_WICPixelFormat32bppRGBA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+            let stride = width as usize * 4;
+            let mut pixels = vec![0u8; stride * height as usize];
+            converter
+                .CopyPixels(std::ptr::null(), stride as u32, &mut pixels)
+                .ok()?;
+            Some((width, height, pixels))
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../../engine/fixtures")
+                .join(name),
+        )
+        .unwrap()
+    }
+    fn load(bytes: &[u8]) -> Encoded {
+        Encoded::load(bytes, "", |_| Ok(())).unwrap()
+    }
+
+    #[test]
+    fn rasters_decode_through_wic_to_straight_srgb() {
+        for name in [
+            "still-red.png",
+            "still-alpha.png",
+            "still-jpeg-rgb-baseline.jpg",
+            "still-jpeg-rgb-progressive.jpg",
+        ] {
+            let image = load(&fixture(name));
+            let pixels = image.pixels(None).unwrap();
+            assert_eq!(
+                (pixels.width(), pixels.height()),
+                (image.width, image.height),
+                "{name}"
+            );
+            assert_eq!(
+                pixels.bytes().len(),
+                image.width as usize * image.height as usize * 4
+            );
+        }
+        let red = load(&fixture("still-red.png")).pixels(None).unwrap();
+        // Colour-managed through its embedded profile: red within a step.
+        let px = &red.bytes()[..4];
+        assert!(
+            px[0] >= 250 && px[1] <= 4 && px[2] <= 4 && px[3] == 255,
+            "{px:?}"
+        );
+        assert!(Encoded::load(b"not an image", "image/png", |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn orientations_turn_the_stored_pixels_upright() {
+        // A 2 x 1 image: red, then green.
+        let stored = vec![255, 0, 0, 255, 0, 255, 0, 255];
+        let pixel = |o: u8, i: usize| orient(2, 1, stored.clone(), o).2[i * 4..][..3].to_vec();
+        assert_eq!(orient(2, 1, stored.clone(), 6).0, 1);
+        // 6: turned clockwise, the first stored pixel goes on top.
+        assert_eq!(pixel(6, 0), [255, 0, 0]);
+        // 8: turned counter-clockwise, it goes to the bottom.
+        assert_eq!(pixel(8, 0), [0, 255, 0]);
+        assert_eq!(pixel(2, 0), [0, 255, 0]);
+        assert_eq!(pixel(1, 0), [255, 0, 0]);
+    }
+
+    #[test]
+    fn a_snapshot_encodes_as_a_jpeg_over_black() {
+        let pixels = ImageData::from_rgba(4, 2, [255, 0, 0, 128].repeat(8)).unwrap();
+        let bytes = jpeg(&pixels, 0.74).unwrap();
+        assert!(bytes.starts_with(&[0xff, 0xd8, 0xff]));
+        let decoded = load(&bytes);
+        assert_eq!(
+            (decoded.width, decoded.height, decoded.mime.as_str()),
+            (4, 2, "image/jpeg")
+        );
+        let px = decoded.pixels(None).unwrap().bytes()[..4].to_vec();
+        assert!(
+            px[0] > 110 && px[0] < 145 && px[1] < 20 && px[3] == 255,
+            "{px:?}"
+        );
+    }
 }
