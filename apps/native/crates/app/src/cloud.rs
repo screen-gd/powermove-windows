@@ -2160,6 +2160,7 @@ mod billing_tests {
 #[cfg(test)]
 mod profile_session_tests {
     use super::{Items as _, Keychain, ProfileItems, Vault as _};
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     /// The profile store keeps the session owner-only, reads back what it
@@ -2181,6 +2182,7 @@ mod profile_session_tests {
             Some(&br#"{"token":"two"}"#[..])
         );
         let dir = profile.path().join("cloud/secrets");
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
             0o700
@@ -2190,6 +2192,7 @@ mod profile_session_tests {
             .map(|e| e.unwrap().path())
             .collect();
         assert_eq!(files.len(), 1, "one file, no temp left: {files:?}");
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777,
             0o600

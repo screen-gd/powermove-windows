@@ -40,10 +40,11 @@ pub mod grants {
     use crate::Access;
     use std::{
         collections::BTreeMap,
-        io::Read,
         path::PathBuf,
         sync::{Mutex, OnceLock},
     };
+    #[cfg(unix)]
+    use std::io::Read;
     struct Entry {
         run: String,
         access: Access,
@@ -93,7 +94,6 @@ pub mod grants {
     /// Grant tokens are credentials: always the system's CSPRNG.
     #[cfg(unix)]
     fn random_bytes(bytes: &mut [u8]) -> std::io::Result<()> {
-        use std::io::Read;
         std::fs::File::open("/dev/urandom")?.read_exact(bytes)
     }
     /// See the unix variant.
