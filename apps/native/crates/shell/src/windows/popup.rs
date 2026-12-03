@@ -500,9 +500,35 @@ pub fn menubar(state: Option<&crate::host_model::MenuState>) -> Vec<(&'static st
                 }
                 entries.push(e);
             }
+            // The View menu ends with the app's Viewer section, where the
+            // Mac injects its NSMenu rows (`viewer2::menu::install`).
+            if title == "View" {
+                entries.extend(viewer_entries(state));
+            }
             (title, entries)
         })
         .collect()
+}
+
+/// The Viewer section the app registered, with the menu's own
+/// enabling/checkmarks applied (`viewer_menu_entries`).
+fn viewer_entries(state: Option<&crate::host_model::MenuState>) -> Vec<MenuEntry> {
+    fn mark(entries: &mut [MenuEntry], state: Option<&crate::host_model::MenuState>) {
+        for e in entries {
+            if let Some(state) = state {
+                if state.disabled.contains(&e.command) {
+                    e.enabled = false;
+                }
+                if state.checked.contains(&e.command) {
+                    e.checked = true;
+                }
+            }
+            mark(&mut e.children, state);
+        }
+    }
+    let mut entries = crate::win::viewer_menu_entries();
+    mark(&mut entries, state);
+    entries
 }
 
 /// Window ▸ Workspace: built-ins, then saved workspaces (the current one

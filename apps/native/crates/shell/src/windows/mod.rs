@@ -263,7 +263,7 @@ fn launch(
             cx.set_global(integration::AppIntegration(factory));
         }
         if smoke {
-            open_editor_window(cx, false, None);
+            open_editor_window(cx, false, None, None);
         } else if let Some(gate) = gate {
             gate(Rc::new(move |cx| restore_session(cx)), cx);
         } else {
@@ -401,15 +401,35 @@ fn restore_session(cx: &mut App) {
         );
     }
     if plan.is_empty() {
-        open_editor_window(cx, true, None);
+        open_editor_window(cx, true, None, None);
         return;
     }
     if plan.len() > 1 {
         crate::host_model::set_front_restoring(front);
         crate::host_model::set_restore_arranging(true);
     }
+    // Each window opens; the group joins run after, in saved tab order, so
+    // every member's strip lays out once its whole group exists.
+    let mut joins: Vec<(u64, u64, usize)> = vec![];
     for state in session::front_first(plan, front) {
-        open_editor_window(cx, true, Some(state));
+        if let Some(leader) = state.tab_group {
+            joins.push((leader, state.id, state.tab_index));
+        }
+        open_editor_window(cx, true, Some(state), None);
+    }
+    joins.sort_by_key(|(leader, _, index)| (*leader, *index));
+    for (leader, id, _) in joins {
+        if let Some(host) = host::all()
+            .into_iter()
+            .find(|h| h.borrow().window_id.get() == id)
+        {
+            host.borrow().join_tabs(leader);
+        }
+    }
+    // The window (or group) that was in front comes forward once the whole
+    // plan is on screen.
+    if let Some(id) = front {
+        host::activate_window_id(id);
     }
     crate::host_model::set_restore_arranging(false);
 }
@@ -431,12 +451,13 @@ fn reopen_editor(cx: &mut App) {
 }
 /// A new editor window, cascaded from the key one (File ▸ New Window).
 pub fn open_editor(cx: &mut App) {
-    open_editor_window(cx, true, None);
+    open_editor_window(cx, true, None, None);
 }
-/// A new editor window; on Windows `leader` is honoured once tab groups
-/// exist (`join_tabs` is pending).
-pub fn open_editor_tab(cx: &mut App, _leader: u64) {
-    open_editor_window(cx, true, None);
+/// A new editor window as a tab of `leader`'s group (Tabs mode), else a
+/// window of its own — same as the Mac's `open_editor_tab`.
+pub fn open_editor_tab(cx: &mut App, leader: u64) {
+    let leader = (crate::tabs_mode() && leader != 0).then_some(leader);
+    open_editor_window(cx, true, None, leader);
 }
 fn next_window_id() -> u64 {
     thread_local! { static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
@@ -450,7 +471,12 @@ fn next_window_id() -> u64 {
         id
     })
 }
-fn open_editor_window(cx: &mut App, visible: bool, restore: Option<session::WindowState>) {
+fn open_editor_window(
+    cx: &mut App,
+    visible: bool,
+    restore: Option<session::WindowState>,
+    tab_leader: Option<u64>,
+) {
     // Development: `PM_TABS_MODE=1` forces the projects strip into Tabs
     // mode for a capture.
     if std::env::var_os("PM_TABS_MODE").is_some() {
@@ -505,6 +531,9 @@ fn open_editor_window(cx: &mut App, visible: bool, restore: Option<session::Wind
                 match &restore {
                     Some(s) => h.apply_frame(s.frame, s.fullscreen),
                     None => {}
+                }
+                if let Some(leader) = tab_leader {
+                    h.join_tabs(leader);
                 }
             }
             // A restored frame lands before GPUI hears of resizes: take the
@@ -1034,9 +1063,30 @@ pub fn agent_menu_windows(window: &host::NativeWindow) -> Vec<usize> {
     vec![window.0.0 as usize]
 }
 
-/// Lay a popover's chrome (shadow, vibrancy) on a GPUI window; pending.
-pub fn popover_frame(_w: &gpui::Window, _t: &pm_design::Tokens) {
-    host::pending("popover frame");
+/// Lay a popover's chrome on a GPUI window: the behind-window blur the
+/// Mac's popover material gives (`DWMWA_SYSTEMBACKDROP_TYPE` transient,
+/// Acrylic) plus rounded corners for the sheet's `popover_radius` look.
+/// Older builds refuse the attribute quietly and keep the solid token
+/// colour, matching the Mac's Reduce Transparency fallback.
+pub fn popover_frame(w: &gpui::Window, _t: &pm_design::Tokens) {
+    apply_backdrop(
+        w,
+        windows::Win32::Graphics::Dwm::DWMSBT_TRANSIENTWINDOW,
+    );
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE,
+    };
+    if let Some(hwnd) = hwnd_of(w) {
+        let round = DWM_WINDOW_CORNER_PREFERENCE(2); // DWMWCP_ROUND
+        unsafe {
+            let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &round as *const _ as *const _,
+                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1089,21 +1139,109 @@ fn command_host() -> Option<Rc<std::cell::RefCell<host::Host>>> {
     }
     host::all().into_iter().next()
 }
-/// Lay a window's backdrop material; pending.
-pub fn window_backdrop(_w: &gpui::Window, _t: &pm_design::Tokens) {
-    host::pending("window backdrop");
+/// A window's HWND from its GPUI handle, if it has one.
+fn hwnd_of(w: &gpui::Window) -> Option<windows::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::Win32(handle) =
+        HasWindowHandle::window_handle(w).ok()?.as_raw()
+    else {
+        return None;
+    };
+    Some(windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _))
 }
-/// Resize a window keeping its top edge; pending.
-pub fn resize_from_top(_w: &gpui::Window, _height: f32, _tallest: f32, _cx: &mut gpui::App) {
-    host::pending("resize from top");
+/// `DwmSetWindowAttribute` with the Windows 11 backdrop type; silently
+/// ignored on Windows 10, which keeps the token's solid colour.
+fn apply_backdrop(w: &gpui::Window, kind: windows::Win32::Graphics::Dwm::DWM_SYSTEMBACKDROP_TYPE) {
+    use windows::Win32::Graphics::Dwm::{
+        DWM_SYSTEMBACKDROP_TYPE, DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute,
+    };
+    if let Some(hwnd) = hwnd_of(w) {
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &kind as *const _ as *const _,
+                std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+            );
+        }
+    }
 }
-/// Whether new windows prefer tabs; no tab groups yet.
-pub fn apply_tabs_mode(_tabs: bool) {
-    host::pending("tabs mode");
+/// Lay a window's backdrop material: Mica where the Mac lays its
+/// behind-window blur (`backdrop`+`ground`), the token colour where DWM
+/// can't (Windows 10).
+pub fn window_backdrop(w: &gpui::Window, _t: &pm_design::Tokens) {
+    apply_backdrop(w, windows::Win32::Graphics::Dwm::DWMSBT_MAINWINDOW);
 }
-/// Show `window` in its tab group; pending.
-pub fn show_in_tab_group(_window: &host::NativeWindow) {
-    host::pending("tab group");
+/// Resize a window keeping its top edge, the client growing to `height`
+/// and capped at `tallest` (the Mac's `pmPinSheetTop:` pair).
+pub fn resize_from_top(w: &gpui::Window, height: f32, tallest: f32, cx: &mut gpui::App) {
+    let Some(hwnd) = hwnd_of(w) else {
+        return;
+    };
+    cx.spawn(async move |_| {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, GetWindowRect, SWP_NOZORDER, SetWindowPos,
+        };
+        unsafe {
+            let (mut frame, mut client) = (RECT::default(), RECT::default());
+            let _ = GetWindowRect(hwnd, &mut frame);
+            let _ = GetClientRect(hwnd, &mut client);
+            let client_h = (client.bottom - client.top) as f32;
+            let grow = height.min(tallest) - client_h;
+            if grow.abs() < 0.25 {
+                return;
+            }
+            let tall = frame.bottom - frame.top + grow as i32;
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                frame.left,
+                frame.top,
+                frame.right - frame.left,
+                tall,
+                SWP_NOZORDER,
+            );
+        }
+    })
+    .detach();
+}
+/// Whether new windows prefer tabs. Switching to Tabs joins the open
+/// editors under the one in use; switching back gives each its own strip
+/// (the Mac's `applyTabsMode`: separate windows, none closed).
+pub fn apply_tabs_mode(tabs: bool) {
+    crate::set_tabs_mode(tabs);
+    let hosts = host::all();
+    if tabs {
+        // The window in use leads; the rest join its group.
+        let Some(leader) = command_host().or_else(|| hosts.first().cloned()) else {
+            return;
+        };
+        leader.borrow().system("mergeAllWindows");
+    } else {
+        for host in hosts {
+            host.borrow().detach_tab();
+        }
+    }
+    for host in host::all() {
+        host.borrow().sync_tabs();
+    }
+}
+/// Show `window` in its tab group: it comes forward and the group's
+/// strips redraw (the Mac's `setSelectedWindow` + `TAB_SHOWN`).
+pub fn show_in_tab_group(window: &host::NativeWindow) {
+    if let Some(host) = host::for_native(window) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SW_RESTORE, SetForegroundWindow, ShowWindow,
+        };
+        unsafe {
+            let _ = ShowWindow(window.0, SW_RESTORE);
+            let _ = SetForegroundWindow(window.0);
+        }
+        for member in host.borrow().group_members() {
+            member.borrow().sync_tabs();
+        }
+    }
 }
 /// Ask `window` to close (WM_CLOSE through the normal path).
 pub fn request_close(window: &host::NativeWindow) {
@@ -1113,19 +1251,42 @@ pub fn request_close(window: &host::NativeWindow) {
         let _ = PostMessageW(Some(window.0), WM_CLOSE, WPARAM(0), windows::Win32::Foundation::LPARAM(0));
     }
 }
-/// The front window's id, if any.
+/// The front window's session id, if the foreground HWND is one of ours.
 pub fn front_window_id() -> Option<u64> {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     let front = unsafe { GetForegroundWindow() };
-    (!front.0.is_null()).then(|| front.0 as u64)
+    host::all()
+        .into_iter()
+        .find(|h| h.borrow().window.0 == front)
+        .map(|h| h.borrow().window_id.get())
+        .filter(|id| *id != 0)
 }
-/// Every live window id; the window-id table is pending.
+/// The session ids of the editor windows open now.
 pub fn live_window_ids() -> Vec<u64> {
-    Vec::new()
+    host::all()
+        .into_iter()
+        .map(|h| h.borrow().window_id.get())
+        .filter(|id| *id != 0)
+        .collect()
 }
 /// Whether `window` is on screen.
 pub fn window_shown(window: &host::NativeWindow) -> bool {
     window.isVisible() && !window.isMiniaturized()
+}
+thread_local! {
+    /// The app's View ▸ Viewer section (the Mac's injected NSMenu section),
+    /// registered once by `viewer2::menu::install`; `menubar` appends it to
+    /// View each build, checkmarks and all.
+    static VIEWER_MENU: std::cell::RefCell<Vec<crate::host_model::MenuEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+/// Register the Viewer section's rows (`viewer2::menu::install`, app side).
+pub fn set_viewer_menu(entries: Vec<crate::host_model::MenuEntry>) {
+    VIEWER_MENU.with(|m| *m.borrow_mut() = entries);
+}
+/// The registered Viewer rows, or none before the first viewer installs.
+pub(crate) fn viewer_menu_entries() -> Vec<crate::host_model::MenuEntry> {
+    VIEWER_MENU.with(|m| m.borrow().clone())
 }
 /// The contributed extension menu sections; pending.
 pub fn set_extension_menus(_sections: &[crate::host_model::ExtensionMenuSection]) {
@@ -1292,11 +1453,9 @@ pub(crate) fn view3d_checked(args: &[serde_json::Value]) -> bool {
     };
     VIEW3D_CHECKS.with(|c| c.borrow().get(&(group.clone(), value.clone())).copied().unwrap_or_default())
 }
-/// Check whether a palette field is mid-edit; pending (a Mac perf probe:
-/// it builds a hidden window and types through a palette).
-pub fn check_palette_typing() {
-    host::pending("palette typing");
-}
+/// The Mac's hidden-window palette regression probe; its only caller is
+/// the `palette_typing` test, which is macOS-only, so nothing runs here.
+pub fn check_palette_typing() {}
 /// Renders a picker to PNG for the `capture_agent_pickers` fixture, which
 /// is macOS-only (`fn main() {}` elsewhere), so nothing calls this on
 /// Windows. Returns `None` until a Windows fixture needs it.

@@ -27,6 +27,24 @@ thread_local! {
 /// The HWNDs of installed editor windows, for off-thread helpers
 /// (`FlashWindowEx`, dialogs) that can't see the thread-local registry.
 static EDITOR_HWNDS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+/// What a tab-strip cell's `showPage:`/`closePage:` does. A lone window's
+/// cells are `Page` indexes; a grouped strip adds other windows' project
+/// cells (`Window`) and their pages (`WindowPage`), as the Mac's strip
+/// merges the tab group's pages.
+#[derive(Clone)]
+enum StripTarget {
+    Page(usize),
+    Window(u64),
+    WindowPage(u64, usize),
+}
+thread_local! {
+    /// Tab groups by leader session id: member session ids in join order
+    /// (the leader is not listed). NSWindow's tab group; on Windows each
+    /// member stays its own window and the strip pretends they're tabs.
+    static TAB_GROUPS: RefCell<std::collections::BTreeMap<u64, Vec<u64>>> =
+        const { RefCell::new(std::collections::BTreeMap::new()) };
+}
+
 /// Every installed editor HWND (registration survives Host drops).
 pub fn editor_hwnds() -> Vec<HWND> {
     EDITOR_HWNDS
@@ -42,6 +60,35 @@ pub fn for_hwnd(hwnd: HWND) -> Option<Rc<RefCell<Host>>> {
 pub fn for_native(window: &NativeWindow) -> Option<Rc<RefCell<Host>>> {
     for_hwnd(window.0)
 }
+/// The Host whose session window id is `id` (`windowWithWindowNumber`).
+fn host_for_window_id(id: u64) -> Option<Rc<RefCell<Host>>> {
+    all().into_iter()
+        .find(|h| h.borrow().window_id.get() == id)
+}
+/// Sends `name` to the window with session id `id`, no translation.
+fn route_command(id: u64, name: &str) {
+    if let Some(host) = host_for_window_id(id) {
+        host.borrow().forward(name, vec![]);
+    }
+}
+/// Brings a host's window forward (`selectTab`'s raise).
+fn activate_host(host: &Rc<RefCell<Host>>) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    let hwnd = host.borrow().hwnd;
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+/// `activate_host` by session id.
+pub(crate) fn activate_window_id(id: u64) {
+    if let Some(host) = host_for_window_id(id) {
+        activate_host(&host);
+    }
+}
+
 /// Every live Host (editors, dialogs), unordered.
 pub(crate) fn all() -> Vec<Rc<RefCell<Host>>> {
     HOSTS.with(|hosts| {
@@ -95,13 +142,24 @@ pub struct Host {
     pub window: NativeWindow,
     /// Logical points per physical pixel (the window's DPI scale).
     scale: f64,
+    /// The GPUI window handle (`window.window_handle()`): `parent` for
+    /// owned windows the app opens later (the popout viewer).
+    pub gpui_window: Cell<Option<gpui::AnyWindowHandle>>,
     sender: async_channel::Sender<Command>,
-    window_id: Cell<u64>,
+    pub(crate) window_id: Cell<u64>,
     /// Document title and state line (`set_document_metadata`).
     document: RefCell<(String, String)>,
-    /// The pages open in the strip (Settings, the Store): id and title, and
-    /// the one showing over the project, if any.
+    /// The cells the strip draws: own pages merged with the tab group's
+    /// project cells (the Mac's tab bar + strip merge), and the cell lit.
     pages: RefCell<(Vec<(String, String)>, Option<usize>)>,
+    /// This window's own pages as `set_pages` stored them (`strip_pages`'s
+    /// `own` list — the merge input, never drawn alone while grouped).
+    own_pages: RefCell<(Vec<(String, String)>, Option<usize>)>,
+    /// What each merged strip cell does when picked, by index.
+    strip_targets: RefCell<Vec<StripTarget>>,
+    /// The session id of the window this window's tab strip follows
+    /// (`tab_group` in the session file); 0 means a lone window.
+    tab_leader_id: Cell<u64>,
     /// Home is showing over the project (`set_home`).
     home: Cell<bool>,
     pub tokens: Tokens,
@@ -223,10 +281,14 @@ impl Host {
             hwnd,
             window: NativeWindow(hwnd),
             scale,
+            gpui_window: Cell::new(Some(w.window_handle())),
             sender,
             window_id: Cell::new(0),
             document: RefCell::new((String::new(), String::new())),
             pages: RefCell::new((Vec::new(), None)),
+            own_pages: RefCell::new((Vec::new(), None)),
+            strip_targets: RefCell::new(Vec::new()),
+            tab_leader_id: Cell::new(0),
             home: Cell::new(false),
             tokens: t,
             viewer_rect: Rc::new(Cell::new(None)),
@@ -378,7 +440,20 @@ impl Host {
         )
     }
 
+    /// Pushes a command on this window's channel with no translation —
+    /// foreign window commands route through this so a target's own strip
+    /// map can't rewrite them.
+    fn forward(&self, name: &str, args: Vec<serde_json::Value>) {
+        let _ = self.sender.try_send(Command {
+            name: name.into(),
+            args,
+            token: None,
+        });
+    }
+
     /// Queues a command for this window's editor, as a menu item would.
+    /// Strip cells pass through `strip_command` first: their indexes are
+    /// merged positions, not page indexes.
     pub fn send_command(&self, name: &str, args: Vec<serde_json::Value>) {
         // The Quit item's "command" goes to the app's quit hook (`pmQuit:` on
         // the Mac), which hands the quit to its coordinator.
@@ -386,11 +461,15 @@ impl Host {
             crate::win::run_quit_hook();
             return;
         }
-        let _ = self.sender.try_send(Command {
-            name: name.into(),
-            args,
-            token: None,
-        });
+        for verb in ["showPage", "closePage"] {
+            if let Some(rest) = name.strip_prefix(&format!("{verb}:"))
+                && let Ok(index) = rest.parse::<usize>()
+                && self.strip_command(verb, index)
+            {
+                return;
+            }
+        }
+        self.forward(name, args);
     }
 
     pub fn update_tokens(&mut self, t: Tokens) {
@@ -408,7 +487,7 @@ impl Host {
     }
 
     pub fn page_ids(&self) -> Vec<String> {
-        self.pages
+        self.own_pages
             .borrow()
             .0
             .iter()
@@ -416,13 +495,18 @@ impl Host {
             .collect()
     }
 
-    /// No tab groups yet: a single window is tab 0 of no leader.
+    /// This window's place in its tab group (0 when alone).
     pub fn tab_index(&self) -> usize {
-        0
+        self.group_members()
+            .iter()
+            .position(|h| h.borrow().window_id.get() == self.window_id.get())
+            .unwrap_or(0)
     }
 
+    /// Session id of the window this window's tab group follows, if this
+    /// window is a non-leading member.
     pub fn tab_leader(&self) -> Option<u64> {
-        None
+        (self.tab_leader_id.get() != 0).then(|| self.tab_leader_id.get())
     }
 
     /// Title and state line (and the proxy path, pending): the system title
@@ -469,16 +553,16 @@ impl Host {
         self.splitter_focus = false;
     }
 
-    /// Whether the toolbar took the keyboard.
+    /// Whether the toolbar took the keyboard. The toolbar is GPUI on
+    /// Windows — inside the window's own focus chain — so there is no
+    /// separate native control to move to; the chain keeps cycling.
     pub fn focus_toolbar(&self, _reverse: bool) -> bool {
-        pending("focus_toolbar");
         false
     }
 
     /// The sidebar column's width in the host chrome (GPUI draws it on
-    /// Windows for now, so the host reserves nothing).
+    /// Windows, so the host reserves nothing).
     pub fn sidebar_width(&self) -> f32 {
-        pending("sidebar_width");
         0.
     }
 
@@ -489,11 +573,21 @@ impl Host {
         self.tokens.metrics.toolbar
     }
 
-    /// Handles a system command name (quit, closeWindow, tabs); false while
-    /// the Win32 chrome that owns them is unbuilt.
-    pub fn system(&self, _name: &str) -> bool {
-        pending("system");
-        false
+    /// Handles a system command name (quit, closeWindow, tabs). Edit-field
+    /// commands (`blurField`, `context*`) stay false: Windows fields are
+    /// GPUI and hear them in the view.
+    pub fn system(&self, name: &str) -> bool {
+        match name {
+            "quit" => crate::win::run_quit_hook(),
+            "closeWindow" | "closeTab" => super::request_close(&self.window),
+            "syncTabs" => self.sync_tabs(),
+            "nextTab" => self.step_tab(1),
+            "previousTab" => self.step_tab(-1),
+            "moveTabToNewWindow" => self.detach_tab(),
+            "mergeAllWindows" => self.merge_all_windows(),
+            _ => return false,
+        }
+        true
     }
 
     /// Whether the shell owns local history (the workspace's undo stack) —
@@ -688,14 +782,157 @@ impl Host {
             .set(matches!(command, "toolEditPoints" | "toolBend" | "toolCut"));
     }
 
-    /// A sheet asking for a workspace's name.
-    pub fn prompt_workspace_name(&self, _workspace: &str) {
-        pending("prompt_workspace_name");
+    /// A sheet asking for a workspace's name (the Mac's `workspace_sheet`):
+    /// "Save Workspace" title, one sentence, a labelled field with the
+    /// `"{workspace} Copy"` placeholder, then Cancel and Save. Empty answers
+    /// take the placeholder, as on the Mac.
+    pub fn prompt_workspace_name(&self, workspace: &str) {
+        if self.sheet_attached() {
+            return;
+        }
+        use crate::win::sheet;
+        let placeholder: &'static str =
+            Box::leak(format!("{workspace} Copy").into_boxed_str());
+        let name = sheet::TextCell::default();
+        let cell = name.clone();
+        let sender = self.sender.clone();
+        let mut spec = sheet::Spec {
+            title: "Save Workspace".into(),
+            items: vec![
+                sheet::Item::Line {
+                    note: sheet::Note::new(
+                        "Saved workspaces are available in every project from Window ▸ Workspace.",
+                        0,
+                    ),
+                    size: self.tokens.typography.reading,
+                    semibold: false,
+                },
+                sheet::Item::Row {
+                    label: "Name".into(),
+                    notes: vec![],
+                    controls: vec![sheet::Control::Text {
+                        id: "name".into(),
+                        value: name,
+                        secure: false,
+                        enabled: true,
+                        placeholder: Some(placeholder),
+                    }],
+                    numeric: false,
+                    lead: None,
+                },
+            ],
+            buttons: vec![
+                sheet::SheetButton {
+                    id: "cancel".into(),
+                    label: "Cancel".into(),
+                    enabled: std::rc::Rc::new(std::cell::Cell::new(true)),
+                    default: false,
+                    cancel: true,
+                    destructive: false,
+                    key: None,
+                },
+                sheet::SheetButton {
+                    id: "save".into(),
+                    label: "Save".into(),
+                    enabled: std::rc::Rc::new(std::cell::Cell::new(true)),
+                    default: true,
+                    cancel: false,
+                    destructive: false,
+                    key: None,
+                },
+            ],
+            first: Some("name".into()),
+            ..Default::default()
+        };
+        spec.dims.width = self.tokens.metrics.sheet_width;
+        let (tx, _rx) = async_channel::unbounded();
+        self.sheet_open(spec, tx);
+        if let Some(open) = &mut *self.sheet.borrow_mut() {
+            // Any answer ends the sheet at the next draw; `send` runs under
+            // the overlay's own borrow, so a close here would re-take it.
+            open.end_on_action.set(true);
+            open.on_action = Some(Box::new(move |id| {
+                if id == "save" {
+                    let mut name = cell.borrow().trim().to_owned();
+                    if name.is_empty() {
+                        name = placeholder.to_owned();
+                    }
+                    let _ = sender.try_send(Command {
+                        name: format!("layout:save:{name}"),
+                        args: vec![],
+                        token: None,
+                    });
+                }
+            }));
+        }
     }
 
-    /// The Workspace Definition sheet.
-    pub fn edit_workspace_definition(&self, _json: &str) {
-        pending("edit_workspace_definition");
+    /// The Workspace Definition sheet (the Mac's `definition_sheet`): the
+    /// JSON in a multi-line editor, Cancel and Apply; Apply sends
+    /// `layout:define` with the edited text and the original.
+    pub fn edit_workspace_definition(&self, json: &str) {
+        if self.sheet_attached() {
+            return;
+        }
+        use crate::win::sheet;
+        let text = Rc::new(RefCell::new(json.to_owned()));
+        let (cell, original, sender) =
+            (text.clone(), json.to_owned(), self.sender.clone());
+        let mut spec = sheet::Spec {
+            title: "Workspace Definition".into(),
+            items: vec![
+                sheet::Item::Line {
+                    note: sheet::Note::new("Workspace Definition", 0),
+                    size: self.tokens.typography.heading,
+                    semibold: true,
+                },
+                sheet::Item::Editor {
+                    id: "json".into(),
+                    value: text,
+                    lines: 14,
+                },
+            ],
+            buttons: vec![
+                sheet::SheetButton {
+                    id: "cancel".into(),
+                    label: "Cancel".into(),
+                    enabled: std::rc::Rc::new(std::cell::Cell::new(true)),
+                    default: false,
+                    cancel: true,
+                    destructive: false,
+                    key: None,
+                },
+                sheet::SheetButton {
+                    id: "apply".into(),
+                    label: "Apply".into(),
+                    enabled: std::rc::Rc::new(std::cell::Cell::new(true)),
+                    default: true,
+                    cancel: false,
+                    destructive: false,
+                    key: None,
+                },
+            ],
+            first: Some("json".into()),
+            ..Default::default()
+        };
+        spec.dims.width = self.tokens.metrics.sheet_width_wide;
+        let (tx, _rx) = async_channel::unbounded();
+        self.sheet_open(spec, tx);
+        if let Some(open) = &mut *self.sheet.borrow_mut() {
+            open.end_on_action.set(true);
+            open.on_action = Some(Box::new(move |id| {
+                if id == "apply" {
+                    let _ = sender.try_send(Command {
+                        name: "layout:define".into(),
+                        args: vec![
+                            cell.borrow().clone().into(),
+                            original.clone().into(),
+                        ],
+                        token: None,
+                    });
+                }
+            }));
+        }
     }
 
     /// Closes an open context menu and any attached sheet.
@@ -705,13 +942,144 @@ impl Host {
             .push(crate::win::popup::Request::Dismiss);
     }
 
-    /// The other tabs of this window's group record their state again.
+    /// The other tabs of this window's group record their state again (the
+    /// group moved or changed size: they share its frame).
     pub fn persist_other_tabs(&self) {
-        pending("persist_other_tabs");
+        for member in self.group_members() {
+            if member.borrow().window_id.get() != self.window_id.get() {
+                member.borrow().send_command("persistSession", vec![]);
+            }
+        }
     }
 
-    pub fn join_tabs(&self, _leader: u64) {
-        pending("join_tabs");
+    /// Joins the tab group of the window with session id `leader`: this
+    /// window keeps its own frame (Windows has no tab-bar windows) and every
+    /// member's strip redraws to show the group.
+    pub fn join_tabs(&self, leader: u64) {
+        let own = self.window_id.get();
+        if leader == 0 || leader == own {
+            return;
+        }
+        TAB_GROUPS.with(|g| {
+            let mut groups = g.borrow_mut();
+            let members = groups.entry(leader).or_default();
+            if !members.contains(&own) {
+                members.push(own);
+            }
+        });
+        self.tab_leader_id.set(leader);
+        for member in self.group_members() {
+            member.borrow().sync_tabs();
+        }
+    }
+
+    /// Leaves its tab group, a window of its own again (Window ▸ Move Tab
+    /// to New Window).
+    pub(crate) fn detach_tab(&self) {
+        let leader = self.tab_leader_id.replace(0);
+        if leader == 0 {
+            return;
+        }
+        let own = self.window_id.get();
+        TAB_GROUPS.with(|g| {
+            if let Some(members) = g.borrow_mut().get_mut(&leader) {
+                members.retain(|id| *id != own);
+            }
+        });
+        self.sync_tabs();
+        for member in self.group_members_of(leader) {
+            member.borrow().sync_tabs();
+        }
+    }
+
+    /// Window ▸ Merge All Windows: every editor window joins this window's
+    /// group (the Mac's `mergeAllWindows`, front window as leader).
+    fn merge_all_windows(&self) {
+        let leader = self.window_id.get();
+        for host in all() {
+            let id = host.borrow().window_id.get();
+            if id != 0 && id != leader {
+                host.borrow().detach_tab();
+                host.borrow().join_tabs(leader);
+            }
+        }
+        self.sync_tabs();
+    }
+
+    /// The next/previous group member comes forward (Show Next/Previous
+    /// Tab); a lone window has nothing to step to.
+    fn step_tab(&self, direction: isize) {
+        let members = self.group_members();
+        if members.len() < 2 {
+            return;
+        }
+        let own = members
+            .iter()
+            .position(|h| h.borrow().window_id.get() == self.window_id.get())
+            .unwrap_or(0) as isize;
+        let n = members.len() as isize;
+        let next = ((own + direction + n) % n) as usize;
+        activate_host(&members[next]);
+    }
+
+    /// The windows of this window's tab group, leader first, join order
+    /// after — like `tab_windows` on the Mac. An empty list means the
+    /// window stands alone (its leader gone counts as no group).
+    pub(crate) fn group_members(&self) -> Vec<Rc<RefCell<Host>>> {
+        let leader = if self.tab_leader_id.get() != 0 {
+            self.tab_leader_id.get()
+        } else {
+            self.window_id.get()
+        };
+        self.group_members_of(leader)
+    }
+    /// `group_members` for an explicit leader id.
+    fn group_members_of(&self, leader: u64) -> Vec<Rc<RefCell<Host>>> {
+        let mut ids = vec![leader];
+        ids.extend(
+            TAB_GROUPS.with(|g| g.borrow().get(&leader).cloned().unwrap_or_default()),
+        );
+        let hosts: Vec<_> = ids
+            .iter()
+            .filter_map(|id| host_for_window_id(*id))
+            .collect();
+        // A dead leader or a lone entry is no group at all.
+        if hosts.len() < 2 || hosts[0].borrow().window_id.get() != leader {
+            Vec::new()
+        } else {
+            hosts
+        }
+    }
+
+    /// Raises the window of this cell's `showPage`/`closePage` (a foreign
+    /// tab or page comes forward first, as `select_page` does on the Mac),
+    /// then routes the command to the right window's editor.
+    fn strip_command(&self, verb: &str, index: usize) -> bool {
+        let Some(target) = self.strip_targets.borrow().get(index).cloned() else {
+            return false;
+        };
+        match target {
+            StripTarget::Page(own) => {
+                self.forward(&format!("{verb}:{own}"), vec![]);
+            }
+            StripTarget::Window(w) => {
+                if verb == "closePage" {
+                    // Closing a project tab closes that window (closeTab,
+                    // as the tab bar's own button).
+                    route_command(w, "closeTab");
+                } else {
+                    // A project tab shows its project: its Home or page
+                    // steps aside there.
+                    activate_window_id(w);
+                    route_command(w, "leaveHome");
+                }
+            }
+            StripTarget::WindowPage(w, i) => {
+                activate_window_id(w);
+                route_command(w, &format!("{verb}:{i}"));
+            }
+        }
+        true
     }
 
     /// Hidden-window sanity check (`smoke`).
@@ -900,10 +1268,9 @@ impl NativeWindow {
         use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
         unsafe { let _ = ShowWindow(self.0, SW_HIDE); }
     }
-    /// Detach a child window; owned windows are implicit on Windows.
-    pub fn removeChildWindow(&self, _child: &NativeWindow) {
-        pending("removeChildWindow");
-    }
+    /// Detach a child window; owned windows are implicit on Windows — an
+    /// owned window dies with its owner, so there is nothing to detach.
+    pub fn removeChildWindow(&self, _child: &NativeWindow) {}
     /// `endSheet(_:returnCode:)`: takes the overlay down. The caller has
     /// already read the result; Windows sheets resolve by id channel instead.
     pub fn endSheet_returnCode(&self, _sheet: &NativeWindow, _code: isize) {
@@ -992,11 +1359,69 @@ impl Host {
     pub fn set_task(&mut self, status: Option<TaskStatus>) {
         *self.task.borrow_mut() = status;
     }
-    /// Sync the window's tab strip; no tab groups yet.
-    pub fn sync_tabs(&self) {}
-    /// The pages open in the strip, and the one showing.
+    /// Rebuilds the strip's merged cells: group members' project cells
+    /// first (leader's tab order), then this window's pages and the other
+    /// members' pages the strip doesn't already show (`strip_pages`).
+    /// A lone window's strip is just its pages, as before.
+    pub fn sync_tabs(&self) {
+        let (own_pages, own_shown) = self.own_pages.borrow().clone();
+        let members = self.group_members();
+        let mut cells: Vec<(String, String)> = vec![];
+        let mut targets: Vec<StripTarget> = vec![];
+        let mut shown = None;
+        if members.len() > 1 {
+            for member in &members {
+                let (id, title) = {
+                    let m = member.borrow();
+                    (
+                        m.window_id.get(),
+                        m.shown_project_name()
+                            .or_else(|| m.restored_name.clone())
+                            .unwrap_or_default(),
+                    )
+                };
+                cells.push((format!("w{id}"), title));
+                if id == self.window_id.get() && own_shown.is_none() {
+                    shown = Some(cells.len() - 1);
+                }
+                targets.push(StripTarget::Window(id));
+            }
+        }
+        let mut seen: Vec<String> = vec![];
+        for (i, (id, title)) in own_pages.iter().enumerate() {
+            seen.push(id.clone());
+            cells.push((id.clone(), title.clone()));
+            if own_shown == Some(i) {
+                shown = Some(cells.len() - 1);
+            }
+            targets.push(StripTarget::Page(i));
+        }
+        for member in &members {
+            if member.borrow().window_id.get() == self.window_id.get() {
+                continue;
+            }
+            let (wid, pages) = {
+                let m = member.borrow();
+                (m.window_id.get(), m.own_pages.borrow().0.clone())
+            };
+            for (i, (id, title)) in pages.iter().enumerate() {
+                if seen.contains(id) {
+                    continue;
+                }
+                seen.push(id.clone());
+                cells.push((id.clone(), title.clone()));
+                targets.push(StripTarget::WindowPage(wid, i));
+            }
+        }
+        *self.pages.borrow_mut() = (cells, shown);
+        *self.strip_targets.borrow_mut() = targets;
+        self.repaint();
+    }
+    /// The pages open in this window's strip (`set_pages`), and the one
+    /// showing — also the merge input `sync_tabs` recombines.
     pub fn set_pages(&self, pages: Vec<(String, String)>, shown: Option<usize>) {
-        *self.pages.borrow_mut() = (pages, shown);
+        *self.own_pages.borrow_mut() = (pages, shown);
+        self.sync_tabs();
     }
     /// Whether the window shows Home over its project: the document's own
     /// controls (tools, sidebars, Export, the title) step aside on the Mac;
