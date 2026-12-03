@@ -1,6 +1,6 @@
 [package]
 name = "pm-transcribe"
-description = "Speech to text on this Mac: the transcribe.cpp runtime, its models and main's transcript shape"
+description = "Speech to text: the transcribe.cpp runtime, its models and main's transcript shape"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

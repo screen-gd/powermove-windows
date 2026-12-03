@@ -1,7 +1,7 @@
 //! The transcribe.cpp C API (v0.3.1, header 57b1af43650f195d), loaded from the
-//! library main ships (`@transcribe-cpp/darwin-arm64-metal`). The library's
-//! `contract.json` and every struct size are checked before any call, so a
-//! drifted library refuses with a reason instead of faulting in native code.
+//! platform library main ships. The library's `contract.json` and every struct
+//! size are checked before any call, so a drifted library refuses with a reason
+//! instead of faulting in native code.
 use libloading::{Library, Symbol};
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -168,8 +168,57 @@ fn base(version: &str) -> &str {
         .unwrap_or(0);
     version[..end].trim_end_matches('.')
 }
+/// The native library in `dir`, as the platform packages name it. Windows
+/// accepts a lib-prefixed build when the unprefixed one is absent.
+fn library_path(dir: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        dir.join("libtranscribe.dylib")
+    }
+    #[cfg(windows)]
+    {
+        let primary = dir.join("transcribe.dll");
+        let fallback = dir.join("libtranscribe.dll");
+        if primary.is_file() || !fallback.is_file() {
+            primary
+        } else {
+            fallback
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        dir.join("libtranscribe.so")
+    }
+}
+/// Load `path`. On Windows, the DLL's own folder is on the dependency search
+/// path so `transcribe.dll` reliably finds its sibling ggml/Vulkan/OpenMP DLLs.
+unsafe fn load_library(path: &Path) -> std::result::Result<Library, libloading::Error> {
+    #[cfg(windows)]
+    {
+        use libloading::os::windows::{
+            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+            Library as WindowsLibrary,
+        };
+        // SAFETY: the caller vouches for this pinned library; loading runs its
+        // initialisers. These flags keep sibling dependency resolution private
+        // to the runtime folder instead of the process's current directory.
+        unsafe {
+            WindowsLibrary::load_with_flags(
+                path,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+        }
+        .map(Library::from)
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: the caller vouches for this pinned library; loading runs its
+        // initialisers.
+        unsafe { Library::new(path) }
+    }
+}
 impl Runtime {
-    /// Load `dir/libtranscribe.dylib` after checking `dir/contract.json`
+    /// Load the platform library in `dir` after checking `dir/contract.json`
     /// (main's `verifyRuntime`) and initialise its backends from `dir`.
     pub fn load(dir: &Path) -> Result<Self> {
         let contract: serde_json::Value = std::fs::read(dir.join("contract.json"))
@@ -195,7 +244,7 @@ impl Runtime {
         }
         // SAFETY: loading the library runs its initialisers; it is the pinned
         // build whose contract was checked above.
-        let lib = unsafe { Library::new(dir.join("libtranscribe.dylib")) }
+        let lib = unsafe { load_library(&library_path(dir)) }
             .map_err(|e| reinstall(format!("its library didn’t load ({e})")))?;
         let runtime = Self {
             lib,
@@ -490,6 +539,24 @@ mod tests {
         assert_eq!(base("0.3.1.post2"), "0.3.1");
         assert_eq!(base("0.3.1-beta"), "0.3.1");
         assert_eq!(base(" 0.3.1 "), "0.3.1");
+    }
+    #[test]
+    fn the_library_name_matches_the_platform_package() {
+        let dir = std::env::temp_dir().join(format!("pm-transcribe-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(library_path(&dir), dir.join("libtranscribe.dylib"));
+        #[cfg(windows)]
+        {
+            assert_eq!(library_path(&dir), dir.join("transcribe.dll"));
+            std::fs::write(dir.join("libtranscribe.dll"), b"").unwrap();
+            assert_eq!(library_path(&dir), dir.join("libtranscribe.dll"));
+            std::fs::write(dir.join("transcribe.dll"), b"").unwrap();
+            assert_eq!(library_path(&dir), dir.join("transcribe.dll"));
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        assert_eq!(library_path(&dir), dir.join("libtranscribe.so"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn a_missing_or_drifted_runtime_refuses_with_a_reason() {

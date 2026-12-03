@@ -576,7 +576,7 @@ impl Store {
             }
             if size_of(part).unwrap_or(0) < file.size {
                 // No config, no credentials; a quiet minute is a stall.
-                let mut child: Child = Command::new("/usr/bin/curl")
+                let mut child: Child = Command::new(curl_command())
                     .args([
                         "-q",
                         "--silent",
@@ -643,6 +643,15 @@ impl Store {
         verify(file, part, cancel)
     }
 }
+/// The system curl, with curl configuration disabled by its `-q` flag.
+/// Windows ships curl.exe in System32 and resolves it by name.
+fn curl_command() -> &'static str {
+    if cfg!(windows) {
+        "curl"
+    } else {
+        "/usr/bin/curl"
+    }
+}
 fn verify(file: &File, part: &Path, cancel: &AtomicBool) -> Result<(), String> {
     let mut hash = Sha256::new();
     let mut input = std::fs::File::open(part).map_err(|e| e.to_string())?;
@@ -663,6 +672,34 @@ fn verify(file: &File, part: &Path, cancel: &AtomicBool) -> Result<(), String> {
     }
     Ok(())
 }
+/// Free bytes on the volume holding `dir` (`GetDiskFreeSpaceExW`).
+#[cfg(windows)]
+fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            free_available: *mut u64,
+            total_bytes: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0;
+    // SAFETY: `wide` is NUL-terminated and the output pointer is valid for the call.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+/// Free bytes on the volume holding `dir` (`df -k`).
+#[cfg(not(windows))]
 fn free_bytes(dir: &Path) -> Option<u64> {
     let output = Command::new("/bin/df").arg("-k").arg(dir).output().ok()?;
     let text = String::from_utf8_lossy(&output.stdout);
