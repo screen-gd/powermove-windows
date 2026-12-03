@@ -991,8 +991,12 @@ mod tests {
     #[test]
     fn finder_files_and_links_are_admitted_and_others_explained() {
         let mut queue = EntryQueue::default();
-        assert_eq!(admit(&mut queue, "file:///tmp/Launch%20Film.pmv"), None);
-        assert_eq!(admit(&mut queue, "file:///tmp/Launch%20Film.PMV"), None);
+        #[cfg(not(windows))]
+        let launch = "file:///tmp/Launch%20Film";
+        #[cfg(windows)]
+        let launch = "file:///C:/tmp/Launch%20Film";
+        assert_eq!(admit(&mut queue, &format!("{launch}.pmv")), None);
+        assert_eq!(admit(&mut queue, &format!("{launch}.PMV")), None);
         assert_eq!(admit(&mut queue, "powermove://auth?state=s&token=t"), None);
         assert_eq!(queue.pending(), (1, 2));
         assert_eq!(

@@ -113,7 +113,8 @@ mod tests {
                 PathBuf::from(std::env::var("HOME").unwrap())
                     .join("Library/Caches/powermove-engine/ffmpeg/out")
             })
-            .join("bin/ffmpeg");
+            .join("bin")
+            .join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX));
         // Stream 0 clicks at 0.1 s; stream 1, starting 0.25 s into the
         // file, clicks 0.5 s into its own sound.
         let status = std::process::Command::new(ffmpeg)

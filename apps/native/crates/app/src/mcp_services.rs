@@ -3402,7 +3402,8 @@ mod relink_tests {
                 PathBuf::from(std::env::var("HOME").unwrap())
                     .join("Library/Caches/powermove-engine/ffmpeg/out")
             })
-            .join("bin/ffmpeg")
+            .join("bin")
+            .join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX))
     }
 
     /// A one-second clip with a picture and one mono PCM stream per click.

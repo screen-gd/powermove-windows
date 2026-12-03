@@ -87,6 +87,71 @@ impl Drop for Client {
     }
 }
 
+/// The FFmpeg executable the test environment builds, named with the host's
+/// executable suffix (empty on macOS, `.exe` on Windows).
+fn ffmpeg() -> std::path::PathBuf {
+    let root = std::env::var_os("PM_FFMPEG_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            #[cfg(windows)]
+            {
+                std::env::var_os("PM_ENGINE_CACHE")
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("LOCALAPPDATA")
+                            .map(|local| std::path::PathBuf::from(local).join("powermove-engine"))
+                    })
+                    .expect("source the native env before this test")
+                    .join("ffmpeg/out")
+            }
+            #[cfg(not(windows))]
+            {
+                std::path::PathBuf::from(std::env::var("HOME").unwrap())
+                    .join("Library/Caches/powermove-engine/ffmpeg/out")
+            }
+        });
+    root.join("bin")
+        .join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// A v1.2.0 `apps/desktop` tree for the corpus generator. Existing
+/// `PM_V1_REF` and `/tmp/pm-ref-v1.2.0` checkouts win unchanged; a missing
+/// default is extracted from the repository's own tag into this test's tempdir.
+fn v1_reference(root: &std::path::Path, repo: &std::path::Path) -> Option<std::path::PathBuf> {
+    if std::env::var_os("PM_V1_REF").is_some()
+        || std::path::Path::new("/tmp/pm-ref-v1.2.0/apps/desktop").is_dir()
+    {
+        return None;
+    }
+    let archive = root.join("pm-ref-v1.2.0.tar");
+    let archived = Command::new("git")
+        .current_dir(repo)
+        .args(["archive", "-o"])
+        .arg(&archive)
+        .args(["v1.2.0", "apps/desktop"])
+        .output()
+        .expect("git is required for the corpus reference fixture");
+    assert!(
+        archived.status.success(),
+        "v1 reference archive failed: {}",
+        String::from_utf8_lossy(&archived.stderr)
+    );
+    let unpacked = Command::new("tar")
+        .arg("-xf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(root)
+        .output()
+        .expect("tar is required for the corpus reference fixture");
+    let _ = std::fs::remove_file(&archive);
+    assert!(
+        unpacked.status.success(),
+        "v1 reference extraction failed: {}",
+        String::from_utf8_lossy(&unpacked.stderr)
+    );
+    Some(root.to_path_buf())
+}
+
 #[test]
 fn app_headless_imports_and_updates_svg_layers() {
     let root = tempfile::tempdir().unwrap();
@@ -336,8 +401,16 @@ fn app_recovery_from_another_file_requires_a_choice_and_keeps_declined_work() {
 fn app_stdio_conformance_on_a_corpus_copy_commit_and_rollback() {
     let root = tempfile::tempdir().unwrap();
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
-    let generated=Command::new("bun").args(["-e", "import { allProjects } from './engine/corpus/src/projects'; const p=allProjects().find(p=>!p.extensions?.length && p.doc.layers?.length); if(!p) process.exit(1); process.stdout.write(JSON.stringify(p.doc));"])
-        .current_dir(repo).output().expect("Bun is required for the existing corpus generator");
+    let reference = v1_reference(root.path(), &repo);
+    let mut generator = Command::new("bun");
+    generator.args(["-e", "import { allProjects } from './engine/corpus/src/projects'; const p=allProjects().find(p=>!p.extensions?.length && p.doc.layers?.length); if(!p) process.exit(1); process.stdout.write(JSON.stringify(p.doc));"])
+        .current_dir(&repo);
+    if let Some(reference) = reference {
+        generator.env("PM_V1_REF", reference);
+    }
+    let generated = generator
+        .output()
+        .expect("Bun is required for the existing corpus generator");
     assert!(
         generated.status.success(),
         "Corpus preparation failed: {}",
@@ -579,13 +652,7 @@ fn a_raster_wrapper_draws_in_stills_and_exports_of_a_project_without_a_window() 
 
     let exported = client.tool("export_video", json!({"audio":false}));
     let video = std::path::Path::new(exported["path"].as_str().unwrap());
-    let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg");
+    let ffmpeg = ffmpeg();
     let frame = root.path().join("frame.png");
     let status = Command::new(ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
@@ -925,13 +992,7 @@ fn import_media_takes_dpx_tga_and_photoshop_documents() {
     let codes = [1000u16, 500, 100].map(|c| c << 6 | c >> 4);
     std::fs::write(&raw, codes.map(u16::to_le_bytes).concat().repeat(pixels)).unwrap();
     let scan = root.path().join("scan.dpx");
-    let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg");
+    let ffmpeg = ffmpeg();
     let status = Command::new(ffmpeg)
         .args([
             "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", "640x360",

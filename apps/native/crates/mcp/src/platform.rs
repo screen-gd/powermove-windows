@@ -82,9 +82,10 @@ pub(crate) fn open_dir(dir: &Path) -> io::Result<std::fs::File> {
     }
 }
 
-/// Whether `pid` names no live process: `kill(pid, 0)` on Unix, a query-limited
-/// `OpenProcess` probe on Windows (only `ERROR_INVALID_PARAMETER` proves the
-/// pid is gone; access-denied and other errors mean live-or-unknown).
+/// Whether `pid` names no live process: `kill(pid, 0)` on Unix. On Windows a
+/// process object can stay open after the process has exited, so
+/// `GetExitCodeProcess` must say it is no longer active; only
+/// `ERROR_INVALID_PARAMETER` from `OpenProcess` also proves the pid is gone.
 pub(crate) fn pid_is_dead(pid: i32) -> bool {
     #[cfg(unix)]
     unsafe extern "C" {
@@ -99,16 +100,19 @@ pub(crate) fn pid_is_dead(pid: i32) -> bool {
     #[cfg(windows)]
     {
         use windows::Win32::{
-            Foundation::CloseHandle,
-            System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+            Foundation::{CloseHandle, STILL_ACTIVE},
+            System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
         };
         // SAFETY: probing existence only; the handle is closed at once.
         match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32) } {
             Ok(handle) => {
+                let mut exit = 0u32;
+                let dead = unsafe { GetExitCodeProcess(handle, &mut exit) }.is_ok()
+                    && exit != STILL_ACTIVE.0 as u32;
                 unsafe {
                     let _ = CloseHandle(handle);
                 }
-                false
+                dead
             }
             Err(error) => error.code() == windows::core::HRESULT::from_win32(87),
         }
