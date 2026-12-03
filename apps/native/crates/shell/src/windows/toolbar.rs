@@ -62,45 +62,31 @@ pub fn chrome(
     let agent_ctx = h.agent_button_context.get();
     let zoomed = h.is_zoomed();
     let ext_items = h.ext_toolbar_items.borrow().clone();
-    let ext_mods = h.ext_toolbar_mods.borrow().clone();
+    let mods = toolbar_mods(&h.ext_toolbar_mods.borrow());
     drop(h);
 
-    // Extension toolbar mods can hide a built-in item; badge/label patches
-    // apply where the Mac item id maps to a Windows piece.
-    let hidden = |target: &str| {
-        ext_mods
-            .iter()
-            .any(|md| md.target == target && md.hidden == Some(true))
-    };
-    let hide_tools = hidden("tools");
-    let hide_add = hidden("add");
-    let hide_task = hidden("tasks");
-    let hide_agent = hidden("agent");
-    let hide_export = hidden("export");
-    let hide_panels = hidden("panelLibrary");
-    // Tooltip/label/badge mods on the mapped pieces (`order`/`icon` have no
-    // Windows analogue yet — the strip isn't user-reorderable and extension
-    // icons aren't rasterised).
-    let mod_tip = |target: &str, fallback: &str| -> String {
-        ext_mods
-            .iter()
-            .find(|md| md.target == target)
-            .and_then(|md| md.tooltip.clone())
+    // Extension toolbar mods patch the built-in items by their Mac ids, as
+    // `native::Host::apply_toolbar_appearance` does: hide, caption (label
+    // and badge), tooltip, icon and order. Settings is never patched.
+    let patch = |target: &str| mods.iter().find(|p| p.target == target);
+    let hidden = |target: &str| patch(target).is_some_and(|p| p.hidden == Some(true));
+    let tip = |target: &str, fallback: &str| -> String {
+        patch(target)
+            .and_then(|p| p.tooltip.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| fallback.to_string())
+            .unwrap_or_else(|| fallback.to_owned())
     };
-    let export_mod = ext_mods.iter().find(|md| md.target == "export");
-    let export_label_mod = export_mod.and_then(|md| {
-        let base = md.label.clone().unwrap_or_default();
-        match &md.badge {
-            Some(b) if !b.is_empty() => Some(format!("{base} ({b})")),
-            _ if !base.is_empty() => Some(base),
-            _ => md.badge.clone().filter(|b| !b.is_empty()),
-        }
-    });
-    let export_tip = mod_tip("export", "Export");
-    let panels_tip = mod_tip("panelLibrary", "Panels");
-    let settings_tip = mod_tip("settings", "Settings");
+    let caption = |target: &str, fallback: &str| {
+        toolbar_caption(patch(target), || fallback.to_owned()).filter(|c| !c.is_empty())
+    };
+    // An icon the extension names replaces the item's glyph when Windows
+    // can draw it (a vendored glyph); otherwise the built-in one stays.
+    let mod_icon = |target: &str, fallback: &str| -> String {
+        patch(target)
+            .and_then(|p| p.icon.clone())
+            .filter(|name| crate::icons::glyph(name).is_some())
+            .unwrap_or_else(|| fallback.to_owned())
+    };
 
     let band = m.toolbar;
     let control = m.control;
@@ -110,51 +96,72 @@ pub fn chrome(
             host.borrow().send_command(name, vec![]);
         }
     };
+    // A caption beside an item's glyph (a mod's label or badge).
+    let caption_text = |text: String, color: u32| {
+        div()
+            .text_size(px(t.typography.label))
+            .text_color(rgb(color))
+            .whitespace_nowrap()
+            .child(text)
+    };
 
     // A quiet toolbar button: a glyph in a `control`-squared cell with the
-    // spring hover wash every Mac toolbar item has.
+    // spring hover wash every Mac toolbar item has. A caption widens it.
     let glyph_button = |id: &str,
-                        icon: &str,
+                        target: &str,
+                        glyph: &str,
                         label: &str,
                         host: &Rc<RefCell<Host>>,
                         command: &'static str|
      -> Stateful<Div> {
-        let tip = label.to_owned();
+        let shown = caption(target, label);
         let button = div()
             .id(id.to_string())
             .flex_none()
-            .size(px(control))
+            .h(px(control))
+            .min_w(px(control))
+            .when(shown.is_some(), |d| d.px(px(TAB_PAD as f32 * 0.5)))
             .flex()
             .items_center()
             .justify_center()
+            .gap(px(TAB_DOT_GAP as f32))
             .rounded(px(m.control_radius))
-            .tooltip(kit::tooltip(t, tip))
+            .tooltip(kit::tooltip(t, tip(target, label)))
             .on_click(send(host, command))
-            .child(toolbar_glyph(icon, t, c.secondary, w));
+            .child(toolbar_glyph(&mod_icon(target, glyph), t, c.secondary, w))
+            .when_some(shown, |d, text| d.child(caption_text(text, c.secondary)));
         kit.wash(button, kit::key(&format!("chrome-{id}")), m.control_radius)
     };
 
     // --- Left: Home, then the project title or the tab strip -------------
+    // The Mac's `title` item: Home is the strip's first cell.
+    let home_caption = caption("title", "");
     let mut left = div().flex_none().flex().items_center().pl(px(m.inset));
     left = left.child(
         kit.wash(
             div()
                 .id("chrome-home")
                 .flex_none()
-                .size(px(control))
+                .h(px(control))
+                .min_w(px(control))
+                .when(home_caption.is_some(), |d| d.px(px(TAB_PAD as f32 * 0.5)))
                 .flex()
                 .items_center()
                 .justify_center()
+                .gap(px(TAB_DOT_GAP as f32))
                 .rounded(px(TAB_RADIUS as f32))
-                .tooltip(kit::tooltip(t, "Projects"))
+                .tooltip(kit::tooltip(t, tip("title", "Projects")))
                 .when(in_home, |d| d.bg(kit::ink(tab_ink(t), pm_design::tab::FILL)))
                 .on_click(send(host, "home"))
                 .child(toolbar_glyph(
-                    "house",
+                    &mod_icon("title", "house"),
                     t,
                     if in_home { c.text } else { c.secondary },
                     w,
-                )),
+                ))
+                .when_some(home_caption, |d, text| {
+                    d.child(caption_text(text, if in_home { c.text } else { c.secondary }))
+                }),
             kit::key("chrome-home"),
             TAB_RADIUS as f32,
         ),
@@ -252,34 +259,43 @@ pub fn chrome(
             SHAPES
                 .iter()
                 .find(|(variant, ..)| *variant == host.borrow().shape_variant.borrow().as_str())
-                .map(|(.., glyph)| glyph)
-                .unwrap_or(icon)
+                .map(|(.., glyph)| glyph.to_string())
+                .unwrap_or_else(|| icon.to_string())
+        } else if i == 0 {
+            // The Mac's `tools` mod patches the group's first segment.
+            mod_icon("tools", icon)
         } else {
-            icon
+            icon.to_string()
+        };
+        let label = crate::win::popup::windows_label(label);
+        let (tool_tip, tool_caption) = if i == 0 {
+            (tip("tools", &label), caption("tools", ""))
+        } else {
+            (label, None)
         };
         let width = TOOL_SEGMENT as f32 + if menu { SEGMENT_MENU_INDICATOR as f32 } else { 0. };
         let host_for_tool = host.clone();
         let host_for_menu = host.clone();
         let command: &'static str = command;
+        let ink = if selected { c.text } else { c.secondary };
         let mut seg = div()
             .id(format!("chrome-tool-{command}"))
             .flex_none()
             .relative()
-            .w(px(width))
+            .map(|d| match &tool_caption {
+                Some(_) => d.px(px(TAB_PAD as f32 * 0.5)).gap(px(TAB_DOT_GAP as f32)),
+                None => d.w(px(width)),
+            })
             .h_full()
             .flex()
             .items_center()
             .justify_center()
-            .tooltip(kit::tooltip(t, crate::win::popup::windows_label(label)))
+            .tooltip(kit::tooltip(t, tool_tip))
             .on_click(move |_: &ClickEvent, _, _| {
                 host_for_tool.borrow().send_command(command, vec![]);
             })
-            .child(toolbar_glyph(
-                icon,
-                t,
-                if selected { c.text } else { c.secondary },
-                w,
-            ));
+            .child(toolbar_glyph(&icon, t, ink, w))
+            .when_some(tool_caption, |d, text| d.child(caption_text(text, ink)));
         if menu {
             // The shape variant menu's indicator, at the segment's edge.
             seg = seg.child(
@@ -337,17 +353,21 @@ pub fn chrome(
     }
     let tools_capsule = capsule(tools.id("chrome-tools").opacity(capsules_fade));
     let add_host = host.clone();
+    let add_caption = caption("add", "");
     let add = capsule(
         div()
             .id("chrome-add")
             .flex_none()
             .h_full()
-            .w(px(TOOL_SEGMENT as f32 + SEGMENT_MENU_INDICATOR as f32))
+            .map(|d| match &add_caption {
+                Some(_) => d.px(px(TAB_PAD as f32 * 0.5)),
+                None => d.w(px(TOOL_SEGMENT as f32 + SEGMENT_MENU_INDICATOR as f32)),
+            })
             .flex()
             .items_center()
             .justify_center()
             .gap(px(2.))
-            .tooltip(kit::tooltip(t, "Add Layer or Media"))
+            .tooltip(kit::tooltip(t, tip("add", "Add Layer or Media")))
             .on_click(move |e: &ClickEvent, _, _| {
                 let mut entries: Vec<host_model::MenuEntry> = ADD
                     .iter()
@@ -383,7 +403,8 @@ pub fn chrome(
                     f32::from(e.position().y),
                 );
             })
-            .child(toolbar_glyph("plus", t, c.secondary, w))
+            .child(toolbar_glyph(&mod_icon("add", "plus"), t, c.secondary, w))
+            .when_some(add_caption, |d, text| d.child(caption_text(text, c.secondary)))
             .child(symbol::symbol(
                 "chevron.down",
                 m.symbol_inline - 4.,
@@ -394,12 +415,27 @@ pub fn chrome(
             .opacity(capsules_fade),
     );
 
-    // --- Right: tasks, Agent, Export, Panels, Settings, caption buttons --
-    let mut right = div().flex_1().flex().items_center().justify_end();
-    if !hide_task && task.as_ref().filter(|task| !task.title.is_empty()).is_some() {
-        let task = task.as_ref().unwrap();
-        let label = format!("{} {}", task.title, task.pill()).trim().to_string();
-        right = right.child(
+    // --- Right: tasks, Agent, Export, Panels, Settings -------------------
+    // Each built-in item by its Mac id, laid out below in `toolbar_order`.
+    let mut items: std::collections::HashMap<&str, AnyElement> = Default::default();
+    if !hidden("title") {
+        items.insert("title", left.into_any_element());
+    }
+    if !hidden("tools") {
+        items.insert("tools", tools_capsule.into_any_element());
+    }
+    if !hidden("add") {
+        items.insert("add", add.into_any_element());
+    }
+    if !hidden("tasks")
+        && let Some(task) = task.as_ref().filter(|task| !task.title.is_empty())
+    {
+        let label = caption("tasks", &format!("{} {}", task.title, task.pill()))
+            .unwrap_or_else(|| format!("{} {}", task.title, task.pill()))
+            .trim()
+            .to_string();
+        items.insert(
+            "tasks",
             div()
                 .id("chrome-task")
                 .flex_none()
@@ -410,7 +446,7 @@ pub fn chrome(
                 .gap(px(TAB_DOT_GAP as f32))
                 .rounded(px(m.capsule_radius))
                 .bg(kit::ink(c.text, tr.selected))
-                .tooltip(kit::tooltip(t, task.spoken()))
+                .tooltip(kit::tooltip(t, tip("tasks", &task.spoken())))
                 .child(
                     div()
                         .flex_none()
@@ -424,43 +460,47 @@ pub fn chrome(
                         .text_size(px(t.typography.label))
                         .text_color(rgb(c.text))
                         .child(label),
-                ),
+                )
+                .into_any_element(),
         );
     }
-    if !hide_agent && crate::agent_launcher::show_agent_button(agent_ctx.0, agent_ctx.1) {
+    if !hidden("agent") && crate::agent_launcher::show_agent_button(agent_ctx.0, agent_ctx.1) {
+        let ink = if agent.attention || agent.working {
+            c.accent
+        } else {
+            c.secondary
+        };
+        let agent_caption = caption("agent", "");
         let agent_button = div()
             .id("chrome-agent")
             .flex_none()
-            .size(px(control))
+            .h(px(control))
+            .min_w(px(control))
+            .when(agent_caption.is_some(), |d| d.px(px(TAB_PAD as f32 * 0.5)))
             .flex()
             .items_center()
             .justify_center()
+            .gap(px(TAB_DOT_GAP as f32))
             .rounded(px(m.control_radius))
-            .tooltip(kit::tooltip(t, agent.tooltip()))
+            .tooltip(kit::tooltip(t, tip("agent", &agent.tooltip())))
             .on_click(send(host, "agent"))
-            .child(toolbar_glyph(
-                "sparkles",
-                t,
-                if agent.attention || agent.working {
-                    c.accent
-                } else {
-                    c.secondary
-                },
-                w,
-            ));
-        right = right.child(
+            .child(toolbar_glyph(&mod_icon("agent", "sparkles"), t, ink, w))
+            .when_some(agent_caption, |d, text| d.child(caption_text(text, ink)));
+        items.insert(
+            "agent",
             kit.wash(agent_button, kit::key("chrome-agent"), m.control_radius)
                 .into_any_element(),
         );
     }
-    if !hide_export {
+    if !hidden("export") {
         // The bar's one prominent item: accent-tinted, titled, with a
-        // progress state while an export runs.
+        // progress state while an export runs (which no mod overrides).
         let (label, exporting) = match &export {
             Some(a) => (a.title(), true),
-            None => (export_label_mod.clone().unwrap_or_else(|| "Export".into()), false),
+            None => (caption("export", "Export").unwrap_or_else(|| "Export".into()), false),
         };
-        right = right.child(
+        items.insert(
+            "export",
             div()
                 .id("chrome-export")
                 .flex_none()
@@ -476,7 +516,7 @@ pub fn chrome(
                     export
                         .as_ref()
                         .map(|a| a.tooltip())
-                        .unwrap_or_else(|| export_tip.clone()),
+                        .unwrap_or_else(|| tip("export", "Export")),
                 ))
                 .on_click(send(host, "export"))
                 .child(if exporting {
@@ -488,7 +528,12 @@ pub fn chrome(
                         .border_color(rgb(c.selected_text))
                         .into_any_element()
                 } else {
-                    toolbar_glyph("square.and.arrow.up", t, c.selected_text, w)
+                    toolbar_glyph(
+                        &mod_icon("export", "square.and.arrow.up"),
+                        t,
+                        c.selected_text,
+                        w,
+                    )
                 })
                 .child(
                     div()
@@ -496,55 +541,27 @@ pub fn chrome(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(c.selected_text))
                         .child(label),
-                ),
+                )
+                .into_any_element(),
         );
     }
-    if !hide_panels {
-        right = right.child(glyph_button(
-            "panels",
-            "square.grid.2x2",
-            &panels_tip,
-            host,
+    if !hidden("panelLibrary") {
+        items.insert(
             "panelLibrary",
-        ));
+            glyph_button("panels", "panelLibrary", "square.grid.2x2", "Panels", host, "panelLibrary")
+                .into_any_element(),
+        );
     }
-    right = right.child(glyph_button(
+    // Settings takes no mods (`toolbar_mods` drops them), as on the Mac.
+    items.insert(
         "settings",
-        "gearshape",
-        &settings_tip,
-        host,
-        "settings",
-    ));
+        glyph_button("settings", "settings", "gearshape", "Settings", host, "settings")
+            .into_any_element(),
+    );
 
-    // The caption buttons share the band's ink; Close's hover is red.
-    right = right.child(caption_button(
-        "chrome-min",
-        WindowControlArea::Min,
-        caption_min(c.secondary),
-        kit::ink(c.text, tr.hover),
-        t,
-        "Minimize",
-    ));
-    right = right.child(caption_button(
-        "chrome-max",
-        WindowControlArea::Max,
-        caption_max(zoomed, c.secondary),
-        kit::ink(c.text, tr.hover),
-        t,
-        if zoomed { "Restore" } else { "Maximize" },
-    ));
-    right = right.child(caption_button(
-        "chrome-close",
-        WindowControlArea::Close,
-        symbol::symbol("xmark", 10., Weight::Regular, c.secondary, w),
-        rgb(CLOSE_HOVER).into(),
-        t,
-        "Close",
-    ));
-
-    // Extension toolbar items anchor to the Mac's four zones: leading,
-    // center, after-add and trailing. Click runs the item's command, or
-    // opens its submenu when it contributes one.
+    // Extension toolbar items fill the Mac's four zones: leading, center,
+    // after-add and trailing. Click runs the item's command, or opens its
+    // menu when it contributes one.
     let mut ext_sorted = ext_items;
     ext_sorted.sort_by_key(|e| e.order);
     let mut ext_zones: [Vec<AnyElement>; 4] = [vec![], vec![], vec![], vec![]];
@@ -553,44 +570,47 @@ pub fn chrome(
             Some(b) if !b.is_empty() => format!("{} ({})", entry.label, b),
             _ => entry.label.clone(),
         };
-        let tip = if entry.tooltip.is_empty() {
+        let item_tip = if entry.tooltip.is_empty() {
             entry.label.clone()
         } else {
             entry.tooltip.clone()
         };
+        let ink = if entry.active || entry.variant == "accent" {
+            c.accent
+        } else {
+            c.text
+        };
+        // Image-leading, or image-only when the item has no label.
+        let glyph = entry
+            .icon
+            .as_deref()
+            .filter(|name| crate::icons::glyph(name).is_some());
         let mut button = div()
             .id(format!("chrome-ext-{}", entry.id))
             .flex_none()
             .h_full()
-            .px(px(TAB_PAD as f32))
+            .px(px(if glyph.is_some() && label.is_empty() {
+                m.pill_inset
+            } else {
+                TAB_PAD as f32
+            }))
             .flex()
             .items_center()
+            .gap(px(TAB_DOT_GAP as f32))
             .rounded(px(m.segment_radius))
-            .tooltip(kit::tooltip(t, tip))
-            .child(
-                div()
-                    .text_size(px(t.typography.label))
-                    .text_color(rgb(if entry.active { c.accent } else { c.text }))
-                    .child(label),
-            );
+            .tooltip(kit::tooltip(t, item_tip))
+            .when_some(glyph, |d, name| d.child(toolbar_glyph(name, t, ink, w)))
+            .when(!label.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(t.typography.label))
+                        .text_color(rgb(ink))
+                        .whitespace_nowrap()
+                        .child(label),
+                )
+            });
         if !entry.disabled {
-            let menu: Vec<host_model::MenuEntry> = entry
-                .menu
-                .iter()
-                .map(|mi| {
-                    if mi.separator {
-                        host_model::MenuEntry::separator()
-                    } else {
-                        let mut row = host_model::MenuEntry::item(
-                            &mi.label,
-                            mi.command.as_deref().unwrap_or(""),
-                        );
-                        row.enabled = !mi.disabled;
-                        row.checked = mi.checked;
-                        row
-                    }
-                })
-                .collect();
+            let menu = extension_menu(&entry.menu);
             let ih = host.clone();
             let command = entry.command.clone();
             button = button.on_click(move |e: &ClickEvent, _, _| {
@@ -608,30 +628,34 @@ pub fn chrome(
         } else {
             button = button.opacity(0.4);
         }
-        let z = match entry.zone.as_str() {
-            "extToolbarLeading" => 0,
-            "extToolbarCenter" => 1,
-            "extToolbar" => 2,
-            _ => 3,
-        };
-        ext_zones[z].push(button.into_any_element());
+        let key = kit::key(&format!("chrome-ext-{}", entry.id));
+        ext_zones[ext_zone(&entry.zone)].push(kit.wash(button, key, m.segment_radius).into_any_element());
     }
-    let ext_capsule = |rows: Vec<AnyElement>, id: &str| -> Option<AnyElement> {
+    for (rows, strip) in ext_zones.into_iter().zip(EXT_TOOLBAR_STRIPS) {
         if rows.is_empty() {
-            return None;
+            continue;
         }
         let mut row = div().flex_none().h_full().flex().items_center();
         for b in rows {
             row = row.child(b);
         }
-        Some(capsule(row.id(id.to_string()).opacity(capsules_fade)).into_any_element())
-    };
-    let ext_leading = ext_capsule(std::mem::take(&mut ext_zones[0]), "chrome-ext-leading");
-    let ext_center = ext_capsule(std::mem::take(&mut ext_zones[1]), "chrome-ext-center");
-    let ext_after_add = ext_capsule(std::mem::take(&mut ext_zones[2]), "chrome-ext-add");
-    let ext_trailing = ext_capsule(std::mem::take(&mut ext_zones[3]), "chrome-ext-trailing");
+        items.insert(
+            strip,
+            capsule(row.id(format!("chrome-{strip}")).opacity(capsules_fade)).into_any_element(),
+        );
+    }
 
-    div()
+    // The Mac's toolbar order (mods' `order` applied), each extension strip
+    // at its anchor. Capsules keep a gap from their neighbours.
+    let mut order = toolbar_order(&mods);
+    for (anchor, strip, offset) in EXT_TOOLBAR_ANCHORS {
+        if items.contains_key(strip)
+            && let Some(index) = order.iter().position(|id| *id == anchor)
+        {
+            order.insert(index + offset, strip);
+        }
+    }
+    let mut bar = div()
         .absolute()
         .top_0()
         .left_0()
@@ -641,33 +665,66 @@ pub fn chrome(
         .items_center()
         // Empty bar space drags the window (and double-click maximises) —
         // HTCAPTION from the control area.
-        .window_control_area(WindowControlArea::Drag)
-        .child(left)
-        .child(div().flex_1())
-        .when_some(ext_leading, |d, el| {
-            d.child(el).child(div().w(px(m.gap)))
-        })
-        .when(!hide_tools, |d| {
-            d.child(tools_capsule).child(div().w(px(m.gap)))
-        })
-        .when(!hide_add, |d| d.child(add))
-        .when_some(ext_after_add, |d, el| {
-            d.child(div().w(px(m.gap))).child(el)
-        })
-        .child(div().flex_1())
-        .when_some(ext_center, |d, el| d.child(el).child(div().flex_1()))
-        .when_some(ext_trailing, |d, el| {
-            d.child(el).child(div().w(px(m.gap)))
-        })
-        .child(right)
-        // The Alt/F10 menubar row overlays the title area while armed.
-        // (Read first: a borrow inside `when` lives through its closure,
-        // and `menubar_titles` takes `borrow_mut` to clear the anchors.)
-        .when(menubar_armed, |d| {
-            d.child(menubar_titles(host, t, kit, control, band))
-        })
-        .into_any_element()
+        .window_control_area(WindowControlArea::Drag);
+    let mut previous_capsule = None;
+    for id in order {
+        match id {
+            host_model::FLEXIBLE => {
+                bar = bar.child(div().flex_1());
+                previous_capsule = None;
+            }
+            host_model::SPACE => {
+                bar = bar.child(div().flex_none().w(px(m.gap)));
+                previous_capsule = None;
+            }
+            _ => {
+                let Some(item) = items.remove(id) else {
+                    continue;
+                };
+                let capsule = id == "tools" || id == "add" || id.starts_with("extToolbar");
+                if previous_capsule.is_some_and(|before: bool| before || capsule) {
+                    bar = bar.child(div().flex_none().w(px(m.gap)));
+                }
+                bar = bar.child(item);
+                previous_capsule = Some(capsule);
+            }
+        }
+    }
+
+    // The caption buttons share the band's ink; Close's hover is red.
+    bar.child(caption_button(
+        "chrome-min",
+        WindowControlArea::Min,
+        caption_min(c.secondary),
+        kit::ink(c.text, tr.hover),
+        t,
+        "Minimize",
+    ))
+    .child(caption_button(
+        "chrome-max",
+        WindowControlArea::Max,
+        caption_max(zoomed, c.secondary),
+        kit::ink(c.text, tr.hover),
+        t,
+        if zoomed { "Restore" } else { "Maximize" },
+    ))
+    .child(caption_button(
+        "chrome-close",
+        WindowControlArea::Close,
+        symbol::symbol("xmark", 10., Weight::Regular, c.secondary, w),
+        rgb(CLOSE_HOVER).into(),
+        t,
+        "Close",
+    ))
+    // The Alt/F10 menubar row overlays the title area while armed.
+    // (Read first: a borrow inside `when` lives through its closure,
+    // and `menubar_titles` takes `borrow_mut` to clear the anchors.)
+    .when(menubar_armed, |d| {
+        d.child(menubar_titles(host, t, kit, control, band))
+    })
+    .into_any_element()
 }
+
 
 /// The Alt/F10 menubar: the app's menu titles drawn over the toolbar's
 /// title area. Each title records its painted anchor (for Alt+letter opens
@@ -1052,4 +1109,155 @@ pub fn caption_max(zoomed: bool, color: u32) -> AnyElement {
         );
     }
     d.into_any_element()
+}
+
+/// The extension toolbar strips, one per zone (`ext_zone`'s index).
+const EXT_TOOLBAR_STRIPS: [&str; 4] = [
+    "extToolbarLeading",
+    "extToolbarCenter",
+    "extToolbar",
+    "extToolbarTrailing",
+];
+
+/// Where each strip stands in the order: after, or at, its anchor item
+/// (`native::Host::order_extension_toolbar`).
+const EXT_TOOLBAR_ANCHORS: [(&str, &str, usize); 4] = [
+    ("title", "extToolbarLeading", 1),
+    ("tools", "extToolbarCenter", 0),
+    ("add", "extToolbar", 1),
+    ("settings", "extToolbarTrailing", 0),
+];
+
+/// An item's zone (`leading`, `center`, `after-add`, `trailing`, or the
+/// strip's own id) as an index into [`EXT_TOOLBAR_STRIPS`].
+fn ext_zone(zone: &str) -> usize {
+    match zone {
+        "leading" | "extToolbarLeading" => 0,
+        "center" | "extToolbarCenter" => 1,
+        "after-add" | "extToolbar" => 2,
+        _ => 3,
+    }
+}
+
+/// An extension item's menu as pop-up rows, submenus included.
+fn extension_menu(items: &[host_model::ExtensionMenuItem]) -> Vec<host_model::MenuEntry> {
+    items
+        .iter()
+        .map(|item| {
+            if item.separator {
+                return host_model::MenuEntry::separator();
+            }
+            let mut row = if item.submenu.is_empty() {
+                host_model::MenuEntry::item(&item.label, item.command.as_deref().unwrap_or(""))
+            } else {
+                host_model::MenuEntry::submenu(&item.label, extension_menu(&item.submenu))
+            };
+            row.enabled &= !item.disabled;
+            row.checked = item.checked;
+            row
+        })
+        .collect()
+}
+
+/// The mods merged per target, later patches winning field by field.
+/// Settings and targets that are not toolbar items take none
+/// (`native::toolbar_mods`).
+fn toolbar_mods(mods: &[host_model::ExtensionToolbarMod]) -> Vec<host_model::ExtensionToolbarMod> {
+    let mut merged: Vec<host_model::ExtensionToolbarMod> = Vec::new();
+    for patch in mods {
+        if patch.target.eq_ignore_ascii_case("settings")
+            || !host_model::TOOLBAR_ORDER.contains(&patch.target.as_str())
+        {
+            continue;
+        }
+        if let Some(old) = merged.iter_mut().find(|item| item.target == patch.target) {
+            old.hidden = patch.hidden.or(old.hidden);
+            old.label = patch.label.clone().or(old.label.take());
+            old.icon = patch.icon.clone().or(old.icon.take());
+            old.tooltip = patch.tooltip.clone().or(old.tooltip.take());
+            old.badge = patch.badge.clone().or(old.badge.take());
+            old.order = patch.order.or(old.order);
+        } else {
+            merged.push(patch.clone());
+        }
+    }
+    merged
+}
+
+/// An item's caption from its mod: the label (or `fallback`) with the badge
+/// in parentheses; `None` when the mod sets neither (`native::toolbar_caption`).
+fn toolbar_caption(
+    patch: Option<&host_model::ExtensionToolbarMod>,
+    fallback: impl FnOnce() -> String,
+) -> Option<String> {
+    let patch = patch.filter(|patch| patch.label.is_some() || patch.badge.is_some())?;
+    let label = patch.label.clone().unwrap_or_else(fallback);
+    Some(match patch.badge.as_deref().filter(|badge| !badge.is_empty()) {
+        Some(badge) if label.is_empty() => badge.to_owned(),
+        Some(badge) => format!("{label} ({badge})"),
+        None => label,
+    })
+}
+
+/// `TOOLBAR_ORDER` re-sorted by the mods' `order` (an item without one keeps
+/// its index), Settings always last (`native::toolbar_order`).
+fn toolbar_order(mods: &[host_model::ExtensionToolbarMod]) -> Vec<&'static str> {
+    let order = &host_model::TOOLBAR_ORDER;
+    let mut positions: Vec<_> = order[..order.len() - 1].iter().enumerate().collect();
+    positions.sort_by_key(|(i, id)| {
+        mods.iter()
+            .find(|patch| patch.target == **id)
+            .and_then(|patch| patch.order)
+            .unwrap_or(*i as i32)
+    });
+    positions
+        .into_iter()
+        .map(|(_, id)| *id)
+        .chain(["settings"])
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ext_zone, toolbar_caption, toolbar_mods, toolbar_order};
+    use crate::host_model::{self, ExtensionToolbarMod};
+
+    #[test]
+    fn toolbar_mods_merge_reorder_and_spare_settings() {
+        let mods = toolbar_mods(&[
+            ExtensionToolbarMod {
+                target: "SETTINGS".into(),
+                hidden: Some(true),
+                ..Default::default()
+            },
+            ExtensionToolbarMod {
+                target: "export".into(),
+                label: Some("Deliver".into()),
+                order: Some(0),
+                ..Default::default()
+            },
+            ExtensionToolbarMod {
+                target: "export".into(),
+                badge: Some("2".into()),
+                ..Default::default()
+            },
+            ExtensionToolbarMod {
+                target: "nowhere".into(),
+                hidden: Some(true),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(mods.len(), 1, "settings and unknown targets take no mods");
+        assert_eq!(
+            toolbar_caption(mods.first(), || "Export".into()).as_deref(),
+            Some("Deliver (2)")
+        );
+        let order = toolbar_order(&mods);
+        let at = |id: &str| order.iter().position(|item| *item == id).unwrap();
+        assert!(at("export") < at("add"));
+        assert_eq!(order.last(), Some(&"settings"));
+        assert_eq!(toolbar_order(&[]), host_model::TOOLBAR_ORDER);
+        assert_eq!(ext_zone("after-add"), 2);
+        assert_eq!(ext_zone("extToolbarLeading"), 0);
+    }
 }
