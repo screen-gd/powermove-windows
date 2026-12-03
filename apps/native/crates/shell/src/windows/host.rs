@@ -17,8 +17,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    IsZoomed, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, IsZoomed, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
 };
 
 thread_local! {
@@ -624,8 +624,35 @@ impl Host {
         false
     }
 
-    pub(crate) fn stage_native_panels(&self, _panels: &NativePanelGeometry) {
-        pending("stage_native_panels");
+    /// The extension bodies GPUI placed this frame. Hosted pages follow them
+    /// at once (`native_present`, with the client size in points), as the
+    /// Mac's compositor presents them with the frame: their renderers are
+    /// child windows under GPUI's composition, so they move with this paint.
+    pub(crate) fn stage_native_panels(&self, geometry: &NativePanelGeometry) {
+        if geometry.bodies != *self.native_panels.borrow()
+            || geometry.clips != *self.native_panel_clips.borrow()
+            || geometry.fades != *self.native_panel_fades.borrow()
+        {
+            self.native_panels.replace(geometry.bodies.clone());
+            self.native_panel_clips.replace(geometry.clips.clone());
+            self.native_panel_fades.replace(geometry.fades.clone());
+        }
+        let Some(present) = self.native_present.clone() else {
+            return;
+        };
+        let mut client = RECT::default();
+        // SAFETY: `client` is writable; `hwnd` is this window's handle.
+        if unsafe { GetClientRect(self.hwnd, &mut client) }.is_err() {
+            return;
+        }
+        let scale = match unsafe { GetDpiForWindow(self.hwnd) } {
+            0 => self.scale,
+            dpi => f64::from(dpi) / 96.,
+        };
+        present(
+            f64::from(client.right - client.left) / scale,
+            f64::from(client.bottom - client.top) / scale,
+        );
     }
 
     /// Keeps the last menu state for the Alt/F10 menubar row and for the

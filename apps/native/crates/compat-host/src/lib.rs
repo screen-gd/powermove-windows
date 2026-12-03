@@ -24,11 +24,11 @@ pub use mac::{
 };
 #[cfg(target_os = "macos")]
 mod panel_cache;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod panel_document;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod panel_renderers;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub use panel_renderers::WARM_PANEL_LIMIT;
 #[cfg(target_os = "macos")]
 mod panel_slot;

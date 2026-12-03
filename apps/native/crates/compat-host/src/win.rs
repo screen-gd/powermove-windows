@@ -1,28 +1,7 @@
 //! Windows shell of the DOM host. The document runs in a WebView2
-//! (`dom_win`); what stays pending is the in-window panel pixel path
-//! (renderers) and a few captures, which report `pending` once and answer
-//! with their neutral values.
+//! (`dom_win`), and visible contributions render in their own clipped
+//! WebView2 child windows of the editor, as the Mac's panel renderers do.
 pub use crate::dom_win::MacDomHost;
-
-/// A capture that can never complete: the renderer path doesn't run here.
-pub(crate) fn unsupported_ticket<T>() -> crate::CaptureTicket<T> {
-    let (sender, ticket) = crate::capture::ticket();
-    drop(sender);
-    ticket
-}
-
-pub(crate) fn pending(name: &'static str) {
-    use std::cell::RefCell;
-    use std::collections::BTreeSet;
-    thread_local! {
-        static SEEN: RefCell<BTreeSet<&'static str>> = RefCell::new(BTreeSet::new());
-    }
-    SEEN.with(|s| {
-        if s.borrow_mut().insert(name) {
-            eprintln!("windows-port: pending {name}");
-        }
-    });
-}
 
 /// A deferred window call: a sheet's begin, or its cancellation.
 pub type SheetCall = Box<dyn FnOnce()>;
@@ -44,11 +23,9 @@ pub struct StoreDataStores {
     _private: (),
 }
 
-/// Warm-panel snapshots shared across hosts; empty on Windows.
+/// Warm-panel snapshots shared across hosts; empty on Windows, where a
+/// detached panel keeps its live renderer warm instead of a bitmap.
 #[derive(Clone, Default)]
 pub struct PanelSnapshotCache {
     _private: (),
 }
-
-/// The most panels kept warm in the background (mac's value, shared).
-pub const WARM_PANEL_LIMIT: usize = 3;

@@ -24,6 +24,8 @@ pub(crate) struct PanelDocument {
     sequence: u64,
 }
 
+// `sequence` and `changes_paint` key the Mac's panel bitmap cache.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl PanelDocument {
     pub(crate) fn sequence(&self) -> u64 {
         self.sequence
@@ -159,6 +161,7 @@ impl PanelDocument {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn fallback_style(style: &str) -> bool {
     if style == "display:none" {
         return true;

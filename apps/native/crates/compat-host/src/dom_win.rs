@@ -7,29 +7,47 @@
 //! The lockdown mirrors the Mac Guard: the shell document loads once and
 //! nothing navigates, no pop-ups (a `ui.modal` sheet is the one Mac affordance
 //! not yet ported), no script dialogs, no devtools, every permission denied.
-//! Panel pixels (the renderer path, `enable_panel_renderers`) stay pending:
-//! the document, dock panels, contributions, captures and remote-DOM events
-//! all run; only in-window panel surfaces report the neutral fallbacks.
+//!
+//! Panel pixels follow the Mac's renderer path (`enable_panel_renderers`):
+//! the realm's document stays the one hidden stage page, and each visible
+//! contribution renders in its own WebView2 seeded from that document. A
+//! renderer is a child window of the editor, placed on the panel's body in
+//! physical pixels and clipped by a window region to the body's aperture,
+//! with the panel's rounded bottom corners. GPUI composites above child
+//! windows and leaves the bodies transparent, so the page shows through.
+use crate::panel_document::PanelDocument;
+use crate::panel_renderers::{CanvasCache, PanelFeedback, PanelPageEvents, WarmPanels};
 use crate::{
     CanvasFrame, CaptureTicket, DomPanelHost, Error, Generation, HostEvent, PageFace, PanelId,
     PanelSlot, PanelSpec, Rect, Result, SyncHandler, Trust,
 };
+use pm_remote_dom::protocol::Batch;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    ExecuteScriptCompletedHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
-    WebResourceRequestedEventHandler,
+    CapturePreviewCompletedHandler, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler, WebResourceRequestedEventHandler,
 };
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
+};
+use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, IStream, STREAM_SEEK_SET};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IStream,
+    STREAM_SEEK_END, STREAM_SEEK_SET,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
@@ -74,6 +92,17 @@ struct Shared {
     slot_dom_ready: Cell<bool>,
     slot_theme_applied: Cell<u64>,
     slot_applied: Cell<u64>,
+    /// The realm's input and acknowledgement relay while panel renderers
+    /// are on (`enable_panel_renderers`); the stage page reports through it.
+    panel_feedback: RefCell<Option<Rc<PanelFeedback>>>,
+    /// A panel renderer's preview is in flight / has produced a frame for
+    /// its owner: the view stays hidden until it has.
+    slot_snapshot_pending: Cell<bool>,
+    slot_painted: Cell<bool>,
+    /// The WebView2's size in physical pixels and the colour under its
+    /// page, applied again when the controller lands (creation is async).
+    view_size: Cell<(i32, i32)>,
+    background: Cell<Option<[f64; 4]>>,
 }
 
 struct Overscan {
@@ -114,7 +143,11 @@ impl Shared {
             self.stale_layouts.borrow_mut().clear();
             self.retiring_layouts.borrow_mut().clear();
             self.overscan.borrow_mut().take();
-            self.queue_document()?;
+            // Panel renderers queue their owner and initial document before
+            // the page loads, so the first poll can already paint it.
+            if self.slot_owner.borrow().is_none() {
+                self.queue_document()?;
+            }
             self.handler.event(HostEvent::Ready { generation });
             return Ok(Value::Null);
         }
@@ -304,7 +337,11 @@ impl Shared {
                 {
                     self.slot_applied.set(sequence);
                 }
-                self.handler.remote_dom(payload)?;
+                if let Some(feedback) = self.panel_feedback.borrow().as_ref() {
+                    feedback.received(None, payload)?;
+                } else {
+                    self.handler.remote_dom(payload)?;
+                }
                 Ok(Value::Null)
             }
             _ => Err(Error::InvalidRequest),
@@ -337,8 +374,12 @@ impl Shared {
         }
     }
     /// Re-queue every panel the page knows after `ready` (the Mac's
-    /// `queue_document`: no `panel_stage` — renderers are pending).
+    /// `queue_document`). With panel renderers on, the page is the stage:
+    /// its contributions stay unpainted, the renderers show them.
     fn queue_document(&self) -> Result<()> {
+        if self.panel_feedback.borrow().is_some() {
+            self.send(json!({"kind": "panel_stage", "panel": 0}))?;
+        }
         let slots: Vec<_> = self
             .panels
             .borrow()
@@ -350,6 +391,36 @@ impl Shared {
             self.send(json!({"kind":"slot","panel":spec.id,"slot":slot}))?;
         }
         Ok(())
+    }
+    /// Size the WebView2 to `view_size` and give it the `background` colour
+    /// once its controller exists. WebView2 takes only an opaque or a fully
+    /// transparent default colour, so the panel fill shows opaque.
+    fn sync_controller(&self) {
+        let Some(controller) = self.controller.borrow().clone() else {
+            return;
+        };
+        let (width, height) = self.view_size.get();
+        unsafe {
+            let _ = controller.SetBounds(RECT {
+                left: 0,
+                top: 0,
+                right: width.max(1),
+                bottom: height.max(1),
+            });
+        }
+        if let Some([r, g, b, _]) = self.background.get()
+            && let Ok(controller) = controller.cast::<ICoreWebView2Controller2>()
+        {
+            let channel = |v: f64| (v.clamp(0., 1.) * 255.).round() as u8;
+            unsafe {
+                let _ = controller.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                    A: 255,
+                    R: channel(r),
+                    G: channel(g),
+                    B: channel(b),
+                });
+            }
+        }
     }
 }
 
@@ -497,13 +568,274 @@ fn random_token() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// The whole content of a memory stream, from its start.
+fn stream_bytes(stream: &IStream) -> Option<Vec<u8>> {
+    unsafe {
+        let mut size = 0u64;
+        stream.Seek(0, STREAM_SEEK_END, Some(&mut size)).ok()?;
+        stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+        let mut bytes = vec![0u8; usize::try_from(size).ok()?];
+        let mut read = 0u32;
+        stream
+            .Read(bytes.as_mut_ptr().cast(), bytes.len() as u32, Some(&mut read))
+            .ok()
+            .ok()?;
+        bytes.truncate(read as usize);
+        (!bytes.is_empty()).then_some(bytes)
+    }
+}
+
+/// WebView2's preview of a view's pixels as PNG (physical pixels); `done`
+/// gets the bytes, or `None` when WebView2 could not produce them.
+fn capture_preview(
+    web: &ICoreWebView2,
+    done: impl FnOnce(Option<Vec<u8>>) + 'static,
+) -> windows::core::Result<()> {
+    let stream = unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true)? };
+    let output = stream.clone();
+    let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+        done(result.ok().and_then(|_| stream_bytes(&output)));
+        Ok(())
+    }));
+    unsafe {
+        web.CapturePreview(
+            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+            &stream,
+            &handler,
+        )
+    }
+}
+
+/// `png` cut to `rect` (view DIPs, top-left origin) at `scale` physical
+/// pixels per DIP, re-encoded as PNG. The rect is clamped to the image.
+fn crop_png(png: &[u8], rect: Rect, scale: f64) -> Option<Vec<u8>> {
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let input = mem_stream(png)?;
+        let decoder = factory
+            .CreateDecoderFromStream(&input, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut width, mut height) = (0u32, 0u32);
+        frame.GetSize(&mut width, &mut height).ok()?;
+        let edge = |v: f64, limit: u32| ((v * scale).round().max(0.) as u32).min(limit);
+        let (left, top) = (edge(rect.x, width), edge(rect.y, height));
+        let (right, bottom) = (edge(rect.x + rect.w, width), edge(rect.y + rect.h, height));
+        if right <= left || bottom <= top {
+            return None;
+        }
+        let clipper = factory.CreateBitmapClipper().ok()?;
+        clipper
+            .Initialize(
+                &frame,
+                &WICRect {
+                    X: left as i32,
+                    Y: top as i32,
+                    Width: (right - left) as i32,
+                    Height: (bottom - top) as i32,
+                },
+            )
+            .ok()?;
+        let output = CreateStreamOnHGlobal(HGLOBAL::default(), true).ok()?;
+        let encoder = factory
+            .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
+            .ok()?;
+        encoder.Initialize(&output, WICBitmapEncoderNoCache).ok()?;
+        let mut target = None;
+        encoder.CreateNewFrame(&mut target, std::ptr::null_mut()).ok()?;
+        let target = target?;
+        target.Initialize(None).ok()?;
+        target.SetSize(right - left, bottom - top).ok()?;
+        let mut format = frame.GetPixelFormat().ok()?;
+        target.SetPixelFormat(&mut format).ok()?;
+        target.WriteSource(&clipper, std::ptr::null()).ok()?;
+        target.Commit().ok()?;
+        encoder.Commit().ok()?;
+        stream_bytes(&output)
+    }
+}
+
+/// Physical pixels per DIP for `hwnd`'s monitor.
+fn dpi_scale(hwnd: HWND) -> f64 {
+    match unsafe { GetDpiForWindow(hwnd) } {
+        0 => 1.,
+        dpi => f64::from(dpi) / 96.,
+    }
+}
+
+/// The part of `body` that `clip` leaves showing, in body coordinates.
+fn panel_aperture(body: Rect, clip: Rect) -> Rect {
+    let clip = clip.intersection(body);
+    Rect::new(clip.x - body.x, clip.y - body.y, clip.w, clip.h)
+}
+
+/// The aperture's bottom corners are the panel's only where it reaches the
+/// body's bottom edge; a body cut off by the dock viewport ends square.
+fn aperture_radius(height: f64, aperture: Rect, radius: f64) -> f64 {
+    if aperture.y + aperture.h >= height { radius } else { 0. }
+}
+
+/// Whether the keyboard focus is `hwnd` or one of its descendants.
+fn focus_within(hwnd: HWND) -> bool {
+    let mut window = unsafe { GetFocus() };
+    while !window.is_invalid() {
+        if window == hwnd {
+            return true;
+        }
+        window = unsafe { GetParent(window) }.unwrap_or_default();
+    }
+    false
+}
+
+/// Whether `window` is inside a panel renderer (a `PMCompatDom` window).
+fn in_panel_view(mut window: HWND) -> bool {
+    while !window.is_invalid() {
+        let mut class = [0u16; 32];
+        let len = unsafe { GetClassNameW(window, &mut class) };
+        if String::from_utf16_lossy(&class[..len.max(0) as usize]) == "PMCompatDom" {
+            return true;
+        }
+        window = unsafe { GetParent(window) }.unwrap_or_default();
+    }
+    false
+}
+
+const EDITOR_SUBCLASS: usize = 0x504D_4344;
+
+thread_local! {
+    static SUBCLASSED: RefCell<BTreeSet<isize>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// A press on the editor's own surface takes the keyboard back from a panel
+/// renderer: GPUI only focuses its window on activation, and a WebView2
+/// child keeps the focus it took on its last click otherwise.
+fn return_focus_on_press(editor: HWND) {
+    let fresh = SUBCLASSED.with(|set| set.borrow_mut().insert(editor.0 as isize));
+    if fresh {
+        unsafe {
+            let _ = SetWindowSubclass(editor, Some(editor_subclass), EDITOR_SUBCLASS, 0);
+        }
+    }
+}
+
+unsafe extern "system" fn editor_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if matches!(
+        msg,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_POINTERDOWN | WM_NCLBUTTONDOWN
+    ) {
+        let focus = unsafe { GetFocus() };
+        if focus != hwnd && in_panel_view(focus) {
+            unsafe {
+                let _ = SetFocus(Some(hwnd));
+            }
+        }
+    }
+    if msg == WM_NCDESTROY {
+        SUBCLASSED.with(|set| set.borrow_mut().remove(&(hwnd.0 as isize)));
+        unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(editor_subclass), EDITOR_SUBCLASS);
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// One visible (or warm) contribution's own rendering document.
+struct PanelMirror {
+    page: Box<MacDomHost>,
+    sequence: u64,
+    theme_applied: bool,
+    batches: VecDeque<(Batch, Option<u64>)>,
+    canvases: BTreeMap<u64, CanvasFrame>,
+}
+
+impl PanelMirror {
+    /// Theme, fonts and the realm's admitted batches the mirror has not
+    /// seen, renumbered for its own document. Same as the Mac's.
+    fn send_updates(
+        &mut self,
+        id: &str,
+        feedback: &PanelFeedback,
+        theme: Option<&(String, pm_design::Scheme)>,
+        theme_revision: u64,
+        fonts: &[PageFace],
+    ) {
+        if !self.theme_applied
+            && let Some((css, scheme)) = theme
+        {
+            self.theme_applied = self
+                .page
+                .send_native_style(css, *scheme, Some(theme_revision))
+                .is_ok();
+        }
+        if !fonts.is_empty() {
+            let _ = self.page.add_fonts(fonts);
+        }
+        while let Some((batch, source)) = self.batches.front() {
+            let mut batch = batch.clone();
+            batch.seq = self.sequence + 1;
+            batch.caused_by = feedback.local_input(Some(id), batch.caused_by);
+            let event = json!({"kind":"batch", "panel":1, "batch":batch, "source_seq":source});
+            if self.page.shared.send(event).is_err() {
+                break;
+            }
+            self.sequence += 1;
+            self.batches.pop_front();
+        }
+    }
+}
+
+/// The renderer state of a realm's stage page (`enable_panel_renderers`).
+struct PanelRenderers {
+    /// The editor window the renderers are child windows of.
+    parent: HWND,
+    document: PanelDocument,
+    feedback: Rc<PanelFeedback>,
+    views: BTreeMap<String, PanelMirror>,
+    warm: WarmPanels<PanelMirror>,
+    requested: Vec<(String, Rect, Rect)>,
+    canvases: CanvasCache,
+    fonts: BTreeMap<String, PageFace>,
+    theme: Option<(String, pm_design::Scheme)>,
+    theme_revision: u64,
+    /// The published document the renderers show (`doc_id`, `revision`).
+    /// The Mac keys its bitmap cache by it; Windows keeps warm renderers
+    /// live instead of bitmaps, so it is only recorded.
+    revision: Option<(u64, u64)>,
+}
+
 /// A V8-owned DOM panel document in a WebView2, on the same contract as the
-/// Mac's WKWebView host. `install_below`'s pixel path is pending — the
-/// window stays hidden and every panel-surface method reports its neutral
-/// value — but the document runs end to end.
+/// Mac's WKWebView host. The realm's own document stays hidden (the stage
+/// page); with `enable_panel_renderers` each visible contribution shows in
+/// a mirror `MacDomHost` installed as a clipped child of the editor window.
 pub struct MacDomHost {
     shared: Rc<Shared>,
     hwnd: HWND,
+    /// The page bundle, for the panel renderers this page seeds.
+    page_bundle: String,
+    renderers: Option<PanelRenderers>,
+    /// A panel renderer: its document waits for its seed batch.
+    mirror_source: bool,
+    /// The editor window this panel renderer is a child of
+    /// (`install_panel_below`).
+    panel_parent: Option<HWND>,
+    /// The body and clip the renderer shows, while it is attached.
+    panel_frame: Option<(Rect, Rect)>,
+    /// The window frame and region last applied (physical pixels), so an
+    /// unchanged present costs nothing.
+    placed: Cell<Option<([i32; 4], Option<[i32; 5]>)>>,
+    fill: Option<[f64; 4]>,
+    corner_radius: f64,
+    /// Scroll-edge fades the Mac masks in; a window region is binary, so
+    /// they are kept for parity only.
+    body_fades: Vec<(Rect, [f64; 2])>,
 }
 
 impl MacDomHost {
@@ -544,6 +876,19 @@ impl MacDomHost {
         _stores: &mut crate::StoreDataStores,
         page_bundle: &str,
     ) -> Result<Self> {
+        Self::open(trust, handler, page_bundle, None)
+    }
+
+    /// A document for `page_bundle`, in `environment` when one is given (a
+    /// panel renderer shares its stage page's browser process), else in a
+    /// new environment. Creation is asynchronous: the page loads when its
+    /// controller lands, and events queue on the channel meanwhile.
+    fn open(
+        trust: Trust,
+        handler: Rc<dyn SyncHandler>,
+        page_bundle: &str,
+        environment: Option<ICoreWebView2Environment>,
+    ) -> Result<Self> {
         // No WebView2 runtime means no extension document at all — the same
         // failure message the visual viewer shows.
         let mut version = windows::core::PWSTR::null();
@@ -582,6 +927,11 @@ impl MacDomHost {
             slot_dom_ready: Cell::default(),
             slot_theme_applied: Cell::default(),
             slot_applied: Cell::default(),
+            panel_feedback: RefCell::default(),
+            slot_snapshot_pending: Cell::default(),
+            slot_painted: Cell::default(),
+            view_size: Cell::new((1, 1)),
+            background: Cell::default(),
         });
         let hwnd = hidden_hwnd()?;
 
@@ -601,89 +951,65 @@ impl MacDomHost {
             &shared.trust,
         );
 
-        // Async environment/controller creation; the document loads when the
-        // controller lands. Everything the handlers need is `shared`.
-        let env_done = {
-            let shared = shared.clone();
-            CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
-                move |result, environment| {
-                    if let Err(e) = &result {
-                        eprintln!("compat dom: environment failed: {e}");
-                    }
-                    let Some(environment) = environment else {
-                        return Ok(());
-                    };
-                    // InPrivate, as the Mac's per-trust data stores are not
-                    // shared with the app's browsing profile.
-                    let environment10: ICoreWebView2Environment10 = environment.cast()?;
-                    let options = unsafe { environment10.CreateCoreWebView2ControllerOptions()? };
-                    unsafe {
-                        options.SetIsInPrivateModeEnabled(true)?;
-                    }
-                    *shared.environment.borrow_mut() = Some(environment);
-                    let ctrl_done = {
-                        let shared = shared.clone();
-                        let html = html.clone();
-                        CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
-                            move |result, controller| {
-                                if let Err(e) = &result {
-                                    eprintln!("compat dom: controller failed: {e}");
-                                }
-                                let Some(controller) = controller else {
-                                    return Ok(());
-                                };
-                                unsafe {
-                                    controller.SetBounds(RECT {
-                                        left: 0,
-                                        top: 0,
-                                        right: 1,
-                                        bottom: 1,
-                                    })?;
-                                }
-                                let web = unsafe { controller.CoreWebView2()? };
-                                install(&shared, &web, controller, html)?;
-                                // The document loads over pmcompat:// — the
-                                // Mac's base-URL load, giving page and bridge
-                                // the same origin.
-                                unsafe {
-                                    web.Navigate(PCWSTR(
-                                        HSTRING::from(
-                                            shared.channel.borrow().base().as_str(),
-                                        )
-                                        .as_ptr(),
-                                    ))?;
-                                }
-                                Ok(())
-                            },
-                        ))
-                    };
-                    unsafe {
-                        environment10.CreateCoreWebView2ControllerWithOptions(
-                            hwnd, &options, &ctrl_done,
-                        )?;
-                    }
-                    Ok(())
-                },
-            ))
-        };
-        // The page talks to the host over `pmcompat://`; WebView2 only issues
-        // subresource requests to a scheme declared on the environment.
-        let options_impl = webview2_com::CoreWebView2EnvironmentOptions::default();
-        let scheme = webview2_com::CoreWebView2CustomSchemeRegistration::new(
-            "pmcompat".to_string(),
-        );
-        unsafe {
-            scheme.set_treat_as_secure(true);
-            scheme.set_has_authority_component(true);
-            scheme.set_allowed_origins(vec!["pmcompat://host".to_string()]);
-            options_impl.set_scheme_registrations(vec![Some(scheme.into())]);
-        }
-        let environment_options: ICoreWebView2EnvironmentOptions = options_impl.into();
-        unsafe {
-            CreateCoreWebView2EnvironmentWithOptions(None, None, &environment_options, &env_done)
+        if let Some(environment) = environment {
+            start_controller(&shared, environment, hwnd, html)
                 .map_err(|_| Error::Unsupported("compat_webview_environment"))?;
+        } else {
+            // Async environment/controller creation; the document loads when
+            // the controller lands. Everything the handlers need is `shared`.
+            let env_done = {
+                let shared = shared.clone();
+                CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+                    move |result, environment| {
+                        if let Err(e) = &result {
+                            eprintln!("compat dom: environment failed: {e}");
+                        }
+                        match environment {
+                            Some(environment) if !shared.closed.get() => {
+                                start_controller(&shared, environment, hwnd, html)
+                            }
+                            _ => Ok(()),
+                        }
+                    },
+                ))
+            };
+            // The page talks to the host over `pmcompat://`; WebView2 only
+            // issues subresource requests to a scheme declared on the
+            // environment.
+            let options_impl = webview2_com::CoreWebView2EnvironmentOptions::default();
+            let scheme = webview2_com::CoreWebView2CustomSchemeRegistration::new(
+                "pmcompat".to_string(),
+            );
+            unsafe {
+                scheme.set_treat_as_secure(true);
+                scheme.set_has_authority_component(true);
+                scheme.set_allowed_origins(vec!["pmcompat://host".to_string()]);
+                options_impl.set_scheme_registrations(vec![Some(scheme.into())]);
+            }
+            let environment_options: ICoreWebView2EnvironmentOptions = options_impl.into();
+            unsafe {
+                CreateCoreWebView2EnvironmentWithOptions(
+                    None,
+                    None,
+                    &environment_options,
+                    &env_done,
+                )
+                .map_err(|_| Error::Unsupported("compat_webview_environment"))?;
+            }
         }
-        Ok(Self { shared, hwnd })
+        Ok(Self {
+            shared,
+            hwnd,
+            page_bundle: page_bundle.to_owned(),
+            renderers: None,
+            mirror_source: false,
+            panel_parent: None,
+            panel_frame: None,
+            placed: Cell::default(),
+            fill: None,
+            corner_radius: 0.,
+            body_fades: Vec::new(),
+        })
     }
 
     /// Resolved theme tokens, including accessibility, from the owning shell.
@@ -696,10 +1022,30 @@ impl MacDomHost {
         let css = crate::native_style::stylesheet(light, dark);
         self.send_native_style(&css, scheme, None)
     }
-    /// The renderer stylesheet travels through the channel, same as the Mac's
-    /// (the renderer view path is pending; the message contract is not).
+    /// The stylesheet for this page and every panel renderer it seeds. A
+    /// changed sheet bumps the theme revision the renderers acknowledge.
     pub fn update_renderer_style(&mut self, css: &str, scheme: pm_design::Scheme) {
-        let _ = self.send_native_style(css, scheme, None);
+        if let Some(renderers) = self.renderers.as_mut() {
+            if renderers
+                .theme
+                .as_ref()
+                .is_none_or(|(previous, appearance)| previous != css || *appearance != scheme)
+            {
+                renderers.theme_revision += 1;
+            }
+            renderers.theme = Some((css.to_owned(), scheme));
+            for mirror in renderers
+                .views
+                .values_mut()
+                .chain(renderers.warm.panes().map(|(_, pane)| pane))
+            {
+                mirror.theme_applied = mirror
+                    .page
+                    .send_native_style(css, scheme, Some(renderers.theme_revision))
+                    .is_ok();
+            }
+        }
+        let _ = self.set_native_style(css, scheme);
     }
     /// Reuse a generated sheet across every rendering document in a window.
     pub fn set_native_style(&self, css: &str, scheme: pm_design::Scheme) -> Result<()> {
@@ -794,19 +1140,89 @@ impl MacDomHost {
         }
         ticket
     }
-    /// WebView2's preview capture; blank while the window is hidden (the
-    /// renderer path is pending), so report the unsupported ticket.
-    pub fn capture_png(&self, _generation: Generation) -> Result<CaptureTicket<Vec<u8>>> {
-        super::win::pending("dom host capture");
-        Ok(super::win::unsupported_ticket())
+    /// WebView2's own preview of this rendering document, as PNG in physical
+    /// pixels. The app owns full-window captures.
+    pub fn capture_png(&self, generation: Generation) -> Result<CaptureTicket<Vec<u8>>> {
+        if generation != self.generation() {
+            return Err(Error::StaleGeneration);
+        }
+        self.snapshot(generation, None)
     }
-    pub fn capture_rect_png(&self, _rect: Rect) -> Result<CaptureTicket<Vec<u8>>> {
-        super::win::pending("dom host capture");
-        Ok(super::win::unsupported_ticket())
+    /// The page's pixels inside `rect` (window points, top-left origin): one
+    /// panel's body, as WebView2 draws it. With panel renderers on, the
+    /// renderer showing that body answers from its own origin.
+    pub fn capture_rect_png(&self, rect: Rect) -> Result<CaptureTicket<Vec<u8>>> {
+        if !(rect.w > 0. && rect.h > 0.) {
+            return Err(Error::InvalidRequest);
+        }
+        let shown = self.renderers.as_ref().and_then(|renderers| {
+            renderers.views.values().find(|mirror| {
+                mirror.page.panel_frame.is_some_and(|(body, _)| {
+                    [body.x - rect.x, body.y - rect.y, body.w - rect.w, body.h - rect.h]
+                        .iter()
+                        .all(|d| d.abs() <= 0.5)
+                })
+            })
+        });
+        if let Some(mirror) = shown {
+            return mirror.page.capture_rect_png(Rect::new(0., 0., rect.w, rect.h));
+        }
+        // A panel renderer's view starts at its body's origin.
+        let crop = if self.panel_parent.is_some() {
+            Rect::new(0., 0., rect.w, rect.h)
+        } else {
+            rect
+        };
+        self.snapshot(self.generation(), Some(crop))
+    }
+    /// A preview of the view, cut to `crop` (view DIPs) when given.
+    fn snapshot(&self, generation: Generation, crop: Option<Rect>) -> Result<CaptureTicket<Vec<u8>>> {
+        if !self.shared.ready.get() {
+            return Err(Error::Backpressure);
+        }
+        let (Some(web), Some(controller)) = (
+            self.shared.web.borrow().clone(),
+            self.shared.controller.borrow().clone(),
+        ) else {
+            return Err(Error::Backpressure);
+        };
+        // Physical pixels per page point, as WebView2 rasterizes the view.
+        let scale = controller
+            .cast::<ICoreWebView2Controller3>()
+            .ok()
+            .and_then(|controller| {
+                let mut scale = 0.;
+                unsafe { controller.RasterizationScale(&mut scale) }.ok()?;
+                Some(scale)
+            })
+            .filter(|scale| *scale > 0.)
+            .unwrap_or(1.);
+        let (sender, ticket) = crate::capture::ticket();
+        let shared = self.shared.clone();
+        capture_preview(&web, move |png| {
+            let result = if shared.closed.get() || shared.channel.borrow().generation != generation
+            {
+                Err(Error::StaleGeneration)
+            } else {
+                png.and_then(|png| match crop {
+                    Some(rect) => crop_png(&png, rect, scale),
+                    None => Some(png),
+                })
+                .ok_or(Error::Unsupported("WebView2 preview failed"))
+            };
+            let _ = sender.try_send(result);
+        })
+        .map_err(|_| Error::Unsupported("WebView2 preview failed"))?;
+        Ok(ticket)
     }
     /// Faces for the page's text layout: each new one is served by the `font`
     /// route; the page answers `HostEvent::FontsLoaded` once they are.
     pub fn add_fonts(&mut self, faces: &[PageFace]) -> Result<()> {
+        if let Some(renderers) = self.renderers.as_mut() {
+            renderers
+                .fonts
+                .extend(faces.iter().map(|face| (face.key(), face.clone())));
+        }
         let mut added = vec![];
         for face in faces {
             let key = face.key();
@@ -832,6 +1248,16 @@ impl MacDomHost {
         if !self.shared.ready.get() {
             return Err(Error::Backpressure);
         }
+        if let Some(renderers) = self.renderers.as_mut() {
+            renderers.canvases.update(frame);
+            for mirror in renderers
+                .views
+                .values_mut()
+                .chain(renderers.warm.panes().map(|(_, pane)| pane))
+            {
+                mirror.canvases.insert(frame.node, frame.clone());
+            }
+        }
         let resource = self.shared.canvases.borrow_mut().insert(frame)?;
         let result = self.shared.send(json!({"kind":"canvas","panel":panel,
             "node":frame.node,"dom_sequence":frame.dom_sequence,"resource":resource,
@@ -841,34 +1267,141 @@ impl MacDomHost {
         }
         result
     }
-    /// Panel renderers stay pending; the document runs either way.
+    /// Keep this page as the stage (its contributions unpainted) and render
+    /// visible contributions in independent, clipped child windows of
+    /// `editor`, each its own document of the same realm. `parent` is the
+    /// editor window on Windows too; the snapshot cache has no Windows use.
     pub fn enable_panel_renderers(
         &mut self,
         _parent: &isize,
-        _editor: &isize,
+        editor: &isize,
         _snapshots: crate::PanelSnapshotCache,
     ) {
-        super::win::pending("panel renderers");
+        let feedback = Rc::new(PanelFeedback::new(self.shared.handler.clone()));
+        self.shared.panel_feedback.replace(Some(feedback.clone()));
+        if self.shared.ready.get() {
+            let _ = self.shared.send(json!({"kind": "panel_stage", "panel": 0}));
+        }
+        let parent = HWND(*editor as *mut _);
+        return_focus_on_press(parent);
+        self.renderers = Some(PanelRenderers {
+            parent,
+            document: PanelDocument::default(),
+            feedback,
+            views: BTreeMap::new(),
+            warm: WarmPanels::default(),
+            requested: Vec::new(),
+            canvases: CanvasCache::default(),
+            fonts: BTreeMap::new(),
+            theme: None,
+            theme_revision: 0,
+            revision: None,
+        });
     }
-    pub fn set_panel_document_revision(&mut self, _revision: Option<(u64, u64)>) {}
-    pub fn present_panel_renderers(&mut self, _placements: &[(String, Rect, Rect)]) -> bool {
-        false
+
+    /// The published document the renderers show. The Mac drops its cached
+    /// panel bitmaps on a new revision; Windows caches none, so it records it.
+    pub fn set_panel_document_revision(&mut self, revision: Option<(u64, u64)>) {
+        if let Some(renderers) = self.renderers.as_mut() {
+            renderers.revision = revision;
+        }
     }
+
+    pub fn present_panel_renderers(&mut self, placements: &[(String, Rect, Rect)]) -> bool {
+        self.present_dock_panel_renderers(placements, &[], self.fill, self.corner_radius)
+    }
+
+    /// Show each `(panel, body, clip)` placement (window points) in its
+    /// renderer, retire renderers no longer shown to the warm cache, and
+    /// reveal warm ones shown again. Whether any view moved, appeared or
+    /// went. A placement without a renderer yet asks for one
+    /// (`GeometryChanged`); `service_panel_renderers` creates it.
     pub fn present_dock_panel_renderers(
         &mut self,
-        _placements: &[(String, Rect, Rect)],
-        _fades: &[(String, [f64; 2])],
-        _fill: Option<[f64; 4]>,
-        _radius: f64,
+        placements: &[(String, Rect, Rect)],
+        fades: &[(String, [f64; 2])],
+        fill: Option<[f64; 4]>,
+        radius: f64,
     ) -> bool {
-        false
+        let Some(renderers) = self.renderers.as_mut() else {
+            return false;
+        };
+        let changed = renderers.requested != placements;
+        if changed {
+            renderers.requested = placements.to_vec();
+        }
+        let now = std::time::Instant::now();
+        let shown = |id: &str| {
+            placements
+                .iter()
+                .any(|(panel, _, clip)| panel == id && clip.w > 0. && clip.h > 0.)
+        };
+        let retired: Vec<_> = renderers
+            .views
+            .keys()
+            .filter(|id| !shown(id))
+            .cloned()
+            .collect();
+        let mut presented = !retired.is_empty();
+        for id in retired {
+            if let Some(mut mirror) = renderers.views.remove(&id) {
+                mirror.page.detach_panel_view();
+                renderers.feedback.retired(&id);
+                renderers.warm.retain(id, mirror, now);
+            }
+        }
+        let mut missing = false;
+        for (id, body, clip) in placements {
+            if clip.w <= 0. || clip.h <= 0. {
+                continue;
+            }
+            if !renderers.views.contains_key(id)
+                && let Some(mirror) = renderers.warm.reveal(id, now)
+            {
+                renderers.feedback.opening(id);
+                renderers.views.insert(id.clone(), mirror);
+            }
+            let Some(mirror) = renderers.views.get_mut(id) else {
+                missing = true;
+                continue;
+            };
+            let fade = fades
+                .iter()
+                .find(|(owner, _)| owner == id)
+                .map_or([0., 0.], |(_, fade)| *fade);
+            mirror.page.set_body_fades(
+                (fade != [0., 0.])
+                    .then(|| (panel_aperture(*body, *clip), fade))
+                    .into_iter()
+                    .collect(),
+            );
+            mirror.page.set_fill(fill);
+            mirror.page.set_corner_radius(radius);
+            // Presenting an unchanged placement is free, and a DPI change
+            // moves the view even when the points did not.
+            let dirty = mirror.page.composition_dirty();
+            let attached = mirror.page.panel_is_attached();
+            if mirror.page.present_panel_view(id, *body, *clip).is_ok() {
+                let now_attached = mirror.page.panel_is_attached();
+                if now_attached {
+                    renderers.feedback.place(id, (body.x, body.y));
+                }
+                presented |= attached != now_attached || (changed || dirty) && now_attached;
+            }
+        }
+        if changed && (missing || renderers.warm.next_expiry().is_some()) {
+            self.shared.handler.event(HostEvent::GeometryChanged);
+        }
+        presented
     }
+
     /// No NSView on Windows.
     pub fn accessibility_view(&self) -> isize {
         0
     }
-    /// The document window is hidden for now: reparent it under the editor's
-    /// container so it dies with the window.
+    /// Keep the stage document's window under the editor's container, hidden,
+    /// so it dies with the window. Its pixels never show: the panel
+    /// renderers show its contributions.
     pub fn install_below(&self, container: &isize, _gpui: &isize) {
         let parent = HWND(*container as *mut _);
         unsafe {
@@ -879,29 +1412,358 @@ impl MacDomHost {
             let _ = SetParent(self.hwnd, Some(parent));
         }
     }
-    /// Embedded page probes never exist on Windows yet.
-    pub fn panel_probe(&self, _id: &str) -> Option<&MacDomHost> {
-        None
+    /// The renderer document showing panel `id`, for review probes.
+    pub fn panel_probe(&self, id: &str) -> Option<&MacDomHost> {
+        self.renderers
+            .as_ref()?
+            .views
+            .get(id)
+            .map(|mirror| &*mirror.page)
     }
     pub fn panel_bitmap_ready(&self, _id: &str, _body: Rect) -> bool {
         false
     }
     pub fn warm_panels(&self) -> Vec<(String, std::time::Instant)> {
-        Vec::new()
+        self.renderers.as_ref().map_or_else(Vec::new, |renderers| {
+            renderers
+                .warm
+                .ids_and_deadlines()
+                .map(|(id, deadline)| (id.to_owned(), deadline))
+                .collect()
+        })
     }
-    pub fn evict_warm_panel(&mut self, _id: &str) {}
+    pub fn evict_warm_panel(&mut self, id: &str) {
+        if let Some(renderers) = &mut self.renderers {
+            renderers.warm.remove(id);
+        }
+    }
     pub fn next_panel_expiry(&self) -> Option<std::time::Instant> {
-        None
+        self.renderers.as_ref()?.warm.next_expiry()
     }
-    pub fn service_panel_renderers(&mut self) {}
+
+    /// Seed a renderer for each newly requested panel from the current
+    /// admitted document, and feed every renderer the batches, theme, fonts
+    /// and canvas frames it has not seen. No renderer runs an extension
+    /// module or creates another execution realm.
+    pub fn service_panel_renderers(&mut self) {
+        let Some(renderers) = self.renderers.as_mut() else {
+            return;
+        };
+        renderers.warm.expire(std::time::Instant::now());
+        let mut seed = None;
+        let fonts: Vec<_> = renderers.fonts.values().cloned().collect();
+        let environment = self.shared.environment.borrow().clone();
+        for (id, body, clip) in &renderers.requested {
+            if clip.w <= 0. || clip.h <= 0. || renderers.views.contains_key(id) {
+                continue;
+            }
+            let Some(snapshot) = seed.get_or_insert_with(|| renderers.document.snapshot()) else {
+                continue;
+            };
+            let handler = Rc::new(PanelPageEvents {
+                owner: id.clone(),
+                feedback: renderers.feedback.clone(),
+            });
+            let Ok(mut page) = Self::open(
+                self.shared.trust.clone(),
+                handler,
+                &self.page_bundle,
+                environment.clone(),
+            ) else {
+                continue;
+            };
+            page.mirror_source = true;
+            page.install_panel_below(renderers.parent);
+            if page
+                .create(PanelSpec {
+                    id: 1,
+                    label: id.clone(),
+                })
+                .is_err()
+            {
+                continue;
+            }
+            // The page's first delivery stays hidden until it paints the
+            // current owner. Input routing stays distinct for every pane.
+            let viewport = Rect::new(0., 0., body.w, body.h);
+            let _ = page.attach(
+                1,
+                PanelSlot {
+                    bounds: viewport,
+                    clip: viewport,
+                },
+            );
+            if page.shared.queue_document().is_err() || page.prepare_panel_document(id).is_err() {
+                continue;
+            }
+            let template = Batch {
+                version: snapshot.version,
+                session: snapshot.session.clone(),
+                seq: snapshot.seq,
+                caused_by: None,
+                ops: Vec::new(),
+            };
+            let mut batches = VecDeque::new();
+            let mut operations = Vec::new();
+            let mut size = 0;
+            for op in &snapshot.ops {
+                let bytes = serde_json::to_vec(op).map_or(0, |bytes| bytes.len() + 1);
+                if (size + bytes > crate::MAX_MESSAGE_BYTES - 4096 || operations.len() >= 8192)
+                    && !operations.is_empty()
+                {
+                    batches.push_back((
+                        Batch {
+                            ops: std::mem::take(&mut operations),
+                            ..template.clone()
+                        },
+                        None,
+                    ));
+                    size = 0;
+                }
+                operations.push(op.clone());
+                size += bytes;
+            }
+            batches.push_back((
+                Batch {
+                    ops: operations,
+                    ..template
+                },
+                Some(snapshot.seq),
+            ));
+            renderers.feedback.new_document(id);
+            renderers.feedback.opening(id);
+            let mut mirror = PanelMirror {
+                page: Box::new(page),
+                sequence: 0,
+                theme_applied: false,
+                batches,
+                canvases: renderers
+                    .canvases
+                    .frames()
+                    .map(|frame| (frame.node, frame.clone()))
+                    .collect(),
+            };
+            mirror.send_updates(
+                id,
+                &renderers.feedback,
+                renderers.theme.as_ref(),
+                renderers.theme_revision,
+                &fonts,
+            );
+            renderers.views.insert(id.clone(), mirror);
+        }
+        for (id, mirror) in renderers
+            .views
+            .iter_mut()
+            .map(|(id, pane)| (id.as_str(), pane))
+            .chain(renderers.warm.panes())
+        {
+            if !mirror.page.shared.ready.get() || mirror.page.prepare_panel_document(id).is_err() {
+                continue;
+            }
+            mirror.send_updates(
+                id,
+                &renderers.feedback,
+                renderers.theme.as_ref(),
+                renderers.theme_revision,
+                &fonts,
+            );
+            if mirror.batches.is_empty() {
+                mirror.canvases.retain(|_, frame| {
+                    let mut local = frame.clone();
+                    local.dom_sequence = mirror.sequence;
+                    mirror.page.present_canvas(1, &local).is_err()
+                });
+            }
+        }
+    }
+
+    /// Make this document a panel renderer: a child window of `editor`,
+    /// shown but clipped to nothing until its first present places it.
+    fn install_panel_below(&mut self, editor: HWND) {
+        unsafe {
+            let mut style = WINDOW_STYLE(GetWindowLongW(self.hwnd, GWL_STYLE) as u32);
+            style &= !WS_POPUP;
+            style |= WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+            SetWindowLongW(self.hwnd, GWL_STYLE, style.0 as i32);
+            let _ = SetParent(self.hwnd, Some(editor));
+        }
+        self.panel_parent = Some(editor);
+        self.hide_view();
+    }
+
     pub fn panel_is_attached(&self) -> bool {
-        false
+        self.panel_frame.is_some() && self.shared.slot_painted.get()
     }
-    pub fn detach_panel_view(&mut self) {}
-    pub fn present_panel_view(&mut self, _id: &str, _body: Rect, _clip: Rect) -> Result<()> {
+
+    /// Stop showing the renderer, keeping its document running (warm).
+    pub fn detach_panel_view(&mut self) {
+        if self.panel_frame.take().is_some() {
+            self.release_keyboard();
+        }
+        self.hide_view();
+    }
+
+    /// Clip the view to nothing: its window stays shown, so WebView2 keeps
+    /// painting it and its first frame is ready when it attaches.
+    fn hide_view(&self) {
+        // The stage page's window is never shown, clipped or not.
+        if self.panel_parent.is_none()
+            || self.placed.get().is_some_and(|(_, region)| region.is_none())
+        {
+            return;
+        }
+        let frame = self.placed.get().map_or([0, 0, 1, 1], |(frame, _)| frame);
+        unsafe {
+            let _ = SetWindowRgn(self.hwnd, Some(CreateRectRgn(0, 0, 0, 0)), true);
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        self.placed.set(Some((frame, None)));
+    }
+
+    /// Hand the keyboard back to the editor if it is inside this renderer.
+    fn release_keyboard(&self) {
+        if let Some(parent) = self.panel_parent
+            && focus_within(self.hwnd)
+        {
+            unsafe {
+                let _ = SetFocus(Some(parent));
+            }
+        }
+    }
+
+    /// Point this renderer's document at panel `id`: only that contribution
+    /// shows, filling the view, and it waits for its seed.
+    fn prepare_panel_document(&self, id: &str) -> Result<()> {
+        if self.shared.slot_owner.borrow().as_deref() != Some(id) {
+            self.hide_view();
+            self.shared.send(json!({
+                "kind": "panel_slot", "panel": 0, "id": id, "wait_for_seed": self.mirror_source
+            }))?;
+            self.shared.slot_owner.replace(Some(id.to_owned()));
+            self.shared.slot_dom_ready.set(false);
+            self.shared.slot_snapshot_pending.set(false);
+            self.shared.slot_painted.set(false);
+            self.shared.slot_applied.set(0);
+        }
         Ok(())
     }
-    pub fn set_corner_radius(&mut self, _radius: f64) {}
+
+    /// Once the owner's DOM is in place, wait for WebView2 to produce a
+    /// frame (a preview completes only after one) before the view shows.
+    fn prime_panel_pixels(&self, id: &str) {
+        if !self.shared.slot_dom_ready.get() || self.shared.slot_snapshot_pending.replace(true) {
+            return;
+        }
+        let Some(web) = self.shared.web.borrow().clone() else {
+            self.shared.slot_snapshot_pending.set(false);
+            return;
+        };
+        let id = id.to_owned();
+        let shared = self.shared.clone();
+        let painted = move |_: Option<Vec<u8>>| {
+            if shared.closed.get() || shared.slot_owner.borrow().as_deref() != Some(id.as_str()) {
+                return;
+            }
+            shared.slot_snapshot_pending.set(false);
+            // A failed preview still shows the page: it would only fail
+            // again, and the view must not stay blank for good.
+            shared.slot_painted.set(true);
+            shared.geometry_dirty.set(true);
+            shared.handler.event(HostEvent::GeometryChanged);
+        };
+        if capture_preview(&web, painted).is_err() {
+            self.shared.slot_snapshot_pending.set(false);
+        }
+    }
+
+    /// Place the renderer on `body` (window points) and clip it to what
+    /// `clip` leaves of it, ending in the panel's rounded bottom corners.
+    /// WebView2 has its own viewport and cannot spill into another panel or
+    /// its header.
+    pub fn present_panel_view(&mut self, id: &str, body: Rect, clip: Rect) -> Result<()> {
+        if !body.valid() || !clip.valid() {
+            return Err(Error::InvalidGeometry);
+        }
+        let Some(parent) = self.panel_parent else {
+            return Err(Error::InvalidGeometry);
+        };
+        let scale = dpi_scale(parent);
+        let px = |v: f64| (v * scale).round() as i32;
+        let frame = [
+            px(body.x),
+            px(body.y),
+            px(body.x + body.w) - px(body.x),
+            px(body.y + body.h) - px(body.y),
+        ];
+        if self.shared.view_size.get() != (frame[2], frame[3]) {
+            self.shared.view_size.set((frame[2], frame[3]));
+            self.shared.sync_controller();
+        }
+        if !self.shared.ready.get() {
+            return Ok(());
+        }
+        self.prepare_panel_document(id)?;
+        let aperture = panel_aperture(body, clip);
+        let showing = self.shared.slot_painted.get() && aperture.w > 0. && aperture.h > 0.;
+        let region = showing.then(|| {
+            let radius = aperture_radius(body.h, aperture, self.corner_radius);
+            [
+                px(aperture.x),
+                px(aperture.y),
+                px(aperture.x + aperture.w),
+                px(aperture.y + aperture.h),
+                px(radius),
+            ]
+        });
+        if self.placed.get() != Some((frame, region)) {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_BOTTOM),
+                    frame[0],
+                    frame[1],
+                    frame[2],
+                    frame[3],
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                let shape = match region {
+                    Some([l, t, r, b, radius]) if radius > 0 => {
+                        let rounded = CreateRoundRectRgn(l, t, r + 1, b + 1, radius * 2, radius * 2);
+                        let square_top = CreateRectRgn(l, t, r, (b - radius).max(t));
+                        CombineRgn(Some(rounded), Some(rounded), Some(square_top), RGN_OR);
+                        let _ = DeleteObject(square_top.into());
+                        rounded
+                    }
+                    Some([l, t, r, b, _]) => CreateRectRgn(l, t, r, b),
+                    None => CreateRectRgn(0, 0, 0, 0),
+                };
+                // The window owns the region from here on.
+                let _ = SetWindowRgn(self.hwnd, Some(shape), true);
+            }
+            self.placed.set(Some((frame, region)));
+        }
+        if showing {
+            self.panel_frame = Some((body, clip));
+        } else {
+            if self.panel_frame.take().is_some() {
+                self.release_keyboard();
+            }
+            if !self.shared.slot_painted.get() {
+                self.prime_panel_pixels(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// The continuous radius of the body's bottom corners: a panel's body
+    /// ends in the panel's own rounded corners.
+    pub fn set_corner_radius(&mut self, radius: f64) {
+        if self.corner_radius != radius {
+            self.corner_radius = radius;
+            self.shared.geometry_dirty.set(true);
+        }
+    }
     pub fn set_regions_with_transparent_overlays(
         &mut self,
         panels: Vec<Rect>,
@@ -921,9 +1783,24 @@ impl MacDomHost {
         false
     }
     pub fn set_bodies(&mut self, _bodies: Vec<(String, Rect)>) {}
-    pub fn set_body_fades(&mut self, _fades: Vec<(Rect, [f64; 2])>) {}
-    pub fn set_fill(&mut self, _fill: Option<[f64; 4]>) {}
-    pub fn forget_panel_snapshot(&mut self, _id: &str) {}
+    pub fn set_body_fades(&mut self, fades: Vec<(Rect, [f64; 2])>) {
+        self.body_fades = fades;
+    }
+    /// The panels' colour under the page (sRGB, 0–1): the WebView2's
+    /// default background, shown before and under the page's own paint.
+    pub fn set_fill(&mut self, fill: Option<[f64; 4]>) {
+        if self.fill != fill {
+            self.fill = fill;
+            self.shared.background.set(fill);
+            self.shared.sync_controller();
+        }
+    }
+    /// A closed panel's warm renderer goes with it.
+    pub fn forget_panel_snapshot(&mut self, id: &str) {
+        if let Some(renderers) = &mut self.renderers {
+            renderers.warm.remove(id);
+        }
+    }
     pub fn finish_panel_build(&mut self, _id: &str) {}
     pub fn panel_build_snapshot(
         &mut self,
@@ -933,8 +1810,17 @@ impl MacDomHost {
     ) -> (bool, Option<(Rect, *mut std::ffi::c_void)>) {
         (false, None)
     }
-    pub fn panel_layout_applied(&self, _id: &str, _rect: Rect) -> bool {
-        false
+    /// Whether panel `id` shows in its renderer at `rect`'s size.
+    pub fn panel_layout_applied(&self, id: &str, rect: Rect) -> bool {
+        self.renderers.as_ref().is_some_and(|renderers| {
+            renderers.views.get(id).is_some_and(|mirror| {
+                mirror.page.panel_is_attached()
+                    && mirror
+                        .page
+                        .panel_frame
+                        .is_some_and(|(body, _)| body.w == rect.w && body.h == rect.h)
+            })
+        })
     }
     pub fn place_panels(
         &mut self,
@@ -962,6 +1848,52 @@ impl MacDomHost {
         Ok(())
     }
     pub fn end_background_job(&mut self) {}
+}
+
+/// Create the document's controller in `environment` under `hwnd`; the page
+/// loads when it lands. InPrivate, as the Mac's per-trust data stores are
+/// not shared with the app's browsing profile.
+fn start_controller(
+    shared: &Rc<Shared>,
+    environment: ICoreWebView2Environment,
+    hwnd: HWND,
+    html: String,
+) -> windows::core::Result<()> {
+    let environment10: ICoreWebView2Environment10 = environment.cast()?;
+    let options = unsafe { environment10.CreateCoreWebView2ControllerOptions()? };
+    unsafe {
+        options.SetIsInPrivateModeEnabled(true)?;
+    }
+    *shared.environment.borrow_mut() = Some(environment);
+    let done = {
+        let shared = shared.clone();
+        CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
+            if let Err(e) = &result {
+                eprintln!("compat dom: controller failed: {e}");
+            }
+            let Some(controller) = controller else {
+                return Ok(());
+            };
+            if shared.closed.get() {
+                unsafe {
+                    let _ = controller.Close();
+                }
+                return Ok(());
+            }
+            let web = unsafe { controller.CoreWebView2()? };
+            install(&shared, &web, controller, html)?;
+            shared.sync_controller();
+            // The document loads over pmcompat:// — the Mac's base-URL load,
+            // giving page and bridge the same origin.
+            unsafe {
+                web.Navigate(PCWSTR(
+                    HSTRING::from(shared.channel.borrow().base().as_str()).as_ptr(),
+                ))?;
+            }
+            Ok(())
+        }))
+    };
+    unsafe { environment10.CreateCoreWebView2ControllerWithOptions(hwnd, &options, &done) }
 }
 
 /// The handlers the page sees once the controller exists, as the Mac's
@@ -1223,8 +2155,29 @@ impl DomPanelHost for MacDomHost {
         if !self.shared.ready.get() {
             return Err(Error::Backpressure);
         }
+        let Some(renderers) = self.renderers.as_mut() else {
+            return self
+                .shared
+                .send(json!({"kind":"batch","panel":id,"batch":batch}));
+        };
+        // The stage page applies the batch for the realm; the document copy
+        // seeds new renderers, and every renderer queues it for its own.
+        let admitted: Batch = serde_json::from_value(batch).map_err(|_| Error::InvalidRequest)?;
+        let mut primary = admitted.clone();
+        primary.caused_by = renderers.feedback.local_input(None, primary.caused_by);
         self.shared
-            .send(json!({"kind":"batch","panel":id,"batch":batch}))
+            .send(json!({"kind":"batch","panel":id,"batch":primary}))?;
+        renderers.document.apply(&admitted);
+        for mirror in renderers
+            .views
+            .values_mut()
+            .chain(renderers.warm.panes().map(|(_, pane)| pane))
+        {
+            mirror
+                .batches
+                .push_back((admitted.clone(), Some(admitted.seq)));
+        }
+        Ok(())
     }
     fn focus(&mut self, id: PanelId, node: Option<u64>) -> Result<()> {
         self.check(self.generation(), id)?;
@@ -1241,6 +2194,7 @@ impl DomPanelHost for MacDomHost {
 
 impl Drop for MacDomHost {
     fn drop(&mut self) {
+        self.release_keyboard();
         self.shared.closed.set(true);
         // Complete a held poll so WebView2 isn't left with an outstanding
         // request.
