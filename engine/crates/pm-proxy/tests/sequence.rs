@@ -1,4 +1,6 @@
+#[cfg(target_os = "macos")]
 use std::fs;
+#[cfg(target_os = "macos")]
 use std::path::Path;
 
 use pm_proxy::{SequenceFrame, SequenceManifest, SequenceRate};
@@ -11,6 +13,13 @@ mod color;
 fn aggregate_identity_uses_rate_and_ordered_bytes_not_paths() {
     let hash_a = "a".repeat(64);
     let hash_b = "b".repeat(64);
+    let root = |path: &str| {
+        if cfg!(windows) {
+            format!("C:/{path}")
+        } else {
+            format!("/{path}")
+        }
+    };
     let one = SequenceManifest {
         powermove_sequence: 1,
         rate: SequenceRate {
@@ -19,17 +28,17 @@ fn aggregate_identity_uses_rate_and_ordered_bytes_not_paths() {
         },
         frames: vec![
             SequenceFrame {
-                path: "/first/a.png".into(),
+                path: root("first/a.png").into(),
                 hash: hash_a.clone(),
             },
             SequenceFrame {
-                path: "/first/b.png".into(),
+                path: root("first/b.png").into(),
                 hash: hash_b.clone(),
             },
         ],
     };
     let mut relocated = one.clone();
-    relocated.frames[0].path = "/second/a.png".into();
+    relocated.frames[0].path = root("second/a.png").into();
     relocated.frames[0].hash = hash_a.to_ascii_uppercase();
     assert_eq!(
         one.content_hash().unwrap(),

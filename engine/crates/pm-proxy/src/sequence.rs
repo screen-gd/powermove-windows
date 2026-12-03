@@ -768,165 +768,265 @@ fn transcode(
         "scale={}:{}:flags=lanczos:in_range=full:out_range=tv:out_color_matrix={matrix},setparams=field_mode=prog:range=tv:color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}",
         recipe.width, recipe.height,
     );
-    let mut command = Command::new(request.ffmpeg);
-    command.args([
-        "-hide_banner",
-        "-nostdin",
-        "-loglevel",
-        "error",
-        "-y",
-        "-framerate",
-        &rate,
-    ]);
-    command.arg("-start_number").arg("0").arg("-i").arg(pattern);
-    command.args([
-        "-frames:v",
-        &manifest.frames.len().to_string(),
-        "-an",
-        "-vf",
-        &scale,
-        "-fps_mode",
-        "passthrough",
-        "-enc_time_base",
-        "demux",
-        "-pix_fmt",
-    ]);
-    match recipe.codec() {
-        "prores_4444" => {
-            command.args([
-                "ayuv64le",
-                "-c:v",
-                "prores_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "4444",
-            ]);
-        }
-        "prores_proxy" => {
-            command.args([
-                "p216le",
-                "-c:v",
-                "prores_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "proxy",
-            ]);
-        }
-        "prores_lt" => {
-            command.args([
-                "p216le",
-                "-c:v",
-                "prores_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "lt",
-            ]);
-        }
-        "prores_hq" => {
-            command.args([
-                "p216le",
-                "-c:v",
-                "prores_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "hq",
-            ]);
-        }
-        "hevc_10" => {
-            command.args([
-                "p010le",
-                "-c:v",
-                "hevc_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "main10",
-                "-tag:v",
-                "hvc1",
-            ]);
-        }
-        _ => {
-            return Err(ProxyError::InvalidMedia(
-                "unknown sequence proxy codec".into(),
-            ));
-        }
-    }
-    command.args([
-        "-color_primaries",
-        primaries,
-        "-color_trc",
-        transfer,
-        "-colorspace",
-        matrix,
-        "-color_range",
-        "tv",
-        "-video_track_timescale",
-    ]);
-    command.arg(manifest.rate.num.to_string());
-    if let Some(signal) = hdr {
-        let name = if signal == Transfer::Hlg { "hlg" } else { "pq" };
+    let build_command = |_mf_hardware: Option<bool>| -> Result<Command> {
+        let mut command = Command::new(request.ffmpeg);
+        command.args([
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-framerate",
+            &rate,
+        ]);
         command
-            .arg("-metadata")
-            .arg(format!("{}={name}", pm_media::probe::color::HDR_FRAMES_TAG));
-    }
-    command.args(["-movflags", "+use_metadata_tags+write_colr", "-f", "mov"]);
-    command.arg(destination);
-    let log = NamedTempFile::new_in(request.store.root())?;
-    command
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(log.reopen()?));
-    let mut child = ChildGuard {
-        child: command.spawn()?,
-        finished: false,
-    };
-    let mut stopped = false;
-    let mut last_reason = None;
-    loop {
-        if request.control.cancel.load(Ordering::Relaxed) {
-            return Err(ProxyError::Cancelled);
-        }
-        if let Some(status) = child.child.try_wait()? {
-            child.finished = true;
-            if status.success() {
-                return Ok(());
+            .arg("-start_number")
+            .arg("0")
+            .arg("-i")
+            .arg(&pattern);
+        command.args([
+            "-frames:v",
+            &manifest.frames.len().to_string(),
+            "-an",
+            "-vf",
+            &scale,
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base",
+            "demux",
+            "-pix_fmt",
+        ]);
+        #[cfg(target_os = "macos")]
+        match recipe.codec() {
+            "prores_4444" => {
+                command.args([
+                    "ayuv64le",
+                    "-c:v",
+                    "prores_videotoolbox",
+                    "-allow_sw",
+                    "1",
+                    "-profile:v",
+                    "4444",
+                ]);
             }
-            let tail = fs::read_to_string(log.path()).unwrap_or_default();
-            let tail = tail
-                .chars()
-                .rev()
-                .take(2048)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect::<String>();
-            return Err(ProxyError::Codec(format!("{status}: {tail}")));
+            "prores_proxy" => {
+                command.args([
+                    "p216le",
+                    "-c:v",
+                    "prores_videotoolbox",
+                    "-allow_sw",
+                    "1",
+                    "-profile:v",
+                    "proxy",
+                ]);
+            }
+            "prores_lt" => {
+                command.args([
+                    "p216le",
+                    "-c:v",
+                    "prores_videotoolbox",
+                    "-allow_sw",
+                    "1",
+                    "-profile:v",
+                    "lt",
+                ]);
+            }
+            "prores_hq" => {
+                command.args([
+                    "p216le",
+                    "-c:v",
+                    "prores_videotoolbox",
+                    "-allow_sw",
+                    "1",
+                    "-profile:v",
+                    "hq",
+                ]);
+            }
+            "hevc_10" => {
+                command.args([
+                    "p010le",
+                    "-c:v",
+                    "hevc_videotoolbox",
+                    "-allow_sw",
+                    "1",
+                    "-profile:v",
+                    "main10",
+                    "-tag:v",
+                    "hvc1",
+                ]);
+            }
+            _ => {
+                return Err(ProxyError::InvalidMedia(
+                    "unknown sequence proxy codec".into(),
+                ));
+            }
         }
-        let reason = if !disk_ok(
-            request.store.root(),
-            disk_space,
-            estimated_output_bytes(recipe, manifest.frames.len() as u64)
-                .saturating_sub(fs::metadata(destination).map_or(0, |m| m.len())),
-        )? {
-            Some(PauseReason::LowDisk)
-        } else if (request.control.pause)() {
-            Some(PauseReason::InteractiveWork)
-        } else {
-            None
+        #[cfg(windows)]
+        match recipe.codec() {
+            "prores_4444" => {
+                command.args([
+                    "yuva444p10le",
+                    "-c:v",
+                    "prores_ks",
+                    "-profile:v",
+                    "4444",
+                    "-vendor",
+                    "apl0",
+                    "-alpha_bits",
+                    "16",
+                ]);
+            }
+            "prores_proxy" => {
+                command.args([
+                    "yuv422p10le",
+                    "-c:v",
+                    "prores_ks",
+                    "-profile:v",
+                    "proxy",
+                    "-vendor",
+                    "apl0",
+                ]);
+            }
+            "prores_lt" => {
+                command.args([
+                    "yuv422p10le",
+                    "-c:v",
+                    "prores_ks",
+                    "-profile:v",
+                    "lt",
+                    "-vendor",
+                    "apl0",
+                ]);
+            }
+            "prores_hq" => {
+                command.args([
+                    "yuv422p10le",
+                    "-c:v",
+                    "prores_ks",
+                    "-profile:v",
+                    "hq",
+                    "-vendor",
+                    "apl0",
+                ]);
+            }
+            "hevc_10" => {
+                command.args(["p010le", "-c:v", "hevc_mf", "-bf", "0", "-tag:v", "hvc1"]);
+                if let Some(hardware) = _mf_hardware {
+                    command.args(["-hw_encoding", if hardware { "1" } else { "0" }]);
+                }
+            }
+            _ => {
+                return Err(ProxyError::InvalidMedia(
+                    "unknown sequence proxy codec".into(),
+                ));
+            }
+        }
+        command.args([
+            "-color_primaries",
+            primaries,
+            "-color_trc",
+            transfer,
+            "-colorspace",
+            matrix,
+            "-color_range",
+            "tv",
+            "-video_track_timescale",
+        ]);
+        command.arg(manifest.rate.num.to_string());
+        if let Some(signal) = hdr {
+            let name = if signal == Transfer::Hlg { "hlg" } else { "pq" };
+            command
+                .arg("-metadata")
+                .arg(format!("{}={name}", pm_media::probe::color::HDR_FRAMES_TAG));
+        }
+        command.args(["-movflags", "+use_metadata_tags+write_colr", "-f", "mov"]);
+        command.arg(destination);
+        Ok(command)
+    };
+
+    let run = |command: &mut Command| -> Result<()> {
+        let log = NamedTempFile::new_in(request.store.root())?;
+        command
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log.reopen()?));
+        let mut child = ChildGuard {
+            child: command.spawn()?,
+            finished: false,
         };
-        if reason != last_reason {
-            (request.control.on_pause)(reason);
-            last_reason = reason;
+        let mut stopped = false;
+        let mut last_reason = None;
+        loop {
+            if request.control.cancel.load(Ordering::Relaxed) {
+                return Err(ProxyError::Cancelled);
+            }
+            if let Some(status) = child.child.try_wait()? {
+                child.finished = true;
+                if status.success() {
+                    return Ok(());
+                }
+                let tail = fs::read_to_string(log.path()).unwrap_or_default();
+                let tail = tail
+                    .chars()
+                    .rev()
+                    .take(2048)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>();
+                return Err(ProxyError::Codec(format!("{status}: {tail}")));
+            }
+            let reason = if !disk_ok(
+                request.store.root(),
+                disk_space,
+                estimated_output_bytes(recipe, manifest.frames.len() as u64)
+                    .saturating_sub(fs::metadata(destination).map_or(0, |m| m.len())),
+            )? {
+                Some(PauseReason::LowDisk)
+            } else if (request.control.pause)() {
+                Some(PauseReason::InteractiveWork)
+            } else {
+                None
+            };
+            if reason != last_reason {
+                (request.control.on_pause)(reason);
+                last_reason = reason;
+            }
+            if stopped != reason.is_some() {
+                crate::pause::set(&child.child, reason.is_some())?;
+                stopped = reason.is_some();
+            }
+            thread::sleep(Duration::from_millis(200));
         }
-        if stopped != reason.is_some() {
-            crate::pause::set(&child.child, reason.is_some())?;
-            stopped = reason.is_some();
+    };
+
+    // Media Foundation's hardware HEVC encoder does not cover every size or
+    // profile. Try it first, then the synchronous software encoder.
+    #[cfg(windows)]
+    let attempts: &[Option<bool>] = if recipe.codec() == "hevc_10" {
+        &[Some(true), Some(false)]
+    } else {
+        &[None]
+    };
+    #[cfg(not(windows))]
+    let attempts: &[Option<bool>] = &[None];
+
+    let mut failures = Vec::new();
+    for &hardware in attempts {
+        let mut command = build_command(hardware)?;
+        match run(&mut command) {
+            Ok(()) => return Ok(()),
+            Err(ProxyError::Codec(error)) if attempts.len() > 1 => {
+                let encoder = if hardware == Some(true) {
+                    "hardware"
+                } else {
+                    "software"
+                };
+                failures.push(format!("{encoder}: {error}"));
+            }
+            Err(error) => return Err(error),
         }
-        thread::sleep(Duration::from_millis(200));
     }
+    Err(ProxyError::Codec(failures.join("; ")))
 }
 
 fn probe(ffprobe: &Path, path: &Path) -> Result<Value> {

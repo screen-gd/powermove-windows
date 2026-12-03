@@ -161,11 +161,62 @@ pub struct ProxyStore {
     root: PathBuf,
 }
 
+/// Canonicalizes the store root without the Windows verbatim prefix that
+/// would otherwise make stored paths fail ordinary `starts_with` checks.
+#[cfg(windows)]
+fn canonicalize_root(path: &Path) -> Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let canonical = path.canonicalize()?;
+    let wide: Vec<u16> = canonical.as_os_str().encode_wide().collect();
+    let slash = b'\\' as u16;
+    let verbatim = [slash, slash, b'?' as u16, slash];
+    let mut simplified = if wide.starts_with(&verbatim) {
+        let unc = [
+            slash,
+            slash,
+            b'?' as u16,
+            slash,
+            b'U' as u16,
+            b'N' as u16,
+            b'C' as u16,
+            slash,
+        ];
+        if wide.starts_with(&unc) {
+            let mut prefix = vec![slash, slash];
+            prefix.extend_from_slice(&wide[unc.len()..]);
+            prefix
+        } else if wide.len() > 6
+            && u8::try_from(wide[4]).is_ok_and(|drive| drive.is_ascii_alphabetic())
+            && wide[5] == b':' as u16
+            && wide[6] == slash
+        {
+            wide[verbatim.len()..].to_vec()
+        } else {
+            wide
+        }
+    } else {
+        wide
+    };
+    if simplified.last() == Some(&slash) && simplified.len() > 3 {
+        simplified.pop();
+    }
+    Ok(PathBuf::from(OsString::from_wide(&simplified)))
+}
+
+/// Canonicalizes the store root. Unix paths do not need Windows verbatim
+/// prefix simplification.
+#[cfg(not(windows))]
+fn canonicalize_root(path: &Path) -> Result<PathBuf> {
+    Ok(path.canonicalize()?)
+}
+
 impl ProxyStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         fs::create_dir_all(root.as_ref())?;
         Ok(Self {
-            root: root.as_ref().canonicalize()?,
+            root: canonicalize_root(root.as_ref())?,
         })
     }
 
@@ -330,7 +381,7 @@ impl ProxyStore {
         tmp.flush()?;
         tmp.as_file().sync_all()?;
         tmp.persist(&info).map_err(|e| ProxyError::Io(e.error))?;
-        File::open(destination.parent().expect("parent"))?.sync_all()?;
+        sync_directory(destination.parent().expect("parent"))?;
         Ok(StoredProxy {
             key,
             source_hash: source_hash.to_ascii_lowercase(),
@@ -353,6 +404,30 @@ impl ProxyStore {
         }
         Ok(())
     }
+}
+
+/// Flushes a directory's metadata after the atomic record rename. Windows
+/// opens directories only with backup semantics, and FlushFileBuffers needs
+/// write access to the handle.
+#[cfg(windows)]
+fn sync_directory(path: &Path) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?
+        .sync_all()?;
+    Ok(())
+}
+
+/// Flushes a directory's metadata after the atomic record rename.
+#[cfg(not(windows))]
+fn sync_directory(path: &Path) -> Result<()> {
+    File::open(path)?.sync_all()?;
+    Ok(())
 }
 
 pub(crate) fn hash_reader(reader: &mut impl Read) -> Result<String> {
@@ -378,12 +453,20 @@ fn hash_reader_cancel(reader: &mut impl Read, cancelled: &impl Fn() -> bool) -> 
 /// (available, capacity) on the volume containing `path`.
 #[cfg(windows)]
 pub fn free_bytes(path: &Path) -> Result<(u64, u64)> {
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let (mut available, mut capacity) = (0u64, 0u64);
     // SAFETY: a NUL-terminated path and valid out pointers.
-    if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut capacity, std::ptr::null_mut()) } == 0 {
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            &mut capacity,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok((available, capacity))
@@ -479,6 +562,26 @@ fn disk_reserve(capacity: u64) -> u64 {
         }
     }
     (5u64 << 30).max(capacity / 100)
+}
+
+#[cfg(all(test, windows))]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn windows_store_root_is_not_a_verbatim_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProxyStore::open(temp.path()).unwrap();
+        assert!(
+            !store
+                .root()
+                .as_os_str()
+                .to_string_lossy()
+                .starts_with(r"\\?\"),
+            "{:?}",
+            store.root()
+        );
+    }
 }
 
 #[cfg(test)]
