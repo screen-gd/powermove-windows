@@ -4,6 +4,29 @@ use crate::platform::Native;
 use gpui::{App, Window};
 use serde_json::Value;
 
+#[cfg(test)]
+thread_local! {
+    static SHOWN: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+/// Tests: the items of the last menu asked for in a headless window, each its
+/// label ("" a separator) and whether it is checked.
+#[cfg(test)]
+pub fn last_menu() -> Vec<(String, bool)> {
+    SHOWN.with(|shown| {
+        shown
+            .borrow()
+            .iter()
+            .map(|o| {
+                let label = o.get("label").and_then(Value::as_str).unwrap_or_default();
+                (
+                    label.to_owned(),
+                    o.get("checked") == Some(&Value::Bool(true)),
+                )
+            })
+            .collect()
+    })
+}
+
 pub enum Place {
     Pointer,
     Below(gpui::Bounds<gpui::Pixels>),
@@ -121,6 +144,8 @@ pub fn menu_at(
             })
             .collect()
     }
+    #[cfg(test)]
+    SHOWN.with(|shown| *shown.borrow_mut() = options.to_vec());
     let mut next = 0;
     let items = build(options, &mut next);
     let anchor = match place {

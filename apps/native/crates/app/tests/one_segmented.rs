@@ -66,6 +66,7 @@ fn the_kit_has_one_segmented_control() {
     assert!(!ui.contains("control: \"segmented\""), "a second segmented control in ui.ts");
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn every_native_segmented_control_is_the_glass_one() {
     let mut sources = vec![];

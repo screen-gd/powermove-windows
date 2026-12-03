@@ -262,6 +262,7 @@ pub(super) fn expire_runs(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn profile_hygiene_cache_eviction_keeps_pins_and_links() {
         let temp = tempfile::tempdir().unwrap();

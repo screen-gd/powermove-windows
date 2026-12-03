@@ -2013,6 +2013,7 @@ mod panel_build_capture {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "writes PNGs; set PM_PANEL_CAPTURE"]
     fn capture_panel_build_key_frames() {
