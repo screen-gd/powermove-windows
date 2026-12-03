@@ -999,8 +999,12 @@ mod tests {
         assert_eq!(admit(&mut queue, &format!("{launch}.PMV")), None);
         assert_eq!(admit(&mut queue, "powermove://auth?state=s&token=t"), None);
         assert_eq!(queue.pending(), (1, 2));
+        #[cfg(not(windows))]
+        let notes = "file:///tmp/notes.txt";
+        #[cfg(windows)]
+        let notes = "file:///C:/tmp/notes.txt";
         assert_eq!(
-            admit(&mut queue, "file:///tmp/notes.txt"),
+            admit(&mut queue, notes),
             Some("Powermove opens Powermove projects (.pmv files).")
         );
         for link in [
