@@ -4653,43 +4653,75 @@ impl Controller {
                                 editor.makeKeyWindow();
                             }
                         }
-                        use pm_shell::region_pick::Picked;
-                        let answers = pm_shell::region_pick::pick(&editor, &tokens);
-                        // What the area held is frozen when it is chosen, with
-                        // its picture: playback during markup changes neither.
-                        let mut moment = None;
-                        while let Ok(answer) = answers.recv().await {
-                            match answer {
-                                Picked::Chosen { rect, whole } => {
-                                    moment = editor_handle
-                                        .update(cx, |_, window, cx| {
-                                            this.update(cx, |v, cx| {
-                                                v.region_moment(rect, whole, window, cx)
+                        #[cfg(target_os = "macos")]
+                        {
+                            use pm_shell::region_pick::Picked;
+                            let answers = pm_shell::region_pick::pick(&editor, &tokens);
+                            // What the area held is frozen when it is chosen, with
+                            // its picture: playback during markup changes neither.
+                            let mut moment = None;
+                            while let Ok(answer) = answers.recv().await {
+                                match answer {
+                                    Picked::Chosen { rect, whole } => {
+                                        moment = editor_handle
+                                            .update(cx, |_, window, cx| {
+                                                this.update(cx, |v, cx| {
+                                                    v.region_moment(rect, whole, window, cx)
+                                                })
+                                                .ok()
                                             })
                                             .ok()
-                                        })
-                                        .ok()
-                                        .flatten();
+                                            .flatten();
+                                    }
+                                    Picked::Attached(selection) => {
+                                        let _ = this.update(cx, |v, cx| {
+                                            let now = v.session.as_ref().map(|s| s.project.clone())
+                                                .zip(v.published.as_ref().map(|p| p.snapshot.doc_id));
+                                            if let Some(moment) = moment.take()
+                                                && document.is_some()
+                                                && now == document
+                                            {
+                                                v.attach_region(moment, selection, project, thread, cx)
+                                            }
+                                        });
+                                        break;
+                                    }
+                                    Picked::Failed(message) => {
+                                        let _ = this.update(cx, |v, cx| v.region_failed(&message, cx));
+                                        break;
+                                    }
+                                    Picked::Cancelled => break,
                                 }
-                                Picked::Attached(selection) => {
-                                    let _ = this.update(cx, |v, cx| {
-                                        let now = v.session.as_ref().map(|s| s.project.clone())
-                                            .zip(v.published.as_ref().map(|p| p.snapshot.doc_id));
-                                        if let Some(moment) = moment.take()
-                                            && document.is_some()
-                                            && now == document
-                                        {
-                                            v.attach_region(moment, selection, project, thread, cx)
-                                        }
-                                    });
-                                    break;
-                                }
-                                Picked::Failed(message) => {
-                                    let _ = this.update(cx, |v, cx| v.region_failed(&message, cx));
-                                    break;
-                                }
-                                Picked::Cancelled => break,
                             }
+                        }
+                        #[cfg(windows)]
+                        let picked = {
+                            use windows::Win32::UI::WindowsAndMessaging::{
+                                SW_HIDE, SW_SHOW, ShowWindow,
+                            };
+                            // The popover gives way to the crosshair, as the
+                            // Mac's orderOut; it comes back after.
+                            if let Some(popover) = &popover {
+                                unsafe { let _ = ShowWindow(popover.0, SW_HIDE); }
+                            }
+                            let picked =
+                                pm_shell::region_pick::pick(&editor).recv().await.ok().flatten();
+                            if let Some(popover) = &popover {
+                                unsafe { let _ = ShowWindow(popover.0, SW_SHOW); }
+                            }
+                            picked
+                        };
+                        #[cfg(windows)]
+                        if let Some(rect) = picked {
+                            let _ = editor_handle.update(cx, |_, window, cx| {
+                                let _ = this.update(cx, |v, cx| {
+                                    let now = v.session.as_ref().map(|s| s.project.clone())
+                                        .zip(v.published.as_ref().map(|p| p.snapshot.doc_id));
+                                    if document.is_some() && now == document {
+                                        v.attach_region(rect, project, thread, window, cx)
+                                    }
+                                });
+                            });
                         }
                         // The editor update flushes its deferred capture before
                         // the popover is ordered back in.

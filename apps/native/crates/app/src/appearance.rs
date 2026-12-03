@@ -34,7 +34,7 @@ thread_local! {
 
 /// Applies the profile's appearance if it changed. Called at launch and on
 /// every state change; a development override (`--appearance`) wins.
-pub fn follow(state: &StateSnapshot) {
+pub fn follow(state: &StateSnapshot, cx: &mut gpui::App) {
     if std::env::var_os("PM_NATIVE_APPEARANCE").is_some() {
         return;
     }
@@ -42,19 +42,25 @@ pub fn follow(state: &StateSnapshot) {
     if APPLIED.with(|a| a.replace(Some(mode))) == Some(mode) {
         return;
     }
-    apply_later(mode);
+    apply_later(mode, cx);
 }
 
-/// Sets the app's appearance on the main run loop's next turn: windows tell
-/// GPUI of their new appearance as they change, and GPUI can only take that
-/// while no app code is running (as with the Mac's own switch).
+/// Sets the app's appearance: every editor window re-tokens to the new
+/// scheme and repaints, as the Mac's NSAppearance switch recolours it.
 #[cfg(windows)]
-pub fn apply_later(_mode: Mode) {
-    pm_shell::pending("appearance apply");
+pub fn apply_later(mode: Mode, cx: &mut gpui::App) {
+    let scheme = match mode {
+        Mode::System => None,
+        Mode::Light => Some(pm_design::Scheme::Light),
+        Mode::Dark => Some(pm_design::Scheme::Dark),
+    };
+    // Deferred, as the Mac's performBlock: a command handler runs inside its
+    // window's update, when re-entering the window fails "window not found".
+    cx.defer(move |cx| pm_shell::apply_appearance(scheme, cx));
 }
 /// See the Windows variant's doc.
 #[cfg(target_os = "macos")]
-pub fn apply_later(mode: Mode) {
+pub fn apply_later(mode: Mode, _cx: &mut gpui::App) {
     use objc2_foundation::NSRunLoop;
     let block = block2::RcBlock::new(move || apply_now(mode));
     let run_loop = NSRunLoop::mainRunLoop();

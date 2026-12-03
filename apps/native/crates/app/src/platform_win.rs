@@ -580,10 +580,45 @@ pub fn has_pasteboard_content() -> bool {
 pub fn has_pasteboard_content_per_frame() -> bool {
     has_pasteboard_content()
 }
-/// Figma's clipboard payload (a URL plus optional rendered PNG).
+/// Figma's clipboard payload (its HTML, with the `(figma)` marker the Mac
+/// checks, plus an optional rendered PNG). On Windows the HTML arrives in
+/// the registered `HTML Format` (CF_HTML) and the bitmap in `PNG`.
 pub fn pasteboard_figma() -> Option<(String, Option<Vec<u8>>)> {
-    pm_shell::pending("pasteboard_figma");
-    None
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    unsafe {
+        let html_format = RegisterClipboardFormatW(windows::core::w!("HTML Format"));
+        let png_format = RegisterClipboardFormatW(windows::core::w!("PNG"));
+        if html_format == 0 {
+            return None;
+        }
+        OpenClipboard(None).ok()?;
+        let result = (|| {
+            let bytes = |format: u32| -> Option<Vec<u8>> {
+                let handle = GetClipboardData(format).ok()?;
+                let global = HGLOBAL(handle.0);
+                let size = GlobalSize(global);
+                let locked = GlobalLock(global) as *const u8;
+                if locked.is_null() || size == 0 {
+                    return None;
+                }
+                let data = std::slice::from_raw_parts(locked, size).to_vec();
+                let _ = GlobalUnlock(global);
+                Some(data)
+            };
+            let html = String::from_utf8_lossy(&bytes(html_format)?).into_owned();
+            if !html.contains("(figma)") {
+                return None;
+            }
+            let png = (png_format != 0).then(|| bytes(png_format)).flatten();
+            Some((html, png))
+        })();
+        let _ = CloseClipboard();
+        result
+    }
 }
 
 /// Explorer drags can land without modifier flags; read the live key state.

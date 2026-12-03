@@ -1709,7 +1709,8 @@ impl Controller {
         })
         .detach();
         // The profile's Appearance and Download Updates Automatically, from launch on.
-        crate::appearance::follow(&kernel.state());
+        crate::appearance::follow(&kernel.state(), cx);
+        #[cfg(target_os = "macos")]
         crate::updates::follow(&kernel.state(), cx);
         let events = kernel.subscribe();
         let (tx, rx) = async_channel::unbounded();
@@ -1766,7 +1767,8 @@ impl Controller {
                                 KernelEvent::StateChanged { change, .. } => {
                                     if !matches!(change, pm_kernel::state::StateChange::Ui { .. }) {
                                         force_panels = true;
-                                        crate::appearance::follow(&v.kernel.state());
+                                        crate::appearance::follow(&v.kernel.state(), cx);
+                                        #[cfg(target_os = "macos")]
                                         crate::updates::follow(&v.kernel.state(), cx);
                                     }
                                 }
