@@ -123,11 +123,13 @@ pub use native::agent_chooser::Spec as ChooserSpec;
 pub use host_model::Spec as ChooserSpec;
 #[cfg(windows)]
 pub use win::{
-    agent_menu_windows, apply_tabs_mode, bring_forward, canvas_text::CanvasTextInput,
+    ScreenPixels, agent_menu_windows, any_host, apply_tabs_mode, bring_forward,
+    canvas_text::CanvasTextInput,
     capture_agent_picker, end_sheets,
     check_palette_typing, check_view3d, editor_window_tabbing, flush_typing,
     front_window_id, history_titles, live_window_ids, native_color, popover_frame,
     quit_blocker_window, region_pick, request_close, resize_from_top,
+    screen_pixels,
     send_menu_command, set_extension_menus, set_quit_hook, set_viewer_preference,
     show_in_tab_group, system_accent, viewer_preference, viewer_slot,
     viewer_window, window_backdrop, window_shown,

@@ -125,10 +125,31 @@ pub enum Control {
     },
     /// The system switch (`Checkbox` surfaces read it as "true"/"false").
     Switch { id: String, on: Flag, enabled: bool },
-    /// A colour swatch; the Windows colour panel is pending, so it draws
-    /// only — `changed_colour` stays `None` until the panel exists.
+    /// A colour swatch; clicking opens the spec's `colour_well` picker (the
+    /// app's GPUI panel) as a popover at the pointer, and each change writes
+    /// `value` so `changed_colour` sees it.
     Swatch { id: String, value: TextCell },
 }
+
+/// A swatch click's ask of the app-provided picker (`Spec::colour_well`):
+/// `live` gets each `#RRGGBB` while the picker's value moves (NSColorWell's
+/// live colour), `closed` runs once when the picker ends so the overlay
+/// drops the popover.
+pub struct WellRequest {
+    /// The swatch's seeded colour; `None` leaves the picker's default.
+    pub initial: Option<u32>,
+    /// The popover's anchor: the pointer's window point.
+    pub at: Point<Pixels>,
+    /// The sheet's theme, handed through for the picker.
+    pub tokens: Tokens,
+    /// Called with `#RRGGBB` on every picker change (the final one included).
+    pub live: Rc<dyn Fn(String)>,
+    /// Runs once when the picker finishes or the sheet ends.
+    pub closed: Rc<dyn Fn(&mut App)>,
+}
+/// The app-side picker factory `sheets_win` installs on a `Spec` (the
+/// `Picker` view lives in the app crate).
+pub type WellPick = dyn Fn(&WellRequest, &mut Window, &mut App) -> AnyView;
 
 /// One content item down the sheet's text column.
 #[derive(Clone)]
@@ -178,6 +199,9 @@ pub struct Spec {
     pub footer_message: Rc<RefCell<(String, u32)>>,
     /// Field ids → their note handles, for `OpenSheet::describe`.
     pub notes: BTreeMap<String, Note>,
+    /// The app-provided colour-well picker factory; a swatch click asks it
+    /// for a popover view (`sheets_win` fills it in `present`).
+    pub colour_well: Option<Rc<WellPick>>,
 }
 impl Default for Spec {
     fn default() -> Self {
@@ -199,6 +223,7 @@ impl Default for Spec {
             first: None,
             footer_message: Rc::new(RefCell::new((String::new(), 0))),
             notes: BTreeMap::new(),
+            colour_well: None,
         }
     }
 }
@@ -223,6 +248,8 @@ pub struct Open {
     pub notice: Cell<bool>,
     pub fields: RefCell<BTreeMap<String, Entity<TextField>>>,
     subs: RefCell<Vec<Subscription>>,
+    /// An open colour-well popover: the app view and its anchor point.
+    pub swatch_pop: RefCell<Option<(AnyView, Point<Pixels>)>>,
     pub opened: Instant,
     pub scroll: Cell<f32>,
 }
@@ -238,6 +265,7 @@ impl Open {
             notice: Cell::new(false),
             fields: RefCell::new(BTreeMap::new()),
             subs: RefCell::new(Vec::new()),
+            swatch_pop: RefCell::new(None),
             opened: Instant::now(),
             scroll: Cell::new(0.),
         }
@@ -270,14 +298,6 @@ impl Open {
             self.send(&id);
         }
     }
-    /// The default button's id, for a field's commit.
-    fn default_id(&self) -> Option<String> {
-        self.spec
-            .buttons
-            .iter()
-            .find(|b| b.default && b.enabled.get())
-            .map(|b| b.id.clone())
-    }
 }
 
 impl crate::win::host::Host {
@@ -293,7 +313,7 @@ impl crate::win::host::Host {
     }
     /// The overlay is host state, not an entity: paint it without waiting
     /// for a `cx.notify` nobody sends.
-    fn repaint(&self) {
+    pub(crate) fn repaint(&self) {
         use windows::Win32::Graphics::Gdi::InvalidateRect;
         unsafe { let _ = InvalidateRect(Some(self.window.0), None, false); }
     }
@@ -313,7 +333,10 @@ pub fn key(host: &std::cell::RefCell<crate::win::host::Host>, event: &KeyDownEve
         return false;
     };
     let key = event.keystroke.key.as_str();
+    // While a colour-well popover is up the picker owns Escape (it finishes
+    // or cancels); reaching the sheet here would end the sheet itself.
     let fired = match key {
+        "escape" if open.swatch_pop.borrow().is_some() => false,
         "escape" => {
             open.cancel();
             true
@@ -590,14 +613,37 @@ pub fn overlay(
         .flex_col()
         .children(column);
 
-    Some(
-        div()
-            .absolute()
-            .inset_0()
-            .child(scrim)
-            .child(card_el)
-            .into_any_element(),
-    )
+    let mut root = div()
+        .absolute()
+        .inset_0()
+        .child(scrim)
+        .child(card_el);
+    // An open colour-well popover floats over the card at its anchor
+    // (`deferred` + `anchored`, as the effects panel's picker does).
+    if let Some((view, at)) = open.swatch_pop.borrow().as_ref() {
+        let at = *at;
+        root = root.child(
+            deferred(
+                // Below the swatch by default; the default SwitchAnchor fit
+                // flips it above when there's no room and still clamps to
+                // the window edges.
+                anchored()
+                    .position(point(at.x, at.y + px(8.)))
+                    .child(
+                        div()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .child(view.clone()),
+                    ),
+            )
+            .priority(3),
+        );
+    }
+    Some(root.into_any_element())
 }
 
 fn finish_card(card: Stateful<Div>, _d: &Dims, _rows: usize) -> gpui::AnyElement {
@@ -641,15 +687,15 @@ fn field_for(
                         open.send(&format!("changed:{event_id}"));
                     }
                 }
-                // A field's commit is its `control:` action on the Mac; the
-                // default button's keyEquivalent wins there, so send the
-                // default id when the sheet has one.
+                // A field's commit is its `control:` action on the Mac: the
+                // control's own id, even when the commit was a click away.
+                // Return reaches the default button through `key`'s
+                // `open.apply`, not here.
                 TextEvent::Committed(_) => {
                     let host = host.borrow();
                     let mut open = host.sheet.borrow_mut();
                     if let Some(open) = open.as_mut() {
-                        let id = open.default_id().unwrap_or_else(|| event_id.clone());
-                        open.send(&id);
+                        open.send(&event_id);
                     }
                 }
                 TextEvent::Key("escape") => {
@@ -827,14 +873,64 @@ fn row_element(
             }
             Control::Swatch { id, value } => {
                 let rgbv = parse_hex(&value.borrow()).unwrap_or(0);
-                let _ = id;
+                let has_picker = open.spec.colour_well.is_some();
+                let (id, value) = (id.clone(), value.clone());
+                let tokens = t.clone();
                 trailing.push(
                     div()
+                        .id(SharedString::from(format!("sheet-swatch-{id}")))
                         .w(px(2. * d.field))
                         .h(px(d.field + d.gap / 2.))
                         .rounded(px(t.radius.sm))
                         .bg(rgb(rgbv))
                         .shadow(crate::kit::shadows(t, pm_design::Elevation::Raised))
+                        .when(has_picker, |d| d.cursor_pointer())
+                        .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
+                            let Some(host) = &this.host else { return };
+                            let host = host.clone();
+                            // `live` writes the well's value cell (the sheet
+                            // reads it in `changed_colour`) and repaints the
+                            // swatch; `closed` drops the popover when the
+                            // picker finishes.
+                            let live = {
+                                let value = value.clone();
+                                let host = host.clone();
+                                Rc::new(move |hex: String| {
+                                    *value.borrow_mut() = hex;
+                                    host.borrow().repaint();
+                                }) as Rc<dyn Fn(String)>
+                            };
+                            let closed = {
+                                let weak = cx.entity().downgrade();
+                                let host = host.clone();
+                                Rc::new(move |cx: &mut App| {
+                                    if let Some(open) =
+                                        host.borrow().sheet.borrow().as_ref()
+                                    {
+                                        open.swatch_pop.borrow_mut().take();
+                                    }
+                                    let _ = weak.update(cx, |_, cx| cx.notify());
+                                }) as Rc<dyn Fn(&mut App)>
+                            };
+                            let pick = {
+                                let host = host.borrow();
+                                let slot = host.sheet.borrow();
+                                slot.as_ref().and_then(|o| o.spec.colour_well.clone())
+                            };
+                            let Some(pick) = pick else { return };
+                            let request = WellRequest {
+                                initial: parse_hex(&value.borrow()),
+                                at: e.position(),
+                                tokens: tokens.clone(),
+                                live,
+                                closed,
+                            };
+                            let view = pick(&request, w, cx);
+                            if let Some(open) = host.borrow().sheet.borrow().as_ref() {
+                                *open.swatch_pop.borrow_mut() = Some((view, e.position()));
+                            }
+                            cx.notify();
+                        }))
                         .into_any_element(),
                 );
             }

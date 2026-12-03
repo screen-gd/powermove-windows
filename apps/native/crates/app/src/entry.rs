@@ -127,6 +127,38 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
             }
             continue;
         }
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/keychain" {
+            crate::cloud::review_keychain();
+            continue;
+        }
+        // `review/colour` opens the floating picker (choose), `review/sampler`
+        // the fullscreen loupe; each prints its channel result on stderr.
+        // `review/fonts` lists the DirectWrite families the picker would show.
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/colour" {
+            cx.spawn(async move |_| {
+                let pick = crate::colour_panel::choose(None, None).recv().await;
+                eprintln!("review: colour choose: {pick:?}");
+            })
+            .detach();
+            continue;
+        }
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/sampler" {
+            cx.spawn(async move |_| {
+                let pick = crate::colour_panel::sample().recv().await;
+                eprintln!("review: sampler pick: {pick:?}");
+            })
+            .detach();
+            continue;
+        }
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/fonts" {
+            let families = crate::colour_panel::font_families();
+            eprintln!("review: fonts: {} families; first: {:?}", families.len(), families.iter().take(8).collect::<Vec<_>>());
+            continue;
+        }
         #[cfg(debug_assertions)]
         if let Some(rest) = raw.strip_prefix("powermove://review/skim/") {
             let editors = cx.default_global::<Entries>().editors.clone();

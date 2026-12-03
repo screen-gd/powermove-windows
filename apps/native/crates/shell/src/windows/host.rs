@@ -171,6 +171,8 @@ pub struct Host {
     pub menu_state: RefCell<Option<MenuState>>,
     /// The Alt/F10 menubar row is showing.
     pub menubar_open: Cell<bool>,
+    /// The profile this window presents (`set_model_picker_profile`).
+    pub model_picker_profile: RefCell<Option<std::path::PathBuf>>,
     /// `set_receiving_drops` level (gpui_windows always accepts drops;
     /// tracked so callers read back what they asked).
     pub receiving_drops: usize,
@@ -247,6 +249,7 @@ impl Host {
             palette_recents: RefCell::new(Vec::new()),
             menu_state: RefCell::new(None),
             menubar_open: Cell::new(false),
+            model_picker_profile: RefCell::new(None),
             overlay: Rc::new(RefCell::new(super::overlay::Overlay::default())),
             vector_points: Cell::new(false),
             shape_variant: RefCell::new(String::new()),
@@ -787,8 +790,12 @@ impl Host {
         pending("agent chooser");
         false
     }
-    /// The model picker reads the profile's provider state.
-    pub fn set_model_picker_profile(&mut self, _profile: &std::path::Path) {}
+    /// The model picker reads the profile's provider state. Recording the
+    /// profile also gives module-level stores (`viewer_preference`) a home.
+    pub fn set_model_picker_profile(&mut self, profile: &std::path::Path) {
+        super::note_profile(profile);
+        *self.model_picker_profile.borrow_mut() = Some(profile.to_owned());
+    }
     /// The composer button's status (idle, working, done...).
     pub fn set_agent_status(&mut self, status: crate::host_model::AgentStatus) {
         *self.agent_status.borrow_mut() = status;

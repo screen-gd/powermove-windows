@@ -174,6 +174,22 @@ pub enum Request {
         choices: Vec<Choice>,
         dismiss: Option<String>,
     },
+    /// A caller-built card window (the colour panel, the screen sampler):
+    /// `make` builds the root view; `on_close` fires once when the window
+    /// ends unused (dismiss or deactivation, never after the view ended it
+    /// itself — duplicate sends against a `bounded(1)` channel are no-ops).
+    View {
+        /// Anchor `[x, y, w, h]` in content points; `None` centres the card
+        /// over the owner (`fullscreen` covers the owner's display instead).
+        anchor: Option<[f32; 4]>,
+        size: (f32, f32),
+        fullscreen: bool,
+        /// Close when another window activates (menus, the sampler); panels
+        /// pass `false` to float like NSColorPanel.
+        close_on_deactivate: bool,
+        make: std::rc::Rc<dyn Fn(&mut Window, &mut App, GuestSlot) -> gpui::AnyView>,
+        on_close: Option<std::rc::Rc<dyn Fn(&mut App)>>,
+    },
     /// Close whatever is open (`dismiss_transients`).
     Dismiss,
 }
@@ -202,6 +218,16 @@ fn close_all(cx: &mut App) {
             // Through the entity so dismiss/completion/pick side-effects run.
             let _ = open.entity.update(cx, |this, cx| this.close_effects(cx));
             let _ = open.window.update(cx, |_, window, _| window.remove_window());
+        }
+    });
+    GUESTS.with(|list| {
+        for guest in list.borrow_mut().drain(..) {
+            let _ = guest.entity.update(cx, |this, cx| {
+                if let Some(f) = this.on_close.take() {
+                    f(cx);
+                }
+            });
+            let _ = guest.window.update(cx, |_, window, _| window.remove_window());
         }
     });
 }
@@ -384,6 +410,7 @@ pub fn menubar(state: Option<&crate::host_model::MenuState>) -> Vec<(&'static st
     const STATEFUL: [&str; 4] = ["Edit", "Composition", "Playback", "View"];
     let entry = |spec: &crate::menu::Item, stateful: bool| {
         let mut e = MenuEntry::item(&spec.label, &spec.command);
+        e.args = spec.args.clone();
         if !spec.chord.is_empty() {
             e.shortcut = Some(spec.chord.clone());
         }
@@ -395,8 +422,13 @@ pub fn menubar(state: Option<&crate::host_model::MenuState>) -> Vec<(&'static st
                 e.checked = true;
             }
         }
+        // `check_view3d`'s latest answers mark the 3D-view toggles.
+        if spec.command == "studio.view" {
+            e.checked = crate::win::view3d_checked(&spec.args);
+        }
         e
     };
+    let history = crate::win::history_titles_get();
     let submenu = |items: &[crate::menu::Item], stateful: bool| -> Vec<MenuEntry> {
         items
             .iter()
@@ -434,6 +466,21 @@ pub fn menubar(state: Option<&crate::host_model::MenuState>) -> Vec<(&'static st
                 }
                 let mut e = entry(&spec, stateful);
                 match spec.command.as_str() {
+                    // The Edit menu's first rows name the front project's
+                    // history ("Undo New Solid"; the plain verb, dimmed, when
+                    // there is none) — AppKit's `history_title`.
+                    "contextUndo" | "contextRedo" => {
+                        let index = (spec.command == "contextRedo") as usize;
+                        let workspace = state
+                            .map(|s| s.workspace_history[index])
+                            .unwrap_or_default();
+                        e.label = crate::win::history_item_title(
+                            index,
+                            workspace,
+                            history[index].as_deref(),
+                        );
+                        e.enabled = history[index].is_some() || workspace;
+                    }
                     "workspaces" => e.children = workspace_entries(state),
                     "timelineTools" => e.children = submenu(&menu::timeline_tools(), stateful),
                     "tools" => e.children = submenu(&menu::tools(), stateful),
@@ -522,6 +569,8 @@ struct MenuRow {
     /// Present when the row keeps the menu open (its section expands).
     stays: bool,
     command: String,
+    /// Structured command arguments (`studio.view`'s `[group, value]`).
+    args: Vec<serde_json::Value>,
 }
 
 fn menu_rows(items: &[MenuEntry]) -> Vec<MenuRow> {
@@ -541,6 +590,7 @@ fn menu_rows(items: &[MenuEntry]) -> Vec<MenuRow> {
             children: entry.children.clone(),
             stays: !entry.children.is_empty(),
             command: entry.command.clone(),
+            args: entry.args.clone(),
         });
     }
     rows
@@ -726,10 +776,17 @@ impl Popup {
     /// Send a picked command and close; `stays` rows stay open instead.
     fn choose(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.body, Body::Menu(_)) {
-            let (enabled, has_children, command) = self
+            let (enabled, has_children, command, args) = self
                 .menu_list()
                 .get(index)
-                .map(|r| (r.enabled, !r.children.is_empty(), r.command.clone()))
+                .map(|r| {
+                    (
+                        r.enabled,
+                        !r.children.is_empty(),
+                        r.command.clone(),
+                        r.args.clone(),
+                    )
+                })
                 .unwrap_or_default();
             if !enabled {
                 return;
@@ -752,7 +809,7 @@ impl Popup {
                 close_all(cx);
                 return;
             }
-            self.host.borrow().send_command(&command, Vec::new());
+            self.host.borrow().send_command(&command, args);
             self.dismiss = None;
             close_all(cx);
             return;
@@ -1799,6 +1856,27 @@ fn open(
             });
             return;
         }
+        Request::View {
+            anchor,
+            size,
+            fullscreen,
+            close_on_deactivate,
+            make,
+            on_close,
+        } => {
+            open_guest(
+                host,
+                owner,
+                anchor,
+                size,
+                fullscreen,
+                close_on_deactivate,
+                make,
+                on_close,
+                cx,
+            );
+            return;
+        }
         Request::Dismiss => {
             cx.defer(|cx| close_all(cx));
             return;
@@ -1824,6 +1902,7 @@ fn open(
                         children: r.children.clone(),
                         stays: r.stays,
                         command: r.command.clone(),
+                        args: r.args.clone(),
                     })
                     .collect(),
             ),
@@ -1921,6 +2000,14 @@ fn open(
     });
 }
 
+/// Queue a pop-up request from app code (the colour panel, the screen
+/// sampler): the editor's render pass drains it. Repaints so a request
+/// posted outside event handling still reaches the drain promptly.
+pub fn request(host: &Rc<RefCell<Host>>, request: Request) {
+    host.borrow_mut().popup_requests.borrow_mut().push(request);
+    host.borrow().repaint();
+}
+
 /// `Host`'s queued asks: the editor drains them during render so window
 /// creation stays on the UI pass.
 pub fn drain(
@@ -1932,4 +2019,157 @@ pub fn drain(
     for request in requests {
         open(host, request, window, cx);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Guest cards (Request::View): a caller-built root in a pop-up window.
+// ---------------------------------------------------------------------------
+
+/// The slot `Request::View::make` fills with its window's handle so the
+/// guest's own view can close it (the colour panel's Finish).
+pub type GuestSlot = Rc<RefCell<Option<AnyWindowHandle>>>;
+
+struct OpenGuest {
+    window: AnyWindowHandle,
+    entity: WeakEntity<Guest>,
+}
+thread_local! {
+    static GUESTS: RefCell<Vec<OpenGuest>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The root of a `Request::View` window: hosts the caller's `AnyView`,
+/// focuses it, and ends the card on Escape or (when asked) deactivation.
+pub struct Guest {
+    view: AnyView,
+    on_close: Option<Rc<dyn Fn(&mut App)>>,
+    close_on_deactivate: bool,
+    activated: bool,
+    watching: bool,
+    focus: FocusHandle,
+}
+impl Guest {
+    /// Run `on_close` once and take the window down.
+    fn end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(f) = self.on_close.take() {
+            f(cx);
+        }
+        window.remove_window();
+    }
+}
+impl Render for Guest {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.watching {
+            self.watching = true;
+            if self.close_on_deactivate {
+                cx.observe_window_activation(window, |this, window, cx| {
+                    // As `Popup`: only a window that held focus and lost it
+                    // counts as dismissed (activation can lag the first draw).
+                    if window.is_window_active() {
+                        this.activated = true;
+                    } else if this.activated {
+                        this.end(window, cx);
+                    }
+                })
+                .detach();
+            }
+            window.focus(&self.focus, cx);
+            // A close that does not come through `end` (the window's own
+            // close button, Escape on the guest's HWND) still resolves.
+            let entity = cx.entity();
+            window.on_window_should_close(cx, move |_, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    if let Some(f) = this.on_close.take() {
+                        f(cx);
+                    }
+                });
+                true
+            });
+        }
+        div()
+            .id("popup.guest")
+            .track_focus(&self.focus)
+            .size_full()
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.end(window, cx);
+                }
+            }))
+            .child(self.view.clone())
+    }
+}
+
+/// Opens a `Request::View` card: centred over the owner without an anchor,
+/// covering the owner's display when `fullscreen` (the screen sampler).
+#[allow(clippy::too_many_arguments)]
+fn open_guest(
+    host: &Rc<RefCell<Host>>,
+    owner: &Window,
+    anchor: Option<[f32; 4]>,
+    size: (f32, f32),
+    fullscreen: bool,
+    close_on_deactivate: bool,
+    make: Rc<dyn Fn(&mut Window, &mut App, GuestSlot) -> AnyView>,
+    on_close: Option<Rc<dyn Fn(&mut App)>>,
+    cx: &mut Context<crate::view::Editor>,
+) {
+    let _ = host;
+    let viewport = owner.viewport_size();
+    let viewport = (f32::from(viewport.width), f32::from(viewport.height));
+    let (x, y) = if fullscreen {
+        (0., 0.)
+    } else {
+        anchored(anchor, size, viewport, Surface::Picker)
+    };
+    let origin = owner.bounds().origin;
+    let mut bounds = Bounds {
+        origin: point(origin.x + px(x), origin.y + px(y)),
+        size: gpui::size(px(size.0), px(size.1)),
+    };
+    if fullscreen && let Some(display) = owner.display(cx) {
+        bounds = display.bounds();
+    }
+    let parent = Some(owner.window_handle());
+    let slot: GuestSlot = Rc::new(RefCell::new(None));
+    cx.defer_in(owner, move |_, _window, cx| {
+        let bounds = bounds;
+        let handle = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                focus: true,
+                show: true,
+                windows_window_background: WindowsWindowBackground::Blurred,
+                window_decorations: Some(WindowDecorations::Client),
+                parent,
+                ..Default::default()
+            },
+            move |window, cx| {
+                *slot.borrow_mut() = Some(window.window_handle());
+                let view = make(window, cx, slot.clone());
+                cx.new(|cx| Guest {
+                    view,
+                    on_close,
+                    close_on_deactivate,
+                    activated: false,
+                    watching: false,
+                    focus: cx.focus_handle(),
+                })
+            },
+        );
+        let Ok(handle) = handle else {
+            crate::win::host::pending("guest window");
+            return;
+        };
+        let any: AnyWindowHandle = handle.into();
+        if let Some(entity) = any.downcast::<Guest>().and_then(|h| h.entity(&*cx).ok()) {
+            GUESTS.with(|list| {
+                list.borrow_mut().push(OpenGuest {
+                    window: any,
+                    entity: entity.downgrade(),
+                })
+            });
+        }
+    });
 }

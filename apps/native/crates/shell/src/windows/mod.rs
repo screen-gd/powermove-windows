@@ -1047,9 +1047,44 @@ pub fn popover_frame(_w: &gpui::Window, _t: &pm_design::Tokens) {
 pub fn flush_typing() {
     crate::typing::drop_expired();
 }
-/// Activate a menu item by its command name; pending.
-pub fn send_menu_command(_name: &str) {
-    host::pending("menu command");
+/// Activate a menu item by its command name: `name` is `command` or
+/// `command/arg/…` (review URLs pass string arguments through the path).
+/// Routed like `active_send`: the frontmost editor window, else any host.
+pub fn send_menu_command(name: &str) {
+    let mut parts = name.split('/');
+    let command = parts.next().unwrap_or_default();
+    let args: Vec<serde_json::Value> = parts.map(serde_json::Value::from).collect();
+    if command == crate::menu::QUIT_COMMAND {
+        run_quit_hook();
+        return;
+    }
+    let Some(host) = command_host() else {
+        return;
+    };
+    host.borrow().send_command(command, args);
+}
+/// The host a windowless ask (menu commands, the screen sampler) should
+/// live on: the foreground editor's host, else the first.
+pub fn any_host() -> Option<Rc<std::cell::RefCell<host::Host>>> {
+    command_host()
+}
+/// The window menu commands should go to: the foreground editor's host
+/// (walking owner chains, so a palette or sheet counts as its editor),
+/// else the first host when nothing of ours is frontmost.
+fn command_host() -> Option<Rc<std::cell::RefCell<host::Host>>> {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor, GetForegroundWindow};
+    let mut hwnd = unsafe { GetForegroundWindow() };
+    while !hwnd.0.is_null() {
+        if let Some(host) = host::for_hwnd(hwnd) {
+            return Some(host);
+        }
+        let owner = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
+        if owner.0.is_null() || owner == hwnd {
+            break;
+        }
+        hwnd = owner;
+    }
+    host::all().into_iter().next()
 }
 /// Lay a window's backdrop material; pending.
 pub fn window_backdrop(_w: &gpui::Window, _t: &pm_design::Tokens) {
@@ -1138,21 +1173,124 @@ pub fn system_accent(_scheme: pm_design::Scheme) -> Option<u32> {
     unsafe { DwmGetColorizationColor(&mut color, &mut opaque) }.ok()?;
     Some(color & 0x00FF_FFFF)
 }
-/// A persisted viewer toggle (View-menu checkmark); defaults until stored.
-pub fn viewer_preference(_key: &str, default: bool) -> bool {
-    default
+// ---------------------------------------------------------------------------
+// Viewer preferences (NSUserDefaults' role): booleans by key, kept in
+// `viewer-preferences.json` in the process's profile. `note_profile` records
+// the profile the first `Host::set_model_picker_profile` reports.
+// ---------------------------------------------------------------------------
+static PROFILE_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static VIEWER_PREFS: std::sync::Mutex<Option<std::collections::BTreeMap<String, bool>>> =
+    std::sync::Mutex::new(None);
+/// The profile folder the app presented (`Host::set_model_picker_profile`).
+pub(crate) fn note_profile(profile: &std::path::Path) {
+    let mut slot = PROFILE_DIR.lock().unwrap();
+    if slot.as_deref() != Some(profile) {
+        *slot = Some(profile.to_owned());
+        *VIEWER_PREFS.lock().unwrap() = None;
+    }
 }
-/// Persist a viewer toggle; pending.
-pub fn set_viewer_preference(_key: &str, _value: bool) {
-    host::pending("viewer preference");
+fn prefs_path() -> Option<PathBuf> {
+    PROFILE_DIR
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|p| p.join("viewer-preferences.json"))
+}
+fn prefs() -> std::sync::MutexGuard<'static, Option<std::collections::BTreeMap<String, bool>>> {
+    let mut prefs = VIEWER_PREFS.lock().unwrap();
+    if prefs.is_none()
+        && let Some(path) = prefs_path()
+    {
+        *prefs = Some(
+            std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default(),
+        );
+    }
+    prefs
+}
+/// A persisted viewer toggle (View-menu checkmark); `default` until stored.
+pub fn viewer_preference(key: &str, default: bool) -> bool {
+    prefs()
+        .as_ref()
+        .and_then(|m| m.get(key).copied())
+        .unwrap_or(default)
+}
+/// Persist a viewer toggle (its menu checkmark's backing store).
+pub fn set_viewer_preference(key: &str, value: bool) {
+    let mut prefs = prefs();
+    let Some(path) = prefs_path() else {
+        return;
+    };
+    let map = prefs.get_or_insert_with(Default::default);
+    map.insert(key.to_owned(), value);
+    drop(prefs);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&*VIEWER_PREFS.lock().unwrap()) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
 }
 /// Tag a window for the editor's tab group; pending.
 pub fn editor_window_tabbing(_window: &host::NativeWindow) {}
-/// Refresh a menu section's checkmarks; pending.
-pub fn check_view3d(_on: &dyn Fn(&str, &str) -> bool) {}
-/// Retitle the Undo/Redo items; pending.
-pub fn history_titles(_undo: Option<&str>, _redo: Option<&str>) {}
-/// Check whether a palette field is mid-edit; pending.
+thread_local! {
+    /// `history_titles`' latest Undo/Redo names, applied when the menubar's
+    /// Edit rows are built (`popup::menubar`, as `history_title` does on the
+    /// Mac's live NSMenu).
+    static HISTORY_TITLES: std::cell::RefCell<[Option<String>; 2]> =
+        const { std::cell::RefCell::new([None, None]) };
+    /// `check_view3d`'s answers, by the item's `[group, value]` args.
+    static VIEW3D_CHECKS: std::cell::RefCell<std::collections::BTreeMap<(String, String), bool>> =
+        std::cell::RefCell::new(std::collections::BTreeMap::new());
+}
+/// Retitle the Undo/Redo items: stores the names; the menubar applies them
+/// when its Edit rows are next built (menus rebuild on each open here).
+pub fn history_titles(undo: Option<&str>, redo: Option<&str>) {
+    HISTORY_TITLES
+        .with(|h| *h.borrow_mut() = [undo.map(str::to_owned), redo.map(str::to_owned)]);
+}
+/// The stored Undo/Redo names for the menubar builder.
+pub(crate) fn history_titles_get() -> [Option<String>; 2] {
+    HISTORY_TITLES.with(|h| h.borrow().clone())
+}
+/// The row's title, as `history_item_title` on the Mac: "Undo Move Panel"
+/// while the shell owns panel moves, else "Undo {history label}" or the
+/// plain verb.
+pub(crate) fn history_item_title(index: usize, workspace: bool, project: Option<&str>) -> String {
+    let verb = ["Undo", "Redo"][index];
+    if workspace {
+        format!("{verb} Move Panel")
+    } else {
+        project.map_or_else(|| verb.to_owned(), |label| format!("{verb} {label}"))
+    }
+}
+/// Refresh the View ▸ 3D checkmarks: evaluates `on(group, value)` for every
+/// 3D-view item and stores the answers for the menubar's next build.
+pub fn check_view3d(on: &dyn Fn(&str, &str) -> bool) {
+    let mut checks = std::collections::BTreeMap::new();
+    for item in crate::menu::view3d() {
+        if let [serde_json::Value::String(group), serde_json::Value::String(value)] =
+            item.args.as_slice()
+        {
+            checks.insert((group.clone(), value.clone()), on(group, value));
+        }
+    }
+    VIEW3D_CHECKS.with(|c| *c.borrow_mut() = checks);
+}
+/// Whether `check_view3d` last marked `args` (`[group, value]`) on.
+pub(crate) fn view3d_checked(args: &[serde_json::Value]) -> bool {
+    let [serde_json::Value::String(group), serde_json::Value::String(value)] = args else {
+        return false;
+    };
+    VIEW3D_CHECKS.with(|c| c.borrow().get(&(group.clone(), value.clone())).copied().unwrap_or_default())
+}
+/// Check whether a palette field is mid-edit; pending (a Mac perf probe:
+/// it builds a hidden window and types through a palette).
 pub fn check_palette_typing() {
     host::pending("palette typing");
 }
@@ -1286,12 +1424,21 @@ fn bitmap_to_png(
     height: i32,
     path: &std::path::Path,
 ) -> anyhow::Result<()> {
-    use anyhow::Context as _;
     for px in bgra.chunks_exact_mut(4) {
         px.swap(0, 2); // BGRA -> RGBA
         px[3] = 255;
     }
-    image::RgbaImage::from_raw(width as u32, height as u32, bgra)
+    rgba_to_png(bgra, width, height, path)
+}
+/// Writes top-down RGBA to `path` as PNG.
+fn rgba_to_png(
+    rgba: Vec<u8>,
+    width: i32,
+    height: i32,
+    path: &std::path::Path,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    image::RgbaImage::from_raw(width as u32, height as u32, rgba)
         .context("capture buffer size mismatch")?
         .save(path)?;
     Ok(())
@@ -1304,6 +1451,26 @@ pub(crate) fn capture_screen_region(
     hwnd: windows::Win32::Foundation::HWND,
     path: &std::path::Path,
 ) -> anyhow::Result<()> {
+    let shot = screen_pixels(hwnd)?;
+    rgba_to_png(shot.rgba, shot.width, shot.height, path)
+}
+
+/// A screen grab across `hwnd`'s rect: top-down RGBA pixels plus the rect's
+/// screen origin, so a caller can map client/screen points into the buffer.
+/// The colour sampler reads this; `capture_screen_region` writes it as PNG.
+#[derive(Clone)]
+pub struct ScreenPixels {
+    /// Top-down RGBA, `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+    pub width: i32,
+    pub height: i32,
+    /// The captured rect's screen-space origin (device pixels).
+    pub origin: (i32, i32),
+}
+/// The screen grab behind `screen_pixels`/`capture_screen_region`.
+pub fn screen_pixels(
+    hwnd: windows::Win32::Foundation::HWND,
+) -> anyhow::Result<ScreenPixels> {
     use anyhow::Context as _;
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
@@ -1360,7 +1527,15 @@ pub(crate) fn capture_screen_region(
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(mem_dc);
         ReleaseDC(None, screen_dc);
-        bitmap_to_png(bgra, width, height, path)?;
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2); // BGRA -> RGBA
+            px[3] = 255;
+        }
+        Ok(ScreenPixels {
+            rgba: bgra,
+            width,
+            height,
+            origin: (rect.left, rect.top),
+        })
     }
-    Ok(())
 }

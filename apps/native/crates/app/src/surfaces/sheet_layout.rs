@@ -860,6 +860,9 @@ pub mod native {
         pub editors: BTreeMap<String, Field>,
         pub buttons: BTreeMap<String, Button>,
         pub controls: BTreeMap<String, Control>,
+        /// The colour wells' control ids, in `controls`; `OpenSheet` seeds
+        /// their values for `changed_colour`.
+        pub wells: Vec<String>,
         pub layout: SheetLayout,
         /// The overlay's drawn description (`pm_shell::sheet`).
         pub spec: pm_shell::sheet::Spec,
@@ -887,6 +890,7 @@ pub mod native {
                 editors: BTreeMap::new(),
                 buttons: BTreeMap::new(),
                 controls: BTreeMap::new(),
+                wells: Vec::new(),
                 layout,
                 spec: pm_shell::sheet::Spec {
                     dims,

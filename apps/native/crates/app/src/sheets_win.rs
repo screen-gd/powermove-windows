@@ -26,6 +26,9 @@ pub struct OpenSheet {
     pub sheet: Sheet,
     /// The overlay's id stream (the AppKit `control:` target's contract).
     pub actions: async_channel::Receiver<String>,
+    /// The colour wells' presented values; `changed_colour` fires once the
+    /// live value differs (the AppKit `colourChanged:` contract).
+    seeded: BTreeMap<String, String>,
 }
 impl OpenSheet {
     pub fn present(
@@ -34,9 +37,20 @@ impl OpenSheet {
         first: Option<&str>,
     ) -> Self {
         sheet.window = *owner;
+        let seeded: BTreeMap<String, String> = sheet
+            .wells
+            .iter()
+            .filter_map(|id| {
+                sheet
+                    .controls
+                    .get(id)
+                    .map(|c| (id.clone(), c.value.borrow().clone()))
+            })
+            .collect();
         let (tx, actions) = async_channel::unbounded();
         let mut spec = std::mem::take(&mut sheet.spec);
         spec.first = first.map(str::to_owned);
+        spec.colour_well = Some(crate::colour_panel::well_picker());
         if let Some(host) = pm_shell::host_for_native(owner) {
             host.borrow().sheet_open(spec, tx);
         } else {
@@ -50,9 +64,14 @@ impl OpenSheet {
                     let _ = tx.try_send("cancel".into());
                     rx
                 },
+                seeded,
             };
         }
-        Self { sheet, actions }
+        Self {
+            sheet,
+            actions,
+            seeded,
+        }
     }
     /// Sends the sheet's Return and Escape actions from its text editor.
     pub fn use_sheet_keys(&self) {
@@ -109,10 +128,17 @@ impl OpenSheet {
             button.enabled.set(enabled);
         }
     }
-    /// The well's colour only once it changed; the Windows colour panel is
-    /// pending, so a well never reports a change yet.
-    pub fn changed_colour(&self, _id: &str) -> Option<String> {
-        None
+    /// The well's colour only once it changed (`colourChanged:`): the picker's
+    /// live callback writes the value cell continuously, so this reports the
+    /// live value while it differs from the seeded one.
+    pub fn changed_colour(&self, id: &str) -> Option<String> {
+        let control = self.sheet.controls.get(id)?;
+        let value = control.value.borrow().clone();
+        if self.seeded.get(id) != Some(&value) {
+            Some(value)
+        } else {
+            None
+        }
     }
     /// `endSheet`: takes the overlay down.
     pub fn close(&self) {
@@ -205,6 +231,7 @@ pub fn from_surface(surface: &Surface, tokens: &Tokens) -> SheetParts {
             }
             NativePiece::ColourWell => {
                 let v = text_cell(value);
+                sheet.wells.push(field.id.clone());
                 sheet.controls.insert(
                     field.id.clone(),
                     Control {
@@ -480,6 +507,7 @@ pub fn new_project_sheet(
         attach_note(spec, Note::new(error, tokens.colors.danger), tokens.typography.label);
     }
     let background = text_cell(&form.background);
+    sheet.wells.push("background".into());
     sheet.controls.insert(
         "background".into(),
         Control {
