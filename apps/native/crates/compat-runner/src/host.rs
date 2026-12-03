@@ -3666,13 +3666,17 @@ mod tests {
             folder_presence(&root.path().join("no-volume/extensions/x")),
             Presence::Unreachable
         );
-        use std::os::unix::fs::PermissionsExt;
-        let locked = root.path().join("locked");
-        fs::create_dir_all(&locked).unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let presence = folder_presence(&locked.join("x"));
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(presence, Presence::Unreachable);
+        // A folder that cannot be listed: Unix permission bits.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = root.path().join("locked");
+            fs::create_dir_all(&locked).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let presence = folder_presence(&locked.join("x"));
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(presence, Presence::Unreachable);
+        }
     }
     #[test]
     fn discovered_typescript_and_svelte_extensions_contribute_and_edit_the_live_project() {
