@@ -230,6 +230,9 @@ pub struct Host {
     pub presented_gpu: RefCell<Option<gpui::WindowsSharedFrame>>,
     /// The toolbar's export pill (a `set_export_progress`), if one runs.
     pub export_activity: RefCell<Option<ExportActivity>>,
+    pub ext_toolbar_items: RefCell<Vec<crate::host_model::ExtensionToolbarItem>>,
+    pub ext_toolbar_mods: RefCell<Vec<crate::host_model::ExtensionToolbarMod>>,
+    pub ext_add_items: RefCell<Vec<crate::host_model::ExtensionAddMenuItem>>,
     /// The toolbar's task pill (a `set_task`), if one runs.
     pub task: RefCell<Option<TaskStatus>>,
     /// The agent button's status (a `set_agent_status`).
@@ -338,6 +341,9 @@ impl Host {
             presented_frame: RefCell::new(None),
             presented_gpu: RefCell::new(None),
             export_activity: RefCell::new(None),
+            ext_toolbar_items: RefCell::new(Vec::new()),
+            ext_toolbar_mods: RefCell::new(Vec::new()),
+            ext_add_items: RefCell::new(Vec::new()),
             task: RefCell::new(None),
             agent_status: RefCell::new(crate::host_model::AgentStatus::default()),
             agent_undo_version: Cell::new(0),
@@ -1589,17 +1595,18 @@ impl Host {
     pub fn set_export_progress(&mut self, activity: Option<ExportActivity>) {
         *self.export_activity.borrow_mut() = activity;
     }
-    /// Extension toolbar items; pending.
-    pub fn set_extension_toolbar(&mut self, _items: &[crate::host_model::ExtensionToolbarItem]) {
-        pending("extension toolbar");
+    /// Extension toolbar items, read by the chrome band (`toolbar::chrome`).
+    pub fn set_extension_toolbar(&mut self, items: &[crate::host_model::ExtensionToolbarItem]) {
+        *self.ext_toolbar_items.borrow_mut() = items.to_vec();
     }
-    /// Extension toolbar modifications; pending.
-    pub fn set_extension_toolbar_mods(&mut self, _mods: &[crate::host_model::ExtensionToolbarMod]) {
-        pending("extension toolbar mods");
+    /// Extension toolbar modifications (`hidden`/badge/label patches the
+    /// chrome applies where a Mac item id maps onto a Windows piece).
+    pub fn set_extension_toolbar_mods(&mut self, mods: &[crate::host_model::ExtensionToolbarMod]) {
+        *self.ext_toolbar_mods.borrow_mut() = mods.to_vec();
     }
-    /// Extension add-menu entries; pending.
-    pub fn set_extension_add_items(&mut self, _entries: &[crate::host_model::ExtensionAddMenuItem]) {
-        pending("extension add items");
+    /// Extension add-menu entries, appended to the + button's menu.
+    pub fn set_extension_add_items(&mut self, entries: &[crate::host_model::ExtensionAddMenuItem]) {
+        *self.ext_add_items.borrow_mut() = entries.to_vec();
     }
     /// Frames the agent's effect preview advanced; none.
     pub fn agent_effect_frames(&self) -> u64 {

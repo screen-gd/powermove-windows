@@ -31,7 +31,7 @@ impl Channel {
             queue: VecDeque::new(),
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn base(&self) -> String {
         format!("pmcompat://host/{}/", self.token)
     }
@@ -121,7 +121,7 @@ impl Channel {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) fn csp(nonce: &str, trust: &Trust) -> String {
     // Rendering assets retain the manifest's network permission. JS fetch and
     // WebSocket live in V8 and are permission-enforced by the kernel; this page
@@ -135,7 +135,7 @@ pub(crate) fn csp(nonce: &str, trust: &Trust) -> String {
         "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline' data: blob:{remote}; img-src data: blob:{remote}; font-src pmcompat: data: blob:{remote}; connect-src pmcompat: data: blob:; media-src data: blob:{remote}; object-src 'none'; worker-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
     )
 }
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 static DEFAULT_NATIVE_CSS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     crate::native_style::stylesheet(
         &pm_design::Tokens::new(pm_design::Scheme::Light, Default::default()),
@@ -143,7 +143,7 @@ static DEFAULT_NATIVE_CSS: std::sync::LazyLock<String> = std::sync::LazyLock::ne
     )
 });
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) fn page(
     base: &str,
     nonce: &str,
