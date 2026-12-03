@@ -3045,7 +3045,7 @@ mod tests {
             scene.insert_primitive(Quad {
                 bounds,
                 content_mask: full_mask(),
-                background: solid_background(hsla(0.05, 0.8, 0.45, 1.0)),
+                background: solid_background(hsla(0.05, 0.8, 0.45, 1.0)).into(),
                 border_style: BorderStyle::Dashed,
                 border_dashed_length: dash_length,
                 border_dashed_gap: dash_gap,
@@ -3182,7 +3182,7 @@ mod tests {
             order: 0,
             bounds: scaled(10.0, 10.0, 30.0, 30.0),
             content_mask: full_mask(),
-            background: solid_background(green),
+            background: solid_background(green).into(),
             ..Default::default()
         });
         scene.insert_primitive(MonochromeSprite {
@@ -3210,7 +3210,7 @@ mod tests {
             order: 0,
             bounds: scaled(60.0, 70.0, 30.0, 30.0),
             content_mask: full_mask(),
-            background: solid_background(blue),
+            background: solid_background(blue).into(),
             ..Default::default()
         });
         scene.finish();
@@ -3271,7 +3271,7 @@ mod tests {
         ordinary.insert_primitive(Quad {
             bounds,
             content_mask: full_mask(),
-            background: solid_background(white()),
+            background: solid_background(white()).into(),
             ..Default::default()
         });
         ordinary.finish();
