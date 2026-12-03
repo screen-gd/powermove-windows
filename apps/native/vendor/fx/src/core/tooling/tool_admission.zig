@@ -1,3 +1,4 @@
+// Powermove notice: Windows libfx terminal tools run in the host.
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
@@ -813,11 +814,13 @@ fn isShellInputCall(input: Input, arena: Allocator, call: ToolCall) !bool {
     return chars.len > 0;
 }
 
+/// Reads the state of a terminal owned by the standalone ACP runtime.
 fn shellInputReceiver(
     input: Input,
     arena: Allocator,
     call: ToolCall,
 ) !?permission_auto_classifier.ShellInputReceiver {
+    if (@import("../hosts/target.zig").windows_libfx) return null;
     var context = input.terminal_review_context orelse return null;
     context.alloc = arena;
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);

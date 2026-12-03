@@ -6,6 +6,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -150,6 +151,7 @@ fn a_whole_record_that_is_not_valid_refuses_the_folder() {
 /// The child for the uncertain-write test: a file-size limit makes the next
 /// append's write stop part-way (a partial write_all), the limit is lifted,
 /// and the same append is tried again.
+#[cfg(unix)]
 fn uncertain_child(dir: PathBuf) {
     let folder = SessionFolder::open(&dir).expect("open");
     folder.append(1, 1, &events(1, 1, "a")).unwrap();
@@ -186,6 +188,7 @@ fn uncertain_child(dir: PathBuf) {
 }
 
 #[test]
+#[cfg(unix)]
 fn an_uncertain_write_stops_the_folder_and_the_reopen_is_valid() {
     if let Ok(dir) = std::env::var(CHILD) {
         if dir.ends_with("-uncertain") {
@@ -286,6 +289,7 @@ fn concurrent_and_interrupted_writers_never_publish_a_torn_image() {
 /// The folder holds the conversation: the folder is owner-only and every
 /// file it writes is too, including a folder an older build left open.
 #[test]
+#[cfg(unix)]
 fn the_session_folder_and_its_files_are_owner_only() {
     use std::os::unix::fs::PermissionsExt;
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;

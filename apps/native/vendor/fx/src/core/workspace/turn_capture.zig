@@ -54,6 +54,7 @@
 //! capture ends within a git spawn rather than at its deadline. A capture
 //! begun after the cancel is recorded as cancelled without running, so a
 //! cancelled turn's end capture is too.
+// Powermove notice: the Windows libfx host does not run workspace capture.
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
@@ -72,7 +73,7 @@ const Session = session_adapter.Session;
 /// Whether this build can capture: it needs processes for git and threads
 /// for the indexer, which the libfx WebAssembly builds do not have. Hosts
 /// leave the start hook unset and skip the end capture when it is false.
-pub const supported = !builtin.single_threaded and switch (builtin.target.os.tag) {
+pub const supported = !@import("../hosts/target.zig").windows_libfx and !builtin.single_threaded and switch (builtin.target.os.tag) {
     .wasi, .freestanding => false,
     else => true,
 };

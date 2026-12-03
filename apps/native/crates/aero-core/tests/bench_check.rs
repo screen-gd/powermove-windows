@@ -7,6 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
 const ROWS: [&str; 8] = [
     "harness_start",
     "session_open",
@@ -65,7 +67,7 @@ fn run(dir: &Path, baseline: &Path, args: &[&Path], idle: bool) -> i32 {
         format!(r#"{{"journal_sha256":"{JOURNAL}","journal_restore_create_ms":{{"p50":5.0}}}}"#),
     )
     .unwrap();
-    let mut command = Command::new("python3");
+    let mut command = Command::new(PYTHON);
     command
         .arg(checker())
         .env("AERO_BENCH_BASELINE", baseline)
@@ -73,7 +75,7 @@ fn run(dir: &Path, baseline: &Path, args: &[&Path], idle: bool) -> i32 {
     if idle {
         command.arg("--idle");
     }
-    let output = command.args(args).output().expect("run python3");
+    let output = command.args(args).output().expect("run the Python checker");
     output.status.code().unwrap_or(-1)
 }
 
@@ -132,11 +134,11 @@ fn the_checker_never_passes_without_data_and_its_verdict_ignores_run_order() {
     );
 
     // The checker's own cases.
-    let status = Command::new("python3")
+    let status = Command::new(PYTHON)
         .arg(checker())
         .arg("--self-test")
         .status()
-        .expect("run python3");
+        .expect("run the Python checker");
     assert!(status.success(), "the checker's self-test failed");
     let _ = std::fs::remove_dir_all(&dir);
 }

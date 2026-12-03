@@ -1,3 +1,4 @@
+// Powermove notice: use the Windows I/O backend for file attributes and paths.
 const std = @import("std");
 const builtin = @import("builtin");
 const darwin_process_spawn = @import("darwin_process_spawn.zig");
@@ -520,7 +521,7 @@ pub fn absolutePath(value: ?[]const u8) ?[]const u8 {
 /// The environment array libc holds now, valid only until the process next
 /// changes its environment.
 fn liveLibcEnviron() ?RawEnviron {
-    if (comptime !builtin.link_libc) return null;
+    if (comptime !builtin.link_libc or builtin.os.tag == .windows) return null;
     return @ptrCast(std.c.environ);
 }
 
@@ -562,7 +563,10 @@ pub fn cloneEnvironMap(
         return std.process.Environ.createMap(.{ .block = block }, alloc);
     }
     if (global_raw_environ) |raw| return mapFromRaw(alloc, raw);
-    if (global_libc_environ) return mapFromRaw(alloc, liveLibcEnviron() orelse return error.EnvironmentUnavailable);
+    if (global_libc_environ) {
+        if (builtin.os.tag == .windows) return std.process.Environ.createMap(.{ .block = .global }, alloc);
+        return mapFromRaw(alloc, liveLibcEnviron() orelse return error.EnvironmentUnavailable);
+    }
     if (comptime builtin.is_test) return std.process.Environ.createMap(std.testing.environ, alloc);
     return error.EnvironmentUnavailable;
 }
@@ -689,7 +693,7 @@ pub fn writeFileAtomic(alloc: std.mem.Allocator, path: []const u8, text: []const
     e2eFailIfDurableMutationAttempted();
     const maybe_existing_permissions = existingFilePermissions(path);
     if (maybe_existing_permissions) |existing_permissions| {
-        if (existing_permissions.toMode() & 0o222 == 0) return error.AccessDenied;
+        if (permissionIsReadOnly(existing_permissions)) return error.AccessDenied;
     }
     const permissions = maybe_existing_permissions orelse .default_file;
     const temp_path = try alloc.print("{s}.tmp.{d}", .{ path, nanoTimestamp() });
@@ -709,8 +713,28 @@ pub fn writeFileAtomic(alloc: std.mem.Allocator, path: []const u8, text: []const
     cleanup_temp = false;
 }
 
-const private_dir_permissions = std.Io.File.Permissions.fromMode(0o700);
-const private_file_permissions = std.Io.File.Permissions.fromMode(0o600);
+// Windows entries inherit the container's ACL. Operations that require
+// verifying exact owner-only permissions still fail closed on Windows.
+pub const private_dir_permissions = if (builtin.os.tag == .windows)
+    std.Io.File.Permissions.default_dir
+else
+    std.Io.File.Permissions.fromMode(0o700);
+pub const private_file_permissions = if (builtin.os.tag == .windows)
+    std.Io.File.Permissions.default_file
+else
+    std.Io.File.Permissions.fromMode(0o600);
+
+/// Checks the file's read-only attribute or its POSIX write bits.
+fn permissionIsReadOnly(permissions: std.Io.File.Permissions) bool {
+    if (builtin.os.tag == .windows) return permissions.toAttributes().READONLY;
+    return permissions.toMode() & 0o222 == 0;
+}
+
+/// Verifies an exact private mode, which Windows file attributes cannot prove.
+pub fn hasPrivateMode(permissions: std.Io.File.Permissions, mode: std.posix.mode_t) bool {
+    if (builtin.os.tag == .windows) return false;
+    return permissions.toMode() & 0o777 == mode;
+}
 
 pub const VerifiedDir = struct {
     dir: std.Io.Dir,
@@ -777,13 +801,13 @@ fn validateRelativeLeaf(name: []const u8) !void {
 fn verifyPrivateRegularFile(file: std.Io.File) !void {
     const stat = try file.stat(getIo());
     if (stat.kind != .file or stat.nlink != 1) return error.DurablePathUnsafe;
-    if (stat.permissions.toMode() & 0o777 != 0o600) return error.PrivateStatePermissionsUnsupported;
+    if (!hasPrivateMode(stat.permissions, 0o600)) return error.PrivateStatePermissionsUnsupported;
 }
 
 fn verifyPrivateDirectory(dir: std.Io.Dir) !void {
     const stat = try dir.stat(getIo());
     if (stat.kind != .directory) return error.DurablePathUnsafe;
-    if (stat.permissions.toMode() & 0o777 != 0o700) return error.PrivateStatePermissionsUnsupported;
+    if (!hasPrivateMode(stat.permissions, 0o700)) return error.PrivateStatePermissionsUnsupported;
 }
 
 /// The handle must come from an `openDir` that requested iteration. Linux returns an
@@ -887,7 +911,7 @@ fn validateReplaceTarget(dir: std.Io.Dir, name: []const u8) !void {
         else => return err,
     };
     if (stat.kind != .file or stat.nlink != 1) return error.DurablePathUnsafe;
-    if (stat.permissions.toMode() & 0o222 == 0) return error.AccessDenied;
+    if (permissionIsReadOnly(stat.permissions)) return error.AccessDenied;
 }
 
 fn cleanupVerifiedTemp(dir: std.Io.Dir, name: []const u8) void {
@@ -957,7 +981,7 @@ pub fn durableReplaceVerifiedWithOps(
         return error.DurableReplacePostRenameFailed;
     };
     if (final_stat.kind != .file or final_stat.nlink != 1 or
-        final_stat.permissions.toMode() & 0o777 != 0o600)
+        !hasPrivateMode(final_stat.permissions, 0o600))
     {
         return error.DurableReplacePostRenameFailed;
     }
@@ -1149,7 +1173,7 @@ pub fn copyFileAtomic(alloc: std.mem.Allocator, source_path: []const u8, dest_pa
     const stat = try source.stat(zio);
     if (stat.kind != .file) return error.NotRegularFile;
     if (existingFilePermissions(dest_path)) |existing_permissions| {
-        if (existing_permissions.toMode() & 0o222 == 0) return error.AccessDenied;
+        if (permissionIsReadOnly(existing_permissions)) return error.AccessDenied;
     }
 
     const temp_path = try alloc.print("{s}.tmp.{d}", .{ dest_path, nanoTimestamp() });
@@ -1291,6 +1315,7 @@ pub fn makeDirRecursive(path: []const u8) !void {
 }
 
 pub fn realpathAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (builtin.os.tag == .windows) return dirRealpathAlloc(alloc, .cwd(), path);
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path_z = std.mem.printSentinel(&buf, "{s}", .{path}, 0) catch return error.NameTooLong;
     var result_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -1346,8 +1371,16 @@ pub fn openedFilePathAlloc(alloc: std.mem.Allocator, file: std.Io.File) ![]u8 {
     return path;
 }
 
+/// Resolves a path relative to an open directory, or the directory itself.
 pub fn dirRealpathAlloc(alloc: std.mem.Allocator, dir: std.Io.Dir, sub_path: []const u8) ![]u8 {
-    if (comptime builtin.target.os.tag == .macos or builtin.target.os.tag == .ios) {
+    if (comptime builtin.os.tag == .windows) {
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const len = if (sub_path.len == 0)
+            try dir.realPath(getIo(), &buf)
+        else
+            try dir.realPathFile(getIo(), sub_path, &buf);
+        return alloc.dupe(u8, buf[0..len]);
+    } else if (comptime builtin.target.os.tag == .macos or builtin.target.os.tag == .ios) {
         const dir_path = handlePathAlloc(alloc, dir.handle) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.FileNotFound,

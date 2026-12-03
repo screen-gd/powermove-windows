@@ -21,6 +21,7 @@ const upstream_version = "0.0.18";
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
+    const windows = target.result.os.tag == .windows;
 
     const options = b.addOptions();
     options.addOption([]const u8, "git_commit", upstream_commit);
@@ -49,7 +50,9 @@ pub fn build(b: *std.Build) void {
             // Apple's arm64 ABI wants frame pointers, and crash reports and
             // profilers of the app walk them through the core.
             .omit_frame_pointer = false,
-            .unwind_tables = .none,
+            // The Windows CRT walks these frames when longjmp returns a panic
+            // to the host call's guard.
+            .unwind_tables = if (windows) .sync else .none,
             .error_tracing = false,
             .strip = false,
             // The archive goes into Rust's link: position-independent code,
@@ -60,10 +63,13 @@ pub fn build(b: *std.Build) void {
     });
     lib.bundle_compiler_rt = false;
     lib.bundle_ubsan_rt = false;
+    if (windows) {
+        lib.root_module.addCSourceFile(.{ .file = b.path("src/capi_guard_windows.c") });
+    }
     lib.root_module.addImport("build_options", options_module);
     addSessionManager(b, lib.root_module, target);
     const install_lib = b.addInstallArtifact(lib, .{});
-    b.step("capi", "Build the libfx core static library (libfx_core.a)").dependOn(&install_lib.step);
+    b.step("capi", "Build the libfx core static library").dependOn(&install_lib.step);
 
     // The deterministic fake model server, test support only.
     const fake = b.addExecutable(.{
