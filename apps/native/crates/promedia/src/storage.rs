@@ -67,6 +67,9 @@ pub(crate) fn no_links(path: &Path) -> io::Result<()> {
             return Err(invalid("parent traversal"));
         }
         prefix.push(part);
+        if cfg!(windows) && matches!(part, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
         match fs::symlink_metadata(&prefix) {
             Ok(m) if m.file_type().is_symlink() => return Err(invalid("symlink storage path")),
             Ok(_) => {}
@@ -75,6 +78,38 @@ pub(crate) fn no_links(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+/// `File::open(dir).sync_all()` makes a directory's entries durable on
+/// Unix; on Windows a directory handle needs backup semantics and write
+/// access to flush.
+pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?
+            .sync_all()
+    }
+}
+
+/// `File::open(file).sync_all()` flushes a file on Unix; on Windows the
+/// flush needs a handle opened for writing.
+pub(crate) fn sync_file(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        OpenOptions::new().write(true).open(path)?.sync_all()
+    }
 }
 /// Refuse adopting a foreign nonempty directory. Dedicated roots are worker-owned;
 /// the host must hold its profile lock for their lifetime (no hostile concurrent IO).
@@ -100,7 +135,7 @@ pub(crate) fn owned_root(path: &Path, marker: &str) -> io::Result<PathBuf> {
             .open(marker_path)?;
         f.write_all(b"powermove-native-v1\n")?;
         f.sync_all()?;
-        File::open(path)?.sync_all()?;
+        sync_dir(path)?;
     }
     fs::canonicalize(path)
 }
@@ -122,9 +157,9 @@ pub(crate) fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::hard_link(&partial, path)?;
-    File::open(parent)?.sync_all()?;
+    sync_dir(parent)?;
     fs::remove_file(partial)?;
-    File::open(parent)?.sync_all()
+    sync_dir(parent)
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Usage {
@@ -275,9 +310,9 @@ impl Storage {
                     "archive verification failed; source retained",
                 ));
             }
-            File::open(&self.settings.archive)?.sync_all()?;
+            sync_dir(&self.settings.archive)?;
             fs::remove_file(&source)?;
-            File::open(source.parent().expect("managed parent"))?.sync_all()?;
+            sync_dir(source.parent().expect("managed parent"))?;
             return Ok(target);
         }
         Err(io::Error::other("archive namespace exhausted"))
