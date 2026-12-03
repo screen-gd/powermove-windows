@@ -47,11 +47,13 @@ impl MathMode {
 }
 
 /// Whether `device` accepts passthrough MSL (the Metal backend with
-/// `Features::PASSTHROUGH_SHADERS`).
+/// `Features::PASSTHROUGH_SHADERS`). Direct3D 12 reports the feature too but
+/// takes no MSL, so off macOS the answer is always no.
 pub fn supported(device: &wgpu::Device) -> bool {
-    device
-        .features()
-        .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+    cfg!(target_os = "macos")
+        && device
+            .features()
+            .contains(wgpu::Features::PASSTHROUGH_SHADERS)
 }
 
 /// A compiled stage: its module and the entry point name to use in the
