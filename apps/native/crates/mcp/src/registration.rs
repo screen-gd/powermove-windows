@@ -66,6 +66,7 @@ const SPECS: &[Spec] = &[
             "/Applications/Claude.app",
             "Applications/Claude.app",
             "Library/Application Support/Claude",
+            "AppData/Roaming/Claude",
         ],
         restart: "Quit and reopen Claude to use it.",
     },
@@ -447,6 +448,17 @@ fn key(format: Format) -> &'static str {
 }
 fn command_owned(value: &Value) -> bool {
     value.as_str().is_some_and(|s| {
+        #[cfg(windows)]
+        {
+            // Installed as `%LOCALAPPDATA%\Programs\Powermove\Powermove.exe`;
+            // tests and unpacked development copies use `powermove-native.exe`.
+            return regex::Regex::new(
+                r"(?i)(?:^|[\\/])Powermove(?: [^\\/]*)?[\\/]Powermove(?:-native)?\.exe$",
+            )
+            .unwrap()
+            .is_match(s);
+        }
+        #[cfg(not(windows))]
         regex::Regex::new(
             r"/Powermove(?: [^/]*)?\.app/Contents/MacOS/(?:Powermove|powermove-native)$",
         )
