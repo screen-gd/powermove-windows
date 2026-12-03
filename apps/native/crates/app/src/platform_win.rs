@@ -398,12 +398,32 @@ impl Busy {
     }
 }
 
-/// Open `url` in the default browser (`NSWorkspace.openURL`).
+/// Open `url` in the default browser. A development or lane build logs what
+/// it would have opened instead of opening the person's browser.
 pub fn open_url(url: &str) -> bool {
+    if !opens_urls(cfg!(debug_assertions), pm_compat_runner::store_install::lane_launch()) {
+        eprintln!("Powermove (development build) would open: {url}");
+        if let Some(log) = std::env::var_os("PM_FAKE_URL_LOG") {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+            {
+                let _ = writeln!(file, "{url}");
+            }
+        }
+        return true;
+    }
     std::process::Command::new("cmd")
         .args(["/c", "start", "", url])
         .spawn()
         .is_ok()
+}
+
+/// Only a release build that no lane launched opens URLs.
+pub(crate) fn opens_urls(debug: bool, lane: bool) -> bool {
+    !debug && !lane
 }
 
 /// Files an import panel returns.
