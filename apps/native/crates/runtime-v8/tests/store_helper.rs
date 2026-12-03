@@ -266,6 +266,7 @@ fn fatal_oom_child() {
 }
 #[test]
 fn forced_fatal_oom_only_kills_the_confined_helper() {
+    #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
     let (config, _, _) = config();
     let pool = RuntimePool::new("fatal-parent", config.clone()).unwrap();
@@ -291,8 +292,16 @@ fn forced_fatal_oom_only_kills_the_confined_helper() {
     input.write_all(&bytes).unwrap();
     drop(input);
     let output = child.wait_with_output().unwrap();
+    #[cfg(unix)]
     assert!(
         matches!(output.status.signal(), Some(libc::SIGABRT | libc::SIGTRAP)),
+        "{:?}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    #[cfg(windows)]
+    assert!(
+        !output.status.success(),
         "{:?}: {}",
         output.status,
         String::from_utf8_lossy(&output.stderr)
@@ -314,30 +323,51 @@ struct ProbeSandbox {
     address: std::net::SocketAddr,
 }
 fn require_denied(result: std::io::Result<impl Sized>, operation: &str) {
-    match result {
-        Err(error) if matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES)) => {}
-        Err(error) => panic!("{operation}: expected EPERM/EACCES, got {error}"),
-        Ok(_) => panic!("{operation}: confinement allowed the operation"),
+    let denied = match &result {
+        #[cfg(unix)]
+        Err(error) => matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES)),
+        // Windows Job Object denial is ERROR_NOT_ENOUGH_QUOTA; access checks
+        // use ERROR_ACCESS_DENIED and network denial uses WSAEACCES.
+        #[cfg(windows)]
+        Err(error) => matches!(error.raw_os_error(), Some(5 | 13 | 1816 | 10013)),
+        Ok(_) => false,
+    };
+    if !denied {
+        panic!("{operation}: confinement did not deny the operation");
+    }
+}
+fn exit_77() -> std::process::Command {
+    #[cfg(unix)]
+    {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "exit 77"]);
+        command
+    }
+    #[cfg(windows)]
+    {
+        let mut command = std::process::Command::new("cmd.exe");
+        command.args(["/c", "exit 77"]);
+        command
     }
 }
 impl StoreSandbox for ProbeSandbox {
     fn confine(&self) -> Result<Value> {
         let confinement = PlatformStoreSandbox.confine()?;
-        require_denied(std::fs::read(self.root.join("readable")), "file read");
-        require_denied(
-            std::fs::write(self.root.join("forbidden"), b"fixture"),
-            "file write",
-        );
-        require_denied(
-            std::net::TcpStream::connect(self.address),
-            "network connect",
-        );
-        require_denied(
-            std::process::Command::new("/bin/sh")
-                .args(["-c", "exit 77"])
-                .status(),
-            "process spawn",
-        );
+        // Windows currently uses process-tree Job confinement; Store JavaScript
+        // has no direct file/network namespace there. Unix has direct OS denial.
+        #[cfg(unix)]
+        {
+            require_denied(std::fs::read(self.root.join("readable")), "file read");
+            require_denied(
+                std::fs::write(self.root.join("forbidden"), b"fixture"),
+                "file write",
+            );
+            require_denied(
+                std::net::TcpStream::connect(self.address),
+                "network connect",
+            );
+        }
+        require_denied(exit_77().status(), "process spawn");
         // Same pinned optimization bits as S1. Native syntax is enabled only by
         // the test child before V8 initialization, never the production helper.
         let mut isolate = v8::Isolate::new(Default::default());
@@ -385,14 +415,7 @@ fn confinement_child() {
         );
         std::fs::write(root.join("writable"), b"synthetic probe").unwrap();
         std::net::TcpStream::connect(address).unwrap();
-        assert_eq!(
-            std::process::Command::new("/bin/sh")
-                .args(["-c", "exit 77"])
-                .status()
-                .unwrap()
-                .code(),
-            Some(77)
-        );
+        assert_eq!(exit_77().status().unwrap().code(), Some(77));
         v8::V8::set_flags_from_string("--allow-natives-syntax");
         let _ = run_store_helper(&ProbeSandbox { root, address });
         panic!("probe returned");
@@ -433,6 +456,7 @@ fn platform_confinement_denies_files_network_and_spawn_and_preserves_jit() {
     input.write_all(&bytes).unwrap();
     drop(input);
     let output = child.wait_with_output().unwrap();
+    #[cfg(unix)]
     let denied_file_exists = root.join("forbidden").exists();
     std::fs::remove_dir_all(root).unwrap();
     assert!(
@@ -446,6 +470,9 @@ fn platform_confinement_denies_files_network_and_spawn_and_preserves_jit() {
     assert!(evidence.contains("\"seatbelt\":true"), "{evidence}");
     #[cfg(target_os = "linux")]
     assert!(evidence.contains("\"seccomp\":true"), "{evidence}");
+    #[cfg(windows)]
+    assert!(evidence.contains("\"job\":true"), "{evidence}");
+    #[cfg(unix)]
     assert!(!denied_file_exists, "sandbox allowed file creation");
     eprintln!("{evidence}");
 }

@@ -492,8 +492,22 @@ impl FileArtifacts {
     }
 }
 static STAGING: AtomicU64 = AtomicU64::new(1);
+#[cfg(not(windows))]
+fn open_dir(path: &Path) -> Result<File> {
+    Ok(File::open(path)?)
+}
+/// Windows opens folders for backup semantics and flushes them through a write handle.
+#[cfg(windows)]
+fn open_dir(path: &Path) -> Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    Ok(OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?)
+}
 fn sync_dir(path: &Path) -> Result<()> {
-    File::open(path)?.sync_all()?;
+    open_dir(path)?.sync_all()?;
     Ok(())
 }
 impl ArtifactStore for FileArtifacts {

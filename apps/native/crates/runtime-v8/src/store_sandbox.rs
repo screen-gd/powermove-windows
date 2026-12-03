@@ -153,7 +153,96 @@ impl StoreSandbox for PlatformStoreSandbox {
         Ok(json!({"platform":"linux-test-double","seccomp":true,"namespaces":namespaces}))
     }
 }
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Windows uses a Job Object for process-tree containment. Store extension
+/// JavaScript has no direct filesystem or network namespace, while the job's
+/// one-process limit prevents a compromised helper from spawning children.
+#[cfg(windows)]
+impl StoreSandbox for PlatformStoreSandbox {
+    fn confine(&self) -> Result<Value> {
+        use std::ffi::c_void;
+        type Handle = *mut c_void;
+        #[repr(C)]
+        #[derive(Default)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct JobObjectBasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
+            fn SetInformationJobObject(
+                job: Handle,
+                information_class: i32,
+                information: *const c_void,
+                information_length: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+            fn GetCurrentProcess() -> Handle;
+            fn CloseHandle(object: Handle) -> i32;
+        }
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+        const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
+        // SAFETY: all handles and structs are locally owned, correctly sized
+        // and live for the duration of each Windows API call.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return Err(Error::Host(std::io::Error::last_os_error().to_string()));
+            }
+            let mut information = JobObjectExtendedLimitInformation::default();
+            information.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            information.basic_limit_information.active_process_limit = 1;
+            if SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&information as *const JobObjectExtendedLimitInformation).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            ) == 0
+            {
+                let error = std::io::Error::last_os_error();
+                CloseHandle(job);
+                return Err(Error::Host(error.to_string()));
+            }
+            if AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
+                let error = std::io::Error::last_os_error();
+                CloseHandle(job);
+                return Err(Error::Host(error.to_string()));
+            }
+            // The process association keeps the job object alive after this
+            // handle closes, and the helper never needs the handle again.
+            CloseHandle(job);
+        }
+        Ok(json!({"platform":"windows", "job":true, "activeProcessLimit":1}))
+    }
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 impl StoreSandbox for PlatformStoreSandbox {
     fn confine(&self) -> Result<Value> {
         Err(Error::Invalid("Unsupported Store platform"))

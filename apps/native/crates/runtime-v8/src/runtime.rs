@@ -141,7 +141,8 @@ impl Execution {
         let wall = self.started.elapsed().saturating_sub(self.blocked.total());
         match self
             .clock
-            .and_then(|(clock, start)| Some(clock.cpu()?.saturating_sub(start)))
+            .as_ref()
+            .and_then(|(clock, start)| Some(clock.cpu()?.saturating_sub(*start)))
         {
             Some(cpu) if wall < backstop => cpu.min(wall),
             _ => wall,
@@ -149,8 +150,12 @@ impl Execution {
     }
 }
 /// A thread's CPU time (user and system), readable from another thread.
-#[derive(Clone, Copy)]
-struct ThreadClock(#[cfg(target_os = "macos")] libc::mach_port_t);
+struct ThreadClock {
+    #[cfg(target_os = "macos")]
+    port: libc::mach_port_t,
+    #[cfg(windows)]
+    id: u32,
+}
 impl ThreadClock {
     /// The calling thread's clock.
     fn current() -> Option<Self> {
@@ -158,9 +163,18 @@ impl ThreadClock {
         {
             // SAFETY: the port of the calling thread, owned by its pthread.
             let port = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
-            (port != 0).then_some(Self(port))
+            (port != 0).then_some(Self { port })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetCurrentThreadId() -> u32;
+            }
+            let id = unsafe { GetCurrentThreadId() };
+            (id != 0).then_some(Self { id })
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         None
     }
     fn cpu(&self) -> Option<Duration> {
@@ -172,7 +186,7 @@ impl ThreadClock {
                 let mut info: libc::thread_basic_info = std::mem::zeroed();
                 let mut count = libc::THREAD_BASIC_INFO_COUNT;
                 let status = libc::thread_info(
-                    self.0,
+                    self.port,
                     libc::THREAD_BASIC_INFO as libc::thread_flavor_t,
                     (&raw mut info).cast(),
                     &mut count,
@@ -186,7 +200,54 @@ impl ThreadClock {
             };
             (status == libc::KERN_SUCCESS).then(|| time(info.user_time) + time(info.system_time))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            type Handle = *mut c_void;
+            #[repr(C)]
+            #[derive(Default)]
+            struct FileTime {
+                low: u32,
+                high: u32,
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn OpenThread(access: u32, inherit: i32, id: u32) -> Handle;
+                fn GetThreadTimes(
+                    thread: Handle,
+                    creation: *mut FileTime,
+                    exit: *mut FileTime,
+                    kernel: *mut FileTime,
+                    user: *mut FileTime,
+                ) -> i32;
+                fn CloseHandle(object: Handle) -> i32;
+            }
+            const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+            // SAFETY: the handle is either null or owned here and closed before
+            // returning; the FILETIME pointers are valid, exclusive writes.
+            unsafe {
+                let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, self.id);
+                if thread.is_null() {
+                    return None;
+                }
+                let (mut creation, mut exit, mut kernel, mut user) = (
+                    FileTime::default(),
+                    FileTime::default(),
+                    FileTime::default(),
+                    FileTime::default(),
+                );
+                let ok = GetThreadTimes(
+                    thread, &mut creation, &mut exit, &mut kernel, &mut user,
+                ) != 0;
+                CloseHandle(thread);
+                if !ok {
+                    return None;
+                }
+                let ticks = |time: FileTime| ((time.high as u64) << 32) | time.low as u64;
+                Some(Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         None
     }
 }
@@ -1290,7 +1351,10 @@ impl Guard {
             cancellation: cancellation.clone(),
             started: Instant::now(),
             blocked: vm.blocked(),
-            clock: ThreadClock::current().and_then(|clock| Some((clock, clock.cpu()?))),
+            clock: ThreadClock::current().and_then(|clock| {
+                let cpu = clock.cpu()?;
+                Some((clock, cpu))
+            }),
             noticed: false,
             next_prompt: config.watchdog.prompt,
         });

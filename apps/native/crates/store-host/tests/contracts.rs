@@ -1559,9 +1559,27 @@ impl StoreKernel for DiskKernel {
             return Err(Error::Conflict);
         }
         let staged = self.root.join("next");
-        fs::write(&staged, serde_json::to_vec(next).unwrap())?;
-        fs::File::open(&staged)?.sync_all()?;
+        // Flush through the write handle: Windows cannot flush a read-only file.
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&staged)?;
+        std::io::Write::write_all(&mut file, &serde_json::to_vec(next).unwrap())?;
+        file.sync_all()?;
+        drop(file);
         fs::rename(staged, self.root.join(format!("{}.json", id.as_str())))?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&self.root)?
+                .sync_all()?;
+        }
+        #[cfg(not(windows))]
         fs::File::open(&self.root)?.sync_all()?;
         Ok(())
     }
