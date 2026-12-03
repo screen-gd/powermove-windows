@@ -15,7 +15,11 @@ fn record(source: Value) -> Value {
 #[test]
 fn source_links_decode_without_dereferencing_offline_sources_and_keep_unknown_fields() {
     let t = tempfile::tempdir().unwrap();
-    let raw = record(json!({"sourcePath":"/synthetic/offline.mov"}));
+    #[cfg(unix)]
+    let offline = "/synthetic/offline.mov";
+    #[cfg(windows)]
+    let offline = t.path().join("offline.mov").to_string_lossy().into_owned();
+    let raw = record(json!({"sourcePath":offline}));
     let decoded = DiskMediaRecord::decode(raw.clone(), t.path()).unwrap();
     assert_eq!(decoded.raw, raw);
     assert!(decoded.owned_path.is_none());

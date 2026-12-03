@@ -289,6 +289,10 @@ fn copy_with_sync(source: &Path, target: &Path, full: bool) -> Result<FileEntry>
     };
     #[cfg(windows)]
     let mode = if fs::metadata(source)?.permissions().readonly() { 0o400 } else { 0o600 };
+    // Unix records and flushes the copied mode bits after the data write.
+    // Windows records only a synthetic mode, and the write handle was already
+    // flushed; a read-only reopen cannot feed FlushFileBuffers.
+    #[cfg(unix)]
     sync(&File::open(target)?)?;
     ensure!(
         hash(target)? == (expected.clone(), size),

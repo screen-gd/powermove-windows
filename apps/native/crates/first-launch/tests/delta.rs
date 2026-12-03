@@ -3,9 +3,11 @@
 mod support;
 use pm_first_launch::{
     Config, ConflictKind, DeltaPrepared, Event, Launch, Outcome, State, Step, default_paths, delta,
-    delta_if_changed, delta_media, delta_store, detect, onboarding_completed, report, run,
+    delta_if_changed, delta_media, detect, onboarding_completed, report, run,
     surfaces::migration::ReportKind,
 };
+#[cfg(unix)]
+use pm_first_launch::delta_store;
 use pm_kernel::{
     Kernel, KernelConfig, LibraryStore,
     locks::OpenDecision,
@@ -151,6 +153,7 @@ fn every_change_in_the_original_app_comes_in_unrenamed_and_the_source_stays() {
         "// updated synthetic extension\n"
     );
     assert!(shared.join("later/manifest.json").is_file());
+    #[cfg(unix)]
     assert!(
         fs::File::options()
             .write(true)
@@ -574,6 +577,7 @@ fn an_unchanged_source_costs_nothing_and_store_and_media_run_apart() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_running_original_app_waits_and_a_store_pass_writes_nothing() {
     let t = tempdir().unwrap();

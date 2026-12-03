@@ -117,9 +117,12 @@ fn real_linked_launch() {
     assert!(hydrated >= 3);
     drop(kernel);
     fn unseal(path: &std::path::Path) {
-        use std::os::unix::fs::PermissionsExt;
         if std::fs::symlink_metadata(path).unwrap().is_dir() {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
             for entry in std::fs::read_dir(path).unwrap() {
                 unseal(&entry.unwrap().path());
             }

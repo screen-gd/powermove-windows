@@ -143,6 +143,7 @@ fn concurrent_restore_retry_and_foreign_stage_are_refused() {
     assert!(!root.join("Other").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn restore_refuses_symlink_destinations() {
     let temp = tempfile::tempdir().unwrap();

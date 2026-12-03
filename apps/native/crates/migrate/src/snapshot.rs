@@ -214,7 +214,7 @@ impl Snapshot {
                 blob_bytes_before,
             };
             atomic_json(&target.join("snapshot.json"), &inv)?;
-            File::open(&target)?.sync_all()?;
+            crate::platform::open_dir(&target)?.sync_all()?;
             Ok(Self {
                 root: target.clone(),
                 inventory: inv,
@@ -652,10 +652,22 @@ fn copy_snapshot_file(
             .context("clone snapshot free-space floor required")?;
         let input = open_regular(source)?;
         ensure!(input.metadata()?.len() == size, "source length changed");
-        ensure!(
-            try_clone(source, destination)?,
-            "clone-only snapshot requires filesystem cloning"
-        );
+        let cloned = try_clone(source, destination)?;
+        #[cfg(target_os = "macos")]
+        ensure!(cloned, "clone-only snapshot requires filesystem cloning");
+        #[cfg(not(target_os = "macos"))]
+        if !cloned {
+            drop(input);
+            copy_verified_length(source, destination, size)?;
+            ensure!(
+                fs::metadata(destination)?.len() == size,
+                "clone length mismatch"
+            );
+            check_capacity_above(fs2::available_space(parent)?, floor, 0)
+                .context("clone snapshot free-space floor required")?;
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
         File::open(destination)?.sync_all()?;
         ensure!(
             fs::metadata(destination)?.len() == size,

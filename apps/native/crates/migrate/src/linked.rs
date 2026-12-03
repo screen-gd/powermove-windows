@@ -551,10 +551,7 @@ mod tests {
         let key = make_key("item", source.clone(), 17, "video/mp4", Some("v1"), None);
         // A sparse multi-GB input proves publication itself does not hash bytes.
         let sparse = base.join("sparse");
-        fs::File::create(&sparse)
-            .unwrap()
-            .set_len(50 * 1024 * 1024 * 1024)
-            .unwrap();
+        crate::platform::sparse_file(&sparse, 50 * 1024 * 1024 * 1024).unwrap();
         let activity = std::sync::Arc::new(crate::source_access::Activity::default());
         let _scope =
             crate::source_access::install(crate::source_access::Choice::Allow, activity.clone());
