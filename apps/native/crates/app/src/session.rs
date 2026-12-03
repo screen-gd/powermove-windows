@@ -1098,6 +1098,14 @@ impl Controller {
         {
             on.insert((*command).to_owned());
         }
+        // The View ▸ Viewer submenus' checks: the output and media modes.
+        on.insert(format!("viewer.output:{}", v.output_mode.name()));
+        if let Some(command) = crate::viewer2::media_mode_command(v.media_mode) {
+            on.insert(command);
+        }
+        if v.popout.is_some() {
+            on.insert("viewer.popout".to_owned());
+        }
         if let Some(timeline) = &v.builtins.timeline {
             if timeline.read(cx).hides_shy() {
                 on.insert("timeline.toggleShy".to_owned());
@@ -5400,6 +5408,18 @@ impl Controller {
                     return false;
                 };
                 if self.viewer.is_none() {
+                    return false;
+                }
+                self.viewer_action(action, cx);
+            }
+            // The View ▸ Viewer submenus' rows name parameterized commands.
+            name if name.starts_with("viewer.") => {
+                let Some(action) = crate::viewer2::command_action(name) else {
+                    eprintln!("dbg viewer: no action for {name}");
+                    return false;
+                };
+                if self.viewer.is_none() {
+                    eprintln!("dbg viewer: no engine viewer for {name}");
                     return false;
                 }
                 self.viewer_action(action, cx);

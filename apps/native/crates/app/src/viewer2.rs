@@ -622,9 +622,84 @@ struct ViewIvars {
 #[cfg(windows)]
 mod menu {
     use super::*;
-    /// Adds a "Viewer" section to the shell's View menu (AppKit-only for now).
+    /// The View ▸ Viewer section the Mac's `install` injects into the
+    /// NSMenu, registered once for the Windows menubar (`set_viewer_menu`;
+    /// the menubar rebuilds it each open, with MenuState checkmarks).
+    /// Rows carry command strings — the menubar's own dispatch sends them,
+    /// so no target pump is needed.
     pub fn install(_entity: &gpui::Entity<Controller>, _cx: &mut App) {
-        pm_shell::pending("viewer menu");
+        use pm_shell::MenuEntry as E;
+        let item = |label: &str, command: &str| {
+            let mut e = E::item(label, command);
+            e.shortcut = pm_shell::menu::chord_for(command);
+            e
+        };
+        let entries = vec![
+            E::separator(),
+            E::submenu(
+                "Viewer Output",
+                OutputMode::ALL
+                    .iter()
+                    .map(|m| item(m.label(), &format!("viewer.output:{}", m.name())))
+                    .collect(),
+            ),
+            E::submenu(
+                "Viewer Media",
+                MEDIA_MODES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, label))| item(label, &format!("viewer.media:{i}")))
+                    .collect(),
+            ),
+            E::submenu(
+                "Channels",
+                CHANNELS
+                    .iter()
+                    .map(|(_, label, command)| item(label, command))
+                    .collect(),
+            ),
+            item("Toggle Proxies", "viewer.toggleProxies"),
+            item("Show Rulers", "viewer.rulers"),
+            item("Show Grid", "viewer.grid"),
+            item("Clear Guides", "viewer.clearGuides"),
+            item(GUIDE_TOGGLES[0].0, "viewer.lockGuides"),
+            item(GUIDE_TOGGLES[1].0, "viewer.snapping"),
+            item("Show Safe Areas", "viewer.safeAreas"),
+            item("Show Guides", "viewer.guides"),
+            item("Popout Viewer", "viewer.popout"),
+            E::separator(),
+            item("Render Selection", "viewer.renderSelection"),
+            item("Keep Rendered", "viewer.keepRendered"),
+            item("Delete Rendered Frames", "viewer.deleteRendered"),
+            E::separator(),
+            E::submenu(
+                "Skimming",
+                vec![
+                    item("Skimming", "toggleSkimming"),
+                    item("Audio Skimming", "toggleAudioSkimming"),
+                ],
+            ),
+            E::separator(),
+            item("Apply LUT…", "viewer.applyLut"),
+            item("Interpret Footage…", "viewer.interpretFootage"),
+            E::submenu(
+                "Interpret Selection As",
+                std::iter::once(item("As the File Says", "viewer.interpretFile"))
+                    .chain(
+                        crate::colour::CAMERA_LOGS
+                            .iter()
+                            .enumerate()
+                            .map(|(i, log)| item(log.label, &format!("viewer.interpret:{i}"))),
+                    )
+                    .chain(std::iter::once(E::separator()))
+                    .chain(std::iter::once(item(
+                        "Crop to Clean Aperture",
+                        "viewer.cleanAperture",
+                    )))
+                    .collect(),
+            ),
+        ];
+        pm_shell::set_viewer_menu(entries);
     }
     /// Checkmarks under View, mirrored from the viewer's state.
     pub fn update_checks(
@@ -1081,47 +1156,360 @@ pub fn screens() -> Vec<serde_json::Value> {
 mod popout {
     use super::*;
 
-    /// A second viewer on the same engine device. Never exists on Windows yet.
+    /// A second viewer on the same engine device, following the editor's
+    /// publications and transport. Its window is an owned GPUI window (it
+    /// rides above the editor and dies with it, as the Mac's child-ish
+    /// titled popout); its frames are the viewer's presented pictures,
+    /// polled on a display-phase timer — the Windows analog of the Mac's
+    /// layer + display link + output binding.
     pub struct Popout {
-        /// The popout's window (never a real one on Windows yet).
+        /// The popout's window.
         pub window: crate::platform::Native,
-        /// The presentation target the popout's frames go to.
+        /// The presentation identity its frames route under.
         pub layer: pm_engine_service::Layer,
         pub viewer: Rc<RefCell<Option<pm_engine_service::Viewer>>>,
+        /// The output the engine renders for (`view.resize` keeps it true).
         pub output: Rc<std::cell::Cell<Option<pm_engine_service::Output>>>,
         /// Last transport state mirrored from the editor: (playing, ticks).
         pub mirrored: Option<(bool, i64)>,
+        /// `set_link_paused`'s flag, read by the frame pump each tick.
+        paused: Rc<std::cell::Cell<bool>>,
     }
+
+    /// The latest frame a `PopoutView` has been handed: the shared GPU
+    /// surface when the engine presents GPU frames, the CPU picture
+    /// otherwise — the editor viewer's two paths (`presented_gpu` /
+    /// `presented_frame` in `playback.rs`).
+    #[derive(Default)]
+    struct PopoutFrame {
+        gpu: Option<gpui::WindowsSharedFrame>,
+        cpu: Option<std::sync::Arc<gpui::RenderImage>>,
+        /// The last status's `presented` count: a new number means a new
+        /// frame is in hand (status copies are cheap enough at vsync).
+        seen: u64,
+        /// Frame pixels, for contain-fitting.
+        pixels: (f32, f32),
+    }
+
+    /// The popout window's root: contain-fits the latest frame on the
+    /// viewer's ground; the window's own close reaches `closed` so the
+    /// editor retires the popout's viewer (the Mac's `windowWillClose:`).
+    struct PopoutView {
+        frame: Rc<RefCell<PopoutFrame>>,
+        viewer: Rc<RefCell<Option<pm_engine_service::Viewer>>>,
+        output: Rc<std::cell::Cell<Option<pm_engine_service::Output>>>,
+        closed: async_channel::Sender<()>,
+        ground: gpui::Rgba,
+        /// `set_link_paused`'s flag; paused ticks present nothing.
+        paused: Rc<std::cell::Cell<bool>>,
+    }
+    impl PopoutView {
+        /// Pulls the viewer's newest presented frame into `frame` and asks
+        /// for a repaint when it changed. Runs on a timer, so it is the
+        /// display tick the Windows viewer doesn't get from a link.
+        fn pump(&mut self, cx: &mut gpui::Context<Self>) {
+            let Some(viewer) = self.viewer.borrow().clone() else {
+                return;
+            };
+            let status = viewer.status();
+            let Some(report) = status.frame.as_ref() else {
+                return;
+            };
+            if status.presented == self.frame.borrow().seen {
+                return;
+            }
+            let mut frame = self.frame.borrow_mut();
+            frame.seen = status.presented;
+            if let Some(shared) = report.presented_gpu.clone() {
+                frame.pixels = (shared.width as f32, shared.height as f32);
+                frame.gpu = Some(gpui::WindowsSharedFrame {
+                    texture: shared.texture,
+                    fence: shared.fence,
+                    value: shared.value,
+                    generation: shared.generation,
+                    size: gpui::size(
+                        gpui::DevicePixels(shared.width as i32),
+                        gpui::DevicePixels(shared.height as i32),
+                    ),
+                });
+            } else if let Some(cpu) = report.presented.clone() {
+                let mut bgra = cpu.rgba.clone();
+                for p in bgra.chunks_exact_mut(4) {
+                    p.swap(0, 2);
+                }
+                if let Some(raw) = image::RgbaImage::from_raw(cpu.width, cpu.height, bgra) {
+                    frame.pixels = (cpu.width as f32, cpu.height as f32);
+                    frame.cpu = Some(std::sync::Arc::new(gpui::RenderImage::new(vec![
+                        image::Frame::new(raw),
+                    ])));
+                    frame.gpu = None;
+                }
+            }
+            drop(frame);
+            cx.notify();
+        }
+    }
+    impl gpui::Render for PopoutView {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{IntoElement as _, ParentElement as _, Styled as _};
+            let frame = self.frame.borrow().clone_view();
+            gpui::div()
+                .size_full()
+                .bg(self.ground)
+                .child(
+                    gpui::canvas(
+                        move |_, _, _| frame,
+                    move |bounds, frame, window, _| {
+                        let Some(frame) = frame else {
+                            return;
+                        };
+                        let (iw, ih) = frame.pixels;
+                        if iw <= 0. || ih <= 0. {
+                            return;
+                        }
+                        let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                        let fit = (bw / iw).min(bh / ih);
+                        let (w, h) = (iw * fit, ih * fit);
+                        let image_bounds = gpui::Bounds::new(
+                            gpui::point(
+                                bounds.origin.x + gpui::px((bw - w) / 2.),
+                                bounds.origin.y + gpui::px((bh - h) / 2.),
+                            ),
+                            gpui::size(gpui::px(w), gpui::px(h)),
+                        );
+                        if let Some(gpu) = frame.gpu {
+                            window.paint_surface(
+                                image_bounds,
+                                gpui::SurfaceSource::WindowsShared(gpu),
+                            );
+                        } else if let Some(cpu) = frame.cpu {
+                            let _ = window.paint_image(
+                                bounds,
+                                image_bounds,
+                                gpui::Corners::all(gpui::px(0.)),
+                                0.,
+                                cpu,
+                                0,
+                                false,
+                            );
+                        }
+                    },
+                    )
+                    .size_full(),
+                )
+                .into_any_element()
+        }
+    }
+    /// The owned frame struct behind `Rc<RefCell<_>>`: cloned views are
+    /// snapshots for the canvas closure.
+    impl PopoutFrame {
+        fn clone_view(&self) -> Option<Self> {
+            (self.gpu.is_some() || self.cpu.is_some()).then(|| Self {
+                gpu: self.gpu.clone(),
+                cpu: self.cpu.clone(),
+                seen: self.seen,
+                pixels: self.pixels,
+            })
+        }
+    }
+
     impl Popout {
-        /// A separate window; pending (the popout reports unsupported).
+        /// A titled, resizable window owned by the editor (the Mac's
+        /// Titled|Closable|Resizable|Miniaturizable at 640Ã—360), its
+        /// content the frame the popout's viewer presents.
         pub fn open<D>(
             _device: &D,
-            _title: &str,
+            title: &str,
+            owner: crate::platform::Native,
+            cx: &mut gpui::App,
         ) -> anyhow::Result<(Self, async_channel::Receiver<()>)> {
-            pm_shell::pending("popout viewer");
-            anyhow::bail!("a popout viewer is macOS-only for now")
+            use gpui::*;
+            let layer = pm_engine_service::Layer::new();
+            let viewer: Rc<RefCell<Option<pm_engine_service::Viewer>>> = Default::default();
+            let output: Rc<std::cell::Cell<Option<pm_engine_service::Output>>> = Default::default();
+            let frame: Rc<RefCell<PopoutFrame>> = Default::default();
+            let paused: Rc<std::cell::Cell<bool>> = Default::default();
+            let (closed, rx) = async_channel::bounded(1);
+            let ground = gpui::rgb(
+                pm_design::Tokens::new(Default::default(), Default::default())
+                    .colors
+                    .viewer,
+            );
+            let hwnd_out: Rc<std::cell::Cell<crate::platform::Native>> = Rc::new(
+                std::cell::Cell::new(pm_shell::NativeWindow(
+                    windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+                )),
+            );
+            let title = title.to_owned();
+            let (v2, o2, f2, p2) = (
+                viewer.clone(),
+                output.clone(),
+                frame.clone(),
+                paused.clone(),
+            );
+            let hwnd_out2 = hwnd_out.clone();
+            let handle = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(160.), px(160.)),
+                        size(px(640.), px(360.)),
+                    ))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(title.clone().into()),
+                        appears_transparent: false,
+                        traffic_light_position: None,
+                    }),
+                    is_resizable: true,
+                    is_movable: true,
+                    is_minimizable: true,
+                    // A resizable window of its own; ownership is set on
+                    // the HWND after open (GWL_HWNDPARENT), so it rides
+                    // above the editor and dies with it, as the Mac's
+                    // child window.
+                    kind: WindowKind::Normal,
+                    show: true,
+                    focus: true,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    if let Ok(raw_window_handle::RawWindowHandle::Win32(h)) =
+                        raw_window_handle::HasWindowHandle::window_handle(window)
+                            .map(|h| h.as_raw())
+                    {
+                        hwnd_out2.set(pm_shell::NativeWindow(
+                            windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _),
+                        ));
+                        // `options.parent` doesn't reach the HWND for this
+                        // kind; own it directly so it rides above the editor
+                        // and dies with it, as the Mac's child window.
+                        unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                                windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _),
+                                windows::Win32::UI::WindowsAndMessaging::GWL_HWNDPARENT,
+                                owner.0.0 as isize,
+                            );
+                        }
+                    }
+                    window.set_window_title(&title);
+                    let (v3, o3, f3, p3) = (v2.clone(), o2.clone(), f2.clone(), p2.clone());
+                    cx.new(|cx| {
+                        // The close button answers `closed` once, then the
+                        // window goes (as `windowWillClose:` on the Mac).
+                        let closed2 = closed.clone();
+                        window.on_window_should_close(cx, move |_, _| {
+                            let _ = closed2.try_send(());
+                            true
+                        });
+                        // Resizes re-render at the new content size.
+                        let o4 = o3.clone();
+                        let v4 = v3.clone();
+                        cx.observe_window_bounds(
+                            window,
+                            move |_view: &mut PopoutView, window, _| {
+                                let scale = window.scale_factor();
+                                let b = window.bounds().size;
+                                let output = pm_engine_service::Output {
+                                    width: (f32::from(b.width) * scale).round().max(1.)
+                                        as u32,
+                                    height: (f32::from(b.height) * scale).round().max(1.)
+                                        as u32,
+                                    display: 0,
+                                    headroom: 1.,
+                                    crop: None,
+                                };
+                                o4.set(Some(output));
+                                if let Some(v) = &*v4.borrow() {
+                                    let _ = v.configure(output);
+                                }
+                                window.refresh();
+                            },
+                        )
+                        .detach();
+                        // The frame pump: vsync-paced polling of the
+                        // viewer's presented status (`set_link_paused`
+                        // gates it, as the link's pause does).
+                        let p4 = p3.clone();
+                        cx.spawn(async move |this, cx| {
+                            loop {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(16))
+                                    .await;
+                                if p4.get() {
+                                    continue;
+                                }
+                                if this.update(cx, |v, cx| v.pump(cx)).is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                        PopoutView {
+                            frame: f3,
+                            viewer: v3,
+                            output: o3,
+                            closed,
+                            ground,
+                            paused: p3,
+                        }
+                    })
+                },
+            );
+            let _handle = handle?;
+            let popout = Self {
+                window: hwnd_out.get(),
+                layer,
+                viewer,
+                output,
+                mirrored: None,
+                paused,
+            };
+            Ok((popout, rx))
         }
-        /// Attach the popout's viewer to its layer.
-        pub fn bind(&mut self, _viewer: pm_engine_service::Viewer, _hz: f64) {}
-        /// Whether the popout's window is key; never true on Windows.
+        /// Attach the popout's viewer to its output; old viewers retire.
+        pub fn bind(&mut self, viewer: pm_engine_service::Viewer, _hz: f64) {
+            if let Some(old) = self.viewer.borrow_mut().replace(viewer) {
+                old.retire();
+            }
+            self.mirrored = None;
+            if let (Some(v), Some(o)) = (&*self.viewer.borrow(), self.output.get()) {
+                let _ = v.configure(o);
+            }
+        }
+        /// Whether the popout's window is key (the editor front check).
         pub fn is_key(&self) -> bool {
-            false
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == self.window.0
+            }
         }
-        /// Detach and release the viewer.
-        pub fn shutdown(self) {}
-        /// The engine output the popout's layer presents.
+        /// Stops feeds and retires the viewer; the window closes (WM_CLOSE
+        /// through the normal path, as the Mac's `window.close()`).
+        pub fn shutdown(self) {
+            if let Some(v) = self.viewer.borrow_mut().take() {
+                v.retire();
+            }
+            pm_shell::request_close(&self.window);
+        }
+        /// The engine output the popout's layer presents (its content size
+        /// at open, re-read on resize).
         pub fn initial_output(&self) -> pm_engine_service::Output {
-            pm_engine_service::Output {
+            self.output.get().unwrap_or(pm_engine_service::Output {
                 width: 640,
                 height: 360,
                 display: 0,
                 headroom: 1.,
                 crop: None,
-            }
+            })
         }
-        /// Pause/resume the display link mirror.
-        pub fn set_link_paused(&self, _paused: bool) {}
-        /// Attach the popout's viewer to a window's layer; pending.
+        /// Pause/resume the frame pump (`set_link_paused`).
+        pub fn set_link_paused(&self, paused: bool) {
+            self.paused.set(paused);
+        }
+        /// Studio panes' in-window viewer: a pane paints inside the editor
+        /// surface, which has no equivalent yet — studio panes stay off.
         pub fn embed(&mut self, _window: &crate::platform::Native) {
             pm_shell::pending("popout embed");
         }
@@ -1132,14 +1520,97 @@ mod popout {
         /// Hide the popout without tearing down.
         pub fn hide(&self) {}
     }
-    /// Move a window to screen `index`; pending.
-    pub fn move_to_screen(_window: &crate::platform::Native, _index: usize) -> anyhow::Result<()> {
-        pm_shell::pending("move to screen");
-        anyhow::bail!("screens are macOS-only for now")
+    /// A display on the system: monitor handle, work area (the Mac's
+    /// `visibleFrame` — the desktop minus taskbars), frame and refresh.
+    struct Screen {
+        monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+        work: windows::Win32::Foundation::RECT,
+        frame: windows::Win32::Foundation::RECT,
+        hz: u32,
     }
-    /// The displays the popout can live on; none reported yet.
+    /// The system's monitors in enumeration order (`NSScreen.screens`).
+    fn screens_list() -> Vec<Screen> {
+        use windows::Win32::Foundation::LPARAM;
+        use windows::core::BOOL;
+        use windows::Win32::Graphics::Gdi::{
+            DEVMODEW, EnumDisplayMonitors, EnumDisplaySettingsW, ENUM_CURRENT_SETTINGS,
+            GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+        };
+        unsafe extern "system" fn collect(
+            monitor: HMONITOR,
+            _: HDC,
+            _: *mut windows::Win32::Foundation::RECT,
+            data: LPARAM,
+        ) -> BOOL {
+            let list = &mut *(data.0 as *mut Vec<Screen>);
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            let _ = GetMonitorInfoW(monitor, &mut info as *mut _ as *mut _);
+            let mut mode = DEVMODEW::default();
+            mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            let mut hz = 0;
+            let name = &info.szDevice;
+            let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+            let name = windows::core::PCWSTR(name[..len].as_ptr());
+            if EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut mode).as_bool() {
+                hz = mode.dmDisplayFrequency;
+            }
+            list.push(Screen {
+                monitor,
+                work: info.monitorInfo.rcWork,
+                frame: info.monitorInfo.rcMonitor,
+                hz,
+            });
+            BOOL(1)
+        }
+        let mut list = Vec::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(collect),
+                LPARAM(&mut list as *mut _ as isize),
+            );
+        }
+        list
+    }
+    /// Moves a window onto screen `index`, centred on its work area and
+    /// capped to it (`move_to_screen`'s automation on the Mac).
+    pub fn move_to_screen(window: &crate::platform::Native, index: usize) -> anyhow::Result<()> {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SWP_NOZORDER, SetWindowPos};
+        let screens = screens_list();
+        anyhow::ensure!(index < screens.len(), "no screen {index} ({} screens)", screens.len());
+        let visible = screens[index].work;
+        let (vw, vh) = (visible.right - visible.left, visible.bottom - visible.top);
+        unsafe {
+            let mut frame = RECT::default();
+            let _ = GetWindowRect(window.0, &mut frame);
+            let w = (frame.right - frame.left).min(vw);
+            let h = (frame.bottom - frame.top).min(vh);
+            let x = visible.left + (vw - w) / 2;
+            let y = visible.top + (vh - h) / 2;
+            let _ = SetWindowPos(window.0, None, x, y, w, h, SWP_NOZORDER);
+        }
+        Ok(())
+    }
+    /// Screens with their frames and refresh (automation; Windows reports
+    /// no per-screen EDR headroom, so headroom stays 1).
     pub fn screens() -> Vec<serde_json::Value> {
-        Vec::new()
+        screens_list()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let f = &s.frame;
+                serde_json::json!({
+                    "display": i + 1,
+                    "frame": [f.left, f.top, f.right - f.left, f.bottom - f.top],
+                    "headroom": 1.,
+                    "potential_headroom": 1.,
+                    "max_fps": s.hz,
+                })
+            })
+            .collect()
     }
 }
 #[cfg(any(target_os = "macos", windows))]
@@ -1184,8 +1655,38 @@ pub fn command_action(command: &str) -> Option<Action> {
         "viewer.keepRendered" => Action::KeepRendered,
         "viewer.deleteRendered" => Action::DeleteRendered,
         "viewer.applyLut" => Action::ApplyLut,
-        _ => return None,
+        "viewer.interpretFootage" => Action::InterpretFootage,
+        "viewer.cleanAperture" => Action::CleanAperture,
+        "viewer.interpretFile" => Action::Interpret(None),
+        _ => {
+            if let Some(mode) = command.strip_prefix("viewer.output:") {
+                return OutputMode::parse(mode).map(Action::Output);
+            }
+            if let Some(mode) = command.strip_prefix("viewer.media:") {
+                return mode
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| MEDIA_MODES.get(i).map(|(m, _)| *m))
+                    .map(Action::Media);
+            }
+            if let Some(index) = command.strip_prefix("viewer.interpret:") {
+                return index
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|i| *i < crate::colour::CAMERA_LOGS.len())
+                    .map(|i| Action::Interpret(Some(i)));
+            }
+            return None;
+        }
     })
+}
+/// The View ▸ Viewer Media row's command for `mode`, `None` for a mode the
+/// menu does not list. Checkmarks name the same command the row sends.
+pub(crate) fn media_mode_command(mode: MediaMode) -> Option<String> {
+    MEDIA_MODES
+        .iter()
+        .position(|(m, _)| *m == mode)
+        .map(|i| format!("viewer.media:{i}"))
 }
 
 impl Controller {
@@ -1368,7 +1869,10 @@ impl Controller {
         #[cfg(target_os = "macos")]
         let opened = Popout::open(&self.engine.metal_device(), &title);
         #[cfg(windows)]
-        let opened = Popout::open(&self.engine.device(), &title);
+        let opened = {
+            let owner = self.host.borrow().window;
+            Popout::open(&self.engine.device(), &title, owner, cx)
+        };
         match opened {
             Ok((popout, closed)) => {
                 self.popout = Some(popout);

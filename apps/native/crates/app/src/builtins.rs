@@ -2860,7 +2860,7 @@ impl Controller {
         #[cfg(target_os = "macos")]
         gpui_macos::child_window::raise_if_active(&self.host.borrow().window);
         #[cfg(windows)]
-        pm_shell::pending("raise_if_active");
+        crate::gpui_macos_win::child_window::raise_if_active(&self.host.borrow().window);
         cx.notify();
     }
     pub(crate) fn open_agent_from_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {

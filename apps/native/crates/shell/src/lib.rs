@@ -132,7 +132,7 @@ pub use win::{
     front_window_id, history_titles, live_window_ids, native_color, popover_frame,
     quit_blocker_window, region_pick, request_close, resize_from_top,
     screen_pixels,
-    send_menu_command, set_extension_menus, set_quit_hook, set_viewer_preference,
+    send_menu_command, set_extension_menus, set_quit_hook, set_viewer_menu, set_viewer_preference,
     show_in_tab_group, system_accent, viewer_preference, viewer_slot,
     viewer_window, window_backdrop, window_shown,
 };

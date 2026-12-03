@@ -188,9 +188,34 @@ pub(crate) mod native {
             );
         }
     }
-    /// See-through over a dock target; layered-window alpha pending.
-    pub fn see_through(_window: &Native, _on: bool) {
-        pm_shell::pending("popover see-through");
+    /// See-through over a dock target, so the drop preview under it shows
+    /// (the Mac's `alphaValue` 0.55; a layered window's `LWA_ALPHA`). GPUI
+    /// windows are DirectComposition, so the layered flag rides on the
+    /// frame: layered alpha applies to the HWND's own surface.
+    pub fn see_through(window: &Native, on: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes,
+            SetWindowLongPtrW, WS_EX_LAYERED,
+        };
+        let hwnd = hwnd(window);
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let layered = style & WS_EX_LAYERED.0 as isize != 0;
+            let key = windows::Win32::Foundation::COLORREF(0);
+            match (on, layered) {
+                (true, false) => {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+                    let _ = SetLayeredWindowAttributes(hwnd, key, (0.55 * 255.) as u8, LWA_ALPHA);
+                }
+                (true, true) => {
+                    let _ = SetLayeredWindowAttributes(hwnd, key, (0.55 * 255.) as u8, LWA_ALPHA);
+                }
+                (false, true) => {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
+                }
+                _ => {}
+            }
+        }
     }
 }
 
