@@ -4,7 +4,7 @@ use anyhow::Result;
 use collections::FxHashMap;
 use itertools::Itertools;
 use windows::Win32::{
-    Foundation::{HANDLE, HGLOBAL},
+    Foundation::{HANDLE, HGLOBAL, HWND},
     System::{
         DataExchange::{
             CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
@@ -67,8 +67,8 @@ fn get_clipboard_data(format: u32) -> Option<LockedGlobal> {
     LockedGlobal::lock(global)
 }
 
-pub(crate) fn write_to_clipboard(item: ClipboardItem) {
-    let Some(_clip) = ClipboardGuard::open() else {
+pub(crate) fn write_to_clipboard(item: ClipboardItem, hwnd: HWND) {
+    let Some(_clip) = ClipboardGuard::open(hwnd) else {
         return;
     };
 
@@ -89,8 +89,8 @@ pub(crate) fn write_to_clipboard(item: ClipboardItem) {
     }
 }
 
-pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
-    let _clip = ClipboardGuard::open()?;
+pub(crate) fn read_from_clipboard(hwnd: HWND) -> Option<ClipboardItem> {
+    let _clip = ClipboardGuard::open(hwnd)?;
 
     let mut entries = Vec::new();
     let mut have_text = false;
@@ -337,14 +337,20 @@ fn gpui_to_image_format(value: ImageFormat) -> Option<image::ImageFormat> {
 struct ClipboardGuard;
 
 impl ClipboardGuard {
-    fn open() -> Option<Self> {
-        match unsafe { OpenClipboard(None) } {
-            Ok(()) => Some(Self),
-            Err(e) => {
-                log::error!("Failed to open clipboard: {e}");
-                None
+    fn open(hwnd: HWND) -> Option<Self> {
+        // Another process often holds the clipboard for a few milliseconds.
+        // Give it a short chance to close instead of dropping the copy or paste.
+        for attempt in 0..10 {
+            match unsafe { OpenClipboard(Some(hwnd)) } {
+                Ok(()) => return Some(Self),
+                Err(e) if attempt == 9 => {
+                    log::error!("Failed to open clipboard: {e}");
+                    return None;
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
             }
         }
+        None
     }
 }
 
