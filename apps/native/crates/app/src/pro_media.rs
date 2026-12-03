@@ -2873,6 +2873,22 @@ mod erased {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(windows))]
+    const PRORES_ENCODER: &str = "prores_videotoolbox";
+    #[cfg(windows)]
+    const PRORES_ENCODER: &str = "prores_ks";
+    #[cfg(not(windows))]
+    const PRORES_4444_PIX_FMT: &str = "ayuv64le";
+    #[cfg(windows)]
+    const PRORES_4444_PIX_FMT: &str = "yuva444p10le";
+    #[cfg(not(windows))]
+    const PRORES_422_PIX_FMT: &str = "p216le";
+    #[cfg(windows)]
+    const PRORES_422_PIX_FMT: &str = "yuv422p10le";
+    #[cfg(not(windows))]
+    const H264_ENCODER: &str = "h264_videotoolbox";
+    #[cfg(windows)]
+    const H264_ENCODER: &str = "h264_mf";
     #[test]
     fn profile_hygiene_cache_limit_persists_with_the_media_preferences() {
         let root = tempfile::tempdir().unwrap();
@@ -3748,7 +3764,7 @@ mod tests {
                     "-frames:v",
                     frames,
                     "-c:v",
-                    "prores_videotoolbox",
+                    PRORES_ENCODER,
                 ],
             )
         };
@@ -3784,11 +3800,11 @@ mod tests {
                 "-i",
                 "sine=frequency=440:sample_rate=48000:duration=1",
                 "-c:v",
-                "prores_videotoolbox",
+                PRORES_ENCODER,
                 "-profile:v",
                 "4444",
                 "-pix_fmt",
-                "ayuv64le",
+                PRORES_4444_PIX_FMT,
                 "-c:a",
                 "pcm_s24le",
                 "-shortest",
@@ -3803,7 +3819,7 @@ mod tests {
                 "-i",
                 "testsrc2=size=160x90:rate=24:duration=1",
                 "-c:v",
-                "h264_videotoolbox",
+                H264_ENCODER,
                 "-pix_fmt",
                 "nv12",
             ],
@@ -3822,11 +3838,11 @@ mod tests {
                 "-i",
                 "sine=frequency=440:sample_rate=48000:duration=1",
                 "-c:v",
-                "prores_videotoolbox",
+                PRORES_ENCODER,
                 "-profile:v",
                 "4444",
                 "-pix_fmt",
-                "ayuv64le",
+                PRORES_4444_PIX_FMT,
                 "-c:a",
                 "pcm_s24le",
                 "-shortest",
@@ -3846,11 +3862,11 @@ mod tests {
                 "-i",
                 "sine=frequency=440:sample_rate=44100:duration=1",
                 "-c:v",
-                "prores_videotoolbox",
+                PRORES_ENCODER,
                 "-profile:v",
                 "4444",
                 "-pix_fmt",
-                "ayuv64le",
+                PRORES_4444_PIX_FMT,
                 "-c:a",
                 "pcm_s24le",
                 "-shortest",
@@ -3870,11 +3886,11 @@ mod tests {
                 "-i",
                 "sine=frequency=440:sample_rate=48000:duration=1",
                 "-c:v",
-                "prores_videotoolbox",
+                PRORES_ENCODER,
                 "-profile:v",
                 "4444",
                 "-pix_fmt",
-                "ayuv64le",
+                PRORES_4444_PIX_FMT,
                 "-c:a",
                 "pcm_s24le",
                 "-shortest",
@@ -3894,11 +3910,11 @@ mod tests {
                 "-i",
                 "sine=frequency=440:sample_rate=48000:duration=1",
                 "-c:v",
-                "prores_videotoolbox",
+                PRORES_ENCODER,
                 "-profile:v",
                 "4444",
                 "-pix_fmt",
-                "ayuv64le",
+                PRORES_4444_PIX_FMT,
                 "-c:a",
                 "pcm_s24le",
                 "-shortest",
@@ -3932,11 +3948,11 @@ mod tests {
                     "-i",
                     &format!("testsrc2=size={size}:rate=24:duration=1"),
                     "-c:v",
-                    "prores_videotoolbox",
+                    PRORES_ENCODER,
                     "-profile:v",
                     "hq",
                     "-pix_fmt",
-                    "p216le",
+                    PRORES_422_PIX_FMT,
                 ],
             )
         };
@@ -4167,7 +4183,7 @@ mod tests {
                 "-i",
                 "color=black:s=64x64:r=30:d=0.1",
                 "-c:v",
-                "prores_videotoolbox",
+                PRORES_ENCODER,
                 "-profile:v",
                 "proxy",
             ],
@@ -4279,7 +4295,7 @@ mod tests {
                 "-i",
                 "color=black:s=2000x1200:r=30:d=0.1",
                 "-c:v",
-                "prores_videotoolbox",
+                PRORES_ENCODER,
                 "-profile:v",
                 "proxy",
             ],

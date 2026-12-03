@@ -489,7 +489,9 @@ mod tests {
         fs::write(&fresh, vec![2u8; 8192]).unwrap();
         fs::write(&custom, vec![3u8; 8192]).unwrap();
         let now = SystemTime::now();
-        fs::File::open(&stale)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&stale)
             .unwrap()
             .set_modified(now - Duration::from_secs(600))
             .unwrap();
