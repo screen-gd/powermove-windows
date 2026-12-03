@@ -7,7 +7,7 @@ use pm_compat_runner::{CompatRunner, manifest};
 use pm_mcp::{effect::compile_program, extensions::ExtensionHost};
 use pm_protocol::definitions::DefinitionSnapshot;
 use pm_runtime_v8::{Evaluation, Ticket};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -137,6 +137,26 @@ impl AppExtensions {
         }
     }
 }
+/// The API pack's effect reference is the catalog the kernel actually seeds:
+/// the pinned After Effects definitions plus native revisions and additions.
+fn builtin_effects_reference() -> String {
+    let main = pm_fx_defs::catalog::main_effects();
+    let shaders: Vec<Value> = main
+        .shaders
+        .iter()
+        .map(|shader| {
+            json!({"id": shader.id.as_str(), "version": shader.version, "source": shader.source.as_str()})
+        })
+        .collect();
+    serde_json::to_string(&json!({
+        "commit": main.commit.as_str(),
+        "blobs": &main.blobs,
+        "effects": &main.effects,
+        "shaders": shaders,
+    }))
+    .expect("built-in effect reference serializes")
+}
+
 impl ExtensionHost for AppExtensions {
     fn roots(&self) -> Vec<PathBuf> {
         self.roots.clone()
@@ -161,8 +181,16 @@ impl ExtensionHost for AppExtensions {
             .map_err(|error| pm_mcp::Error::invalid(error.to_string()))
     }
     fn api_pack(&self) -> Vec<(String, String)> {
+        let effects = builtin_effects_reference();
         PACK.iter()
-            .map(|(n, t)| ((*n).into(), (*t).into()))
+            .map(|(n, t)| {
+                let text = if *n == "builtin-effects.json" {
+                    effects.clone()
+                } else {
+                    (*t).into()
+                };
+                ((*n).into(), text)
+            })
             .collect()
     }
 }
