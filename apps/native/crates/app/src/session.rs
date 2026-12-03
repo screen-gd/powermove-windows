@@ -5497,11 +5497,10 @@ impl Controller {
                 }
                 let paused = self.mcp.toggle_pause(&session.project);
                 self.message = if paused {
-                    "Agent paused · ⇧⌘. to resume"
+                    crate::shortcuts::platform_label("Agent paused · ⇧⌘. to resume")
                 } else {
-                    "Agent resumed"
-                }
-                .into();
+                    "Agent resumed".into()
+                };
             }
             "agent" => self.toggle_agent(window, cx),
             "bringWorkspace" => self.bring_workspace(window, cx),

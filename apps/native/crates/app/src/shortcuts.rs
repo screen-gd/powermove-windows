@@ -208,6 +208,61 @@ pub fn fact(map: &Keymap, recording: Option<&str>, asked: Option<&str>) -> Value
     })
 }
 
+/// Text written with Mac modifier glyphs, drawn for this platform.
+///
+/// macOS keeps the glyphs. Windows uses key names, orders combined modifiers
+/// the Windows way, leaves a standalone key as "Alt" rather than "Alt+", and
+/// keeps the mouse-action hyphen in "⌘-drag" as "Ctrl-drag".
+pub(crate) fn platform_label(label: &str) -> String {
+    #[cfg(not(windows))]
+    {
+        label.to_owned()
+    }
+    #[cfg(windows)]
+    {
+        let chars: Vec<char> = label.chars().collect();
+        let mut out = String::with_capacity(label.len());
+        let mut i = 0;
+        while i < chars.len() {
+            if !matches!(chars[i], '⌘' | '⌥' | '⇧' | '⌃') {
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            let (mut ctrl, mut alt, mut shift) = (false, false, false);
+            while i < chars.len() {
+                match chars[i] {
+                    '⌘' | '⌃' => ctrl = true,
+                    '⌥' => alt = true,
+                    '⇧' => shift = true,
+                    _ => break,
+                }
+                i += 1;
+            }
+            let mut keys = Vec::with_capacity(3);
+            if ctrl {
+                keys.push("Ctrl");
+            }
+            if alt {
+                keys.push("Alt");
+            }
+            if shift {
+                keys.push("Shift");
+            }
+            out.push_str(&keys.join("+"));
+            let mouse_action =
+                i + 1 < chars.len() && chars[i] == '-' && chars[i + 1].is_alphanumeric();
+            if mouse_action {
+                out.push('-');
+                i += 1;
+            } else if i < chars.len() && !chars[i].is_whitespace() {
+                out.push('+');
+            }
+        }
+        out
+    }
+}
+
 /// A chord drawn for this platform (`⌘` on the Mac, `Ctrl+` on Windows).
 fn display_glyphs(chord: &str) -> String {
     #[cfg(windows)]
@@ -615,6 +670,56 @@ mod tests {
             .unwrap_or_else(|| panic!("no row {id}"))
     }
 
+    /// The glyph assertion for the platform this test is running on.
+    fn glyphs(mac: &str, windows: &str) -> String {
+        if cfg!(windows) {
+            windows.into()
+        } else {
+            mac.into()
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn platform_label_uses_windows_key_names() {
+        for (mac, windows) in [
+            ("⌘F", "Ctrl+F"),
+            ("Open… ⌘O", "Open… Ctrl+O"),
+            ("New Project ⌥⌘N", "New Project Ctrl+Alt+N"),
+            ("Compile · ⌘Return", "Compile · Ctrl+Return"),
+            (
+                "Release ⌥ to add it as editable shapes",
+                "Release Alt to add it as editable shapes",
+            ),
+            (
+                "Hold ⌥ to add it as a flat image instead",
+                "Hold Alt to add it as a flat image instead",
+            ),
+            ("⌥", "Alt"),
+            ("⇧", "Shift"),
+            ("⌥← / ⌥→", "Alt+← / Alt+→"),
+            ("⇧G", "Shift+G"),
+            (
+                "Click to insert · ⌘-drag to bend",
+                "Click to insert · Ctrl-drag to bend",
+            ),
+            (
+                "Agent paused · ⇧⌘. to resume",
+                "Agent paused · Ctrl+Shift+. to resume",
+            ),
+        ] {
+            assert_eq!(platform_label(mac), windows, "{mac}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn platform_label_keeps_mac_glyphs() {
+        for label in ["⌘F", "New Project ⌥⌘N", "Agent paused · ⇧⌘. to resume"] {
+            assert_eq!(platform_label(label), label);
+        }
+    }
+
     #[test]
     fn every_command_has_a_name_and_its_keys_as_glyphs() {
         let page = fact(&Keymap::default(), None, None);
@@ -632,17 +737,27 @@ mod tests {
         let split_tool = row(&page, "timeline.tool:split");
         assert_eq!(split_tool["label"], "Split Tool");
         assert_eq!(split_tool["keys"], json!(["C"]));
-        assert_eq!(row(&page, "rippleTrimIn")["keys"], json!(["⌥⇧["]));
-        assert_eq!(row(&page, "fitView")["keys"], json!(["⇧\\"]));
+        assert_eq!(
+            row(&page, "rippleTrimIn")["keys"],
+            json!([glyphs("⌥⇧[", "Alt+Shift+[")])
+        );
+        assert_eq!(
+            row(&page, "fitView")["keys"],
+            json!([glyphs("⇧\\", "Shift+\\")])
+        );
         // The viewer's keys are listed too, under View.
-        for (id, glyph) in [
-            ("viewer.grid", "⌘'"),
-            ("viewer.rulers", "⌘R"),
-            ("viewer.zoom200", "⌘2"),
-            ("viewer.showRed", "⌥1"),
-            ("viewer.showAlphaOverlay", "⌥5"),
+        for (id, mac, windows) in [
+            ("viewer.grid", "⌘'", "Ctrl+'"),
+            ("viewer.rulers", "⌘R", "Ctrl+R"),
+            ("viewer.zoom200", "⌘2", "Ctrl+2"),
+            ("viewer.showRed", "⌥1", "Alt+1"),
+            ("viewer.showAlphaOverlay", "⌥5", "Alt+5"),
         ] {
-            assert_eq!(row(&page, id)["keys"], json!([glyph]), "{id}");
+            assert_eq!(
+                row(&page, id)["keys"],
+                json!([glyphs(mac, windows)]),
+                "{id}"
+            );
             assert_eq!(row(&page, id)["menu"], "View", "{id}");
         }
         // One shortcut per key: the Control twin of Command-S is not listed.

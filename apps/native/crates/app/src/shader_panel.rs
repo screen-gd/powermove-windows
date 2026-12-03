@@ -593,7 +593,10 @@ fn render(
         )))
         .child(
             button("shader-compile", "Compile")
-                .tooltip(pm_shell::view::tooltip(&t, "Compile · ⌘Return"))
+                .tooltip(pm_shell::view::tooltip(
+                    &t,
+                    crate::shortcuts::platform_label("Compile · ⌘Return"),
+                ))
                 .on_click(cx.listener(|v, _, _, cx| v.shader_compile(cx))),
         );
     div()

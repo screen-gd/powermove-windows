@@ -537,7 +537,7 @@ impl GizmoSurface {
                             .corner(tokens, radius)
                             .bg(rgb(tokens.colors.fill_strong))
                             .text_role(tokens, Text::Caption)
-                            .child(*key),
+                            .child(crate::shortcuts::platform_label(key)),
                     );
                 }
                 bar = bar.child(hint.child(*label));
@@ -573,7 +573,11 @@ impl GizmoSurface {
                 Some(Hover::Segment(_))
             )
         {
-            chips.push(self.pin_chip(frame, at, "Click to insert · ⌘-drag to bend"));
+            chips.push(self.pin_chip(
+                frame,
+                at,
+                crate::shortcuts::platform_label("Click to insert · ⌘-drag to bend"),
+            ));
         }
         if let Some(pair) = morph {
             let from = key_label(pair.from);

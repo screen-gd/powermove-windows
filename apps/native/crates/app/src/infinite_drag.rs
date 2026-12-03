@@ -1,10 +1,11 @@
-//! Pointer-locked infinite horizontal scrubbing for numeric controls on macOS.
+//! Pointer-locked infinite horizontal scrubbing for numeric controls.
 //!
-//! While engaged, the cursor is disassociated and hidden so the user can scrub
+//! On macOS the cursor is disassociated and hidden so the user can scrub
 //! continuously past display edges using raw hardware `NSEvent.deltaX` motion.
-//! Dropping the guard always warps the pointer back to its anchor, re-associates
-//! mouse motion, and unhides the cursor. Under `#[cfg(test)]` or non-macOS
-//! targets, this is a safe no-op so synthetic tests never touch the OS cursor.
+//! On Windows the hidden cursor is re-centred on its anchor after each sampled
+//! position delta. Dropping the guard always warps the pointer back to its
+//! anchor and unhides it. Under `#[cfg(test)]` or other targets, this is a
+//! safe no-op so synthetic tests never touch the OS cursor.
 
 use std::cell::Cell;
 
@@ -213,6 +214,171 @@ mod macos {
     }
 }
 
+#[cfg(all(windows, not(test)))]
+mod win32 {
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetActiveWindow, GetAsyncKeyState, VK_LBUTTON,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ClipCursor, GetClientRect, GetCursorPos, SetCursorPos, ShowCursor,
+    };
+
+    /// The cursor's physical screen position.
+    fn cursor_pos() -> Option<POINT> {
+        let mut point = POINT::default();
+        unsafe { GetCursorPos(&mut point) }.ok()?;
+        Some(point)
+    }
+
+    /// The active window owned by this UI thread.
+    fn active_window() -> Option<HWND> {
+        let hwnd = unsafe { GetActiveWindow() };
+        (!hwnd.0.is_null()).then_some(hwnd)
+    }
+
+    /// The active window's logical-point scale, matching GPUI's coordinates.
+    fn input_scale() -> f64 {
+        let dpi = active_window().map_or_else(
+            || unsafe { GetDpiForSystem() },
+            |hwnd| unsafe { GetDpiForWindow(hwnd) },
+        );
+        (dpi as f64 / 96.).max(0.1)
+    }
+
+    /// Re-centre the cursor after it moved; the hidden position never leaves the anchor.
+    fn recenter(anchor: (f64, f64), pos: POINT) {
+        if pos.x as f64 == anchor.0 && pos.y as f64 == anchor.1 {
+            return;
+        }
+        unsafe {
+            let _ = SetCursorPos(anchor.0.round() as i32, anchor.1.round() as i32);
+        }
+    }
+
+    /// The active window's client area in screen coordinates.
+    fn client_clip_rect(hwnd: HWND) -> Option<RECT> {
+        let mut rect = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut rect) }.ok()?;
+        let mut top_left = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+        let mut bottom_right = POINT {
+            x: rect.right,
+            y: rect.bottom,
+        };
+        if !unsafe { ClientToScreen(hwnd, &mut top_left) }.as_bool()
+            || !unsafe { ClientToScreen(hwnd, &mut bottom_right) }.as_bool()
+        {
+            return None;
+        }
+        Some(RECT {
+            left: top_left.x,
+            top: top_left.y,
+            right: bottom_right.x,
+            bottom: bottom_right.y,
+        })
+    }
+
+    /// The in-window physical screen point mouse-look is anchored to.
+    fn window_lock_point(hwnd: HWND, window_point: Option<(f64, f64)>) -> Option<POINT> {
+        let mut rect = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut rect) }.ok()?;
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let scale = (unsafe { GetDpiForWindow(hwnd) } as f64 / 96.).max(0.1);
+        let logical = (width as f64 / scale, height as f64 / scale);
+        let (vx, vy) = window_point.unwrap_or((logical.0 * 0.5, logical.1 * 0.5));
+        if !vx.is_finite() || !vy.is_finite() {
+            return None;
+        }
+        let x = vx.clamp(8., (logical.0 - 8.).max(8.));
+        let y = vy.clamp(8., (logical.1 - 8.).max(8.));
+        let mut point = POINT {
+            x: (x * scale).round() as i32,
+            y: (y * scale).round() as i32,
+        };
+        if !unsafe { ClientToScreen(hwnd, &mut point) }.as_bool() {
+            return None;
+        }
+        Some(point)
+    }
+
+    /// Begin infinite scrubbing during a real left-button drag.
+    pub fn engage() -> Option<(f64, f64)> {
+        if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0 {
+            return None;
+        }
+        let pos = cursor_pos()?;
+        unsafe {
+            ShowCursor(false);
+        }
+        Some((pos.x as f64, pos.y as f64))
+    }
+
+    /// Hide the cursor and park it inside the active window for mouse-look.
+    pub fn engage_pointer_lock(
+        window_point: Option<(f64, f64)>,
+    ) -> Option<((f64, f64), (f64, f64), bool)> {
+        let hwnd = active_window()?;
+        let original = cursor_pos()?;
+        let target = window_lock_point(hwnd, window_point).unwrap_or(original);
+        unsafe {
+            ShowCursor(false);
+        }
+        let clipped = client_clip_rect(hwnd).is_some_and(|rect| {
+            unsafe { ClipCursor(Some(&rect as *const RECT)) }.is_ok()
+        });
+        unsafe {
+            if SetCursorPos(target.x, target.y).is_err() {
+                if clipped {
+                    let _ = ClipCursor(None);
+                }
+                ShowCursor(true);
+                return None;
+            }
+        }
+        Some((
+            (original.x as f64, original.y as f64),
+            (target.x as f64, target.y as f64),
+            clipped,
+        ))
+    }
+
+    /// Horizontal motion since the last sample, in logical points.
+    pub fn delta_x(anchor: (f64, f64)) -> Option<f64> {
+        let pos = cursor_pos()?;
+        let dx = pos.x as f64 - anchor.0;
+        recenter(anchor, pos);
+        Some(dx / input_scale())
+    }
+
+    /// Mouse-look motion since the last sample, in logical points.
+    pub fn delta_xy(lock: (f64, f64)) -> Option<(f64, f64)> {
+        let pos = cursor_pos()?;
+        let delta = (pos.x as f64 - lock.0, pos.y as f64 - lock.1);
+        recenter(lock, pos);
+        let scale = input_scale();
+        Some((delta.0 / scale, delta.1 / scale))
+    }
+
+    /// Restore clipping and position, and balance the one `ShowCursor(false)` call.
+    pub fn release(anchor: (f64, f64), clipped: bool) {
+        unsafe {
+            if clipped {
+                let _ = ClipCursor(None);
+            }
+            let _ = SetCursorPos(anchor.0.round() as i32, anchor.1.round() as i32);
+            ShowCursor(true);
+        }
+    }
+}
+
 impl InfiniteDrag {
     pub fn new() -> Self {
         Self {
@@ -234,16 +400,27 @@ impl InfiniteDrag {
                 self.last_event.set(Some(stamp));
             }
         }
+        #[cfg(all(windows, not(test)))]
+        {
+            if let Some(anchor) = win32::engage() {
+                self.anchor = Some(anchor);
+            }
+        }
     }
 
     pub fn take_delta_x(&self) -> Option<f64> {
-        self.anchor?;
         #[cfg(all(target_os = "macos", not(test)))]
         {
+            self.anchor?;
             Some(dedup_delta(&self.last_event, macos::delta_x(), 0.0))
         }
-        #[cfg(not(all(target_os = "macos", not(test))))]
+        #[cfg(all(windows, not(test)))]
         {
+            win32::delta_x(self.anchor?)
+        }
+        #[cfg(not(any(all(target_os = "macos", not(test)), all(windows, not(test)))))]
+        {
+            self.anchor?;
             None
         }
     }
@@ -253,7 +430,9 @@ impl InfiniteDrag {
         if let Some(anchor) = self.anchor.take() {
             #[cfg(all(target_os = "macos", not(test)))]
             macos::release(anchor);
-            #[cfg(not(all(target_os = "macos", not(test))))]
+            #[cfg(all(windows, not(test)))]
+            win32::release(anchor, false);
+            #[cfg(not(any(all(target_os = "macos", not(test)), all(windows, not(test)))))]
             let _ = anchor;
         }
     }
@@ -265,16 +444,20 @@ impl Drop for InfiniteDrag {
     }
 }
 
-/// Modal pointer lock for 3D Fly navigation on macOS.
+/// Modal pointer lock for 3D Fly navigation.
 ///
-/// Hides and disassociates the hardware cursor while parked inside the viewer
-/// so mouse-look reads unbounded raw hardware `(deltaX, deltaY)` without moving
-/// the actual OS cursor across panels or screen edges. Dropping the guard always
-/// restores the original cursor position, re-associates motion, and unhides the
-/// cursor. Under `#[cfg(test)]` or non-macOS targets, this is a safe no-op.
+/// On macOS this hides and disassociates the hardware cursor while parked inside
+/// the viewer, reading unbounded raw hardware `(deltaX, deltaY)`. On Windows it
+/// hides the cursor, confines it to the active window, and re-centres it on
+/// the same in-window anchor after each position delta. Dropping the guard
+/// always restores the original cursor
+/// position and unhides it. Under `#[cfg(test)]` or other targets, this is a
+/// safe no-op.
 #[derive(Debug, Default)]
 pub struct PointerLock {
     anchor: Option<(f64, f64)>,
+    lock_point: Cell<Option<(f64, f64)>>,
+    cursor_clipped: Cell<bool>,
     last_event: Cell<Option<EventStamp>>,
 }
 
@@ -282,6 +465,8 @@ impl PointerLock {
     pub fn new() -> Self {
         Self {
             anchor: None,
+            lock_point: Cell::new(None),
+            cursor_clipped: Cell::new(false),
             last_event: Cell::new(None),
         }
     }
@@ -297,7 +482,15 @@ impl PointerLock {
                 self.last_event.set(stamp);
             }
         }
-        #[cfg(not(all(target_os = "macos", not(test))))]
+        #[cfg(all(windows, not(test)))]
+        {
+            if let Some((anchor, lock, clipped)) = win32::engage_pointer_lock(window_point) {
+                self.anchor = Some(anchor);
+                self.lock_point.set(Some(lock));
+                self.cursor_clipped.set(clipped);
+            }
+        }
+        #[cfg(not(any(all(target_os = "macos", not(test)), all(windows, not(test)))))]
         let _ = window_point;
     }
 
@@ -306,23 +499,35 @@ impl PointerLock {
     }
 
     pub fn take_delta(&self) -> Option<(f64, f64)> {
-        self.anchor?;
         #[cfg(all(target_os = "macos", not(test)))]
         {
+            self.anchor?;
             Some(dedup_delta(&self.last_event, macos::delta_xy(), (0.0, 0.0)))
         }
-        #[cfg(not(all(target_os = "macos", not(test))))]
+        #[cfg(all(windows, not(test)))]
         {
+            self.anchor?;
+            win32::delta_xy(self.lock_point.get()?)
+        }
+        #[cfg(not(any(all(target_os = "macos", not(test)), all(windows, not(test)))))]
+        {
+            self.anchor?;
             None
         }
     }
 
     pub fn release(&mut self) {
         self.last_event.set(None);
+        self.lock_point.set(None);
+        let clipped = self.cursor_clipped.replace(false);
+        #[cfg(not(all(windows, not(test))))]
+        let _ = clipped;
         if let Some(anchor) = self.anchor.take() {
             #[cfg(all(target_os = "macos", not(test)))]
             macos::release(anchor);
-            #[cfg(not(all(target_os = "macos", not(test))))]
+            #[cfg(all(windows, not(test)))]
+            win32::release(anchor, clipped);
+            #[cfg(not(any(all(target_os = "macos", not(test)), all(windows, not(test)))))]
             let _ = anchor;
         }
     }
