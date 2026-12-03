@@ -4946,6 +4946,10 @@ mod layer_drag_profile {
         let mut uncached = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         let mut cached = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         let mut phases = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for id in ids {
+            select(id);
+            refresh(cx, false);
+        }
         for _ in 0..(fixture::STEPS / ids.len()) {
             for (i, id) in ids.into_iter().enumerate() {
                 let publication = select(id);
