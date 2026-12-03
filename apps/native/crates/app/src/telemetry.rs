@@ -197,12 +197,128 @@ fn follow_activity() {
         pm_telemetry::set_active(objc2_app_kit::NSApplication::sharedApplication(mtm).isActive());
     }
 }
-/// See the macOS variant: activity follows WM_ACTIVATE once the backend
-/// reports it; the watchdog treats the app as active until then.
+/// One change of the foreground window, as `on_foreground` reports it.
+#[cfg(windows)]
+pub(crate) struct Foreground {
+    /// The new foreground window belongs to this process.
+    pub ours: bool,
+    /// Whether `ours` changed with this foreground window (the moments
+    /// activation is gained or lost).
+    pub switched: bool,
+    /// A mouse button was down at the switch.
+    pub mouse: bool,
+    /// A menu/Win/Tab key was down at the switch.
+    pub keyboard: bool,
+    /// The new foreground window.
+    pub window: pm_shell::NativeWindow,
+}
+
+/// The one foreground observer of the process: a `SetWinEventHook` on the
+/// main thread (GPUI's message loop delivers out-of-context callbacks
+/// there), installed on the first call and kept for the process. Every
+/// listener is main-thread init code, so plain thread-locals carry them.
+#[cfg(windows)]
+pub(crate) fn on_foreground(f: impl Fn(&Foreground) + 'static) {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Accessibility::SetWinEventHook;
+    // The windows crate doesn't generate the event constants.
+    const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+    const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    thread_local! {
+        static LISTENERS: RefCell<Vec<Rc<dyn Fn(&Foreground)>>> = Default::default();
+        static OURS: Cell<bool> = const { Cell::new(false) };
+        static INSTALLED: Cell<bool> = const { Cell::new(false) };
+    }
+    /// Whether `hwnd` is one of this process's windows.
+    fn is_ours(hwnd: HWND) -> bool {
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        pid == unsafe { windows::Win32::System::Threading::GetCurrentProcessId() }
+    }
+    unsafe extern "system" fn foreground(
+        _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+        event: u32,
+        hwnd: HWND,
+        _object: i32,
+        _child: i32,
+        _thread: u32,
+        _time: u32,
+    ) {
+        if event != EVENT_SYSTEM_FOREGROUND {
+            return;
+        }
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RWIN, VK_TAB,
+        };
+        let down = |key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| {
+            (unsafe { GetAsyncKeyState(key.0 as i32) } as u16) & 0x8000 != 0
+        };
+        let ours = is_ours(hwnd);
+        let switched = OURS.with(|slot| {
+            let before = slot.get();
+            slot.set(ours);
+            ours != before
+        });
+        let change = Foreground {
+            ours,
+            switched,
+            mouse: down(VK_LBUTTON) || down(VK_RBUTTON),
+            keyboard: down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN) || down(VK_TAB),
+            window: pm_shell::NativeWindow(hwnd),
+        };
+        // Cloned first: a listener may register a listener of its own.
+        let listeners = LISTENERS.with(|list| list.borrow().clone());
+        for listener in listeners {
+            listener(&change);
+        }
+    }
+    if !INSTALLED.with(|i| i.replace(true)) {
+        OURS.with(|slot| slot.set(is_ours(unsafe { GetForegroundWindow() })));
+        // The hook lives for the process: it is never unhooked.
+        unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(foreground),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+        }
+    }
+    LISTENERS.with(|list| list.borrow_mut().push(Rc::new(f)));
+}
+
+/// See the macOS variant: activity follows the foreground window (ours or
+/// not), and while a window of ours is foreground, whether Settings is it —
+/// the watchdog counts hangs only while the app is active.
 #[cfg(windows)]
 fn follow_activity() {
-    pm_telemetry::set_active(true);
-    pm_shell::pending("telemetry activity");
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    let foreground = unsafe { GetForegroundWindow() };
+    unsafe {
+        GetWindowThreadProcessId(foreground, Some(&mut pid));
+    }
+    pm_telemetry::set_active(pid == unsafe {
+        windows::Win32::System::Threading::GetCurrentProcessId()
+    });
+    on_foreground(|f| {
+        if f.switched {
+            pm_telemetry::set_active(f.ours);
+        }
+        if f.ours {
+            pm_telemetry::note_settings_key(pm_shell::settings_window::is_settings(&f.window));
+        }
+    });
 }
 
 /// An open on its way: reported once its first publication arrives (the

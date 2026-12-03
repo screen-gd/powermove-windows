@@ -193,9 +193,16 @@ fn report_activation() {
     };
     std::mem::forget(token);
 }
+/// See the macOS variant: the foreground observer (`telemetry::on_foreground`)
+/// stands in for the application-active notification, with the mouse button
+/// or key held at the switch naming the event.
 #[cfg(windows)]
 fn report_activation() {
-    pm_shell::pending("diag activation");
+    crate::telemetry::on_foreground(|f| {
+        if f.switched && f.ours {
+            line(serde_json::json!({"app": "became_active", "event": if f.mouse {"mouse"} else if f.keyboard {"keyboard"} else {"none"}}));
+        }
+    });
 }
 
 /// Main-thread responsiveness: a foreground task asks for a 5 ms timer and

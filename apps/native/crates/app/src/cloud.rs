@@ -1968,10 +1968,33 @@ fn follow_activation(cx: &mut App) {
     })
     .detach();
 }
-/// See the macOS variant: no activation notification exists yet.
+/// See the macOS variant: the foreground observer (`telemetry::on_foreground`)
+/// stands in for the application-active notification.
 #[cfg(windows)]
-fn follow_activation(_cx: &mut App) {
-    pm_shell::pending("cloud follow_activation");
+fn follow_activation(cx: &mut App) {
+    let (tx, rx) = async_channel::unbounded::<()>();
+    crate::telemetry::on_foreground(move |f| {
+        if f.switched && f.ours {
+            let _ = tx.try_send(());
+        }
+    });
+    cx.spawn(async move |cx| {
+        while rx.recv().await.is_ok() {
+            cx.update(|cx| {
+                let Some(cloud) = cx.try_global::<Cloud>() else {
+                    return;
+                };
+                let stale = cloud
+                    .billing
+                    .read_at
+                    .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(300));
+                if cloud.billing.waiting.is_some() || stale {
+                    refresh_billing(cx);
+                }
+            });
+        }
+    })
+    .detach();
 }
 
 /// Settings › Account › Sign Out, and Home's account menu. Signing out is
