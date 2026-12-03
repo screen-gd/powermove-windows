@@ -663,17 +663,25 @@ fn agent_apps_get_powermove_added_and_removed_in_their_own_settings_only() {
     let profile = tempfile::tempdir().unwrap();
     let applications = home.path().join("Applications");
     std::fs::create_dir_all(home.path().join(".cursor")).unwrap();
-    std::fs::create_dir_all(home.path().join("Library/Application Support/Claude")).unwrap();
+    #[cfg(not(windows))]
+    let claude_dir = "Library/Application Support/Claude";
+    #[cfg(windows)]
+    let claude_dir = "AppData/Roaming/Claude";
+    std::fs::create_dir_all(home.path().join(claude_dir)).unwrap();
     // A hand-made server in Claude's settings must survive.
     let claude = home
         .path()
-        .join("Library/Application Support/Claude/claude_desktop_config.json");
+        .join(claude_dir)
+        .join("claude_desktop_config.json");
     std::fs::write(
         &claude,
         r#"{"mcpServers":{"mine":{"command":"/usr/bin/true"}}}"#,
     )
     .unwrap();
+    #[cfg(not(windows))]
     let app = PathBuf::from("/Applications/Powermove.app/Contents/MacOS/powermove-native");
+    #[cfg(windows)]
+    let app = applications.join("Powermove/powermove-native.exe");
     let r = registration(profile.path(), home.path(), &applications, app).unwrap();
     let state = |r: &pm_mcp::registration::Registration, id: &str| {
         r.inspect()["clients"]
