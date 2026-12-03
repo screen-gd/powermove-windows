@@ -1181,7 +1181,7 @@ pub fn fork(
         &dest.join("manifest.json"),
         &pretty(&Value::Object(rewritten)),
     )?;
-    File::open(&dest)?.sync_all()?;
+    crate::platform::open_dir(&dest)?.sync_all()?;
     // The fork's starting point is Powermove's version (recorded from the
     // stage, which is only read), so the agent's version on top holds exactly
     // what the agent changed.

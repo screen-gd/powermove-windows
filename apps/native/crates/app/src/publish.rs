@@ -140,11 +140,16 @@ fn open_at(dir: &File, name: &CString, flags: i32) -> std::io::Result<File> {
     if flags & libc::O_DIRECTORY != 0 && !meta.is_dir() {
         return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory));
     }
-    File::open(&entry)
+    if meta.is_dir() {
+        pm_native_migrate::platform::open_dir(&entry)
+    } else {
+        File::open(&entry)
+    }
 }
 /// `<profile>/extensions/<id>`, held open. A link in its place is refused.
 fn open_folder(profile: &Path, id: &str) -> Result<File, String> {
-    let extensions = File::open(profile.join("extensions")).map_err(|_| UNREADABLE)?;
+    let extensions = pm_native_migrate::platform::open_dir(&profile.join("extensions"))
+        .map_err(|_| UNREADABLE)?;
     let folder = open_at(
         &extensions,
         &name(id).map_err(|_| UNREADABLE)?,
@@ -554,7 +559,7 @@ pub(crate) fn import_folder(profile: &Path, selected: &Path) -> Result<String, S
     let folder_bytes = folder.as_bytes().to_vec();
     #[cfg(windows)]
     let folder_bytes = folder.to_string_lossy().into_owned().into_bytes();
-    let parent = File::open(parent).map_err(|_| UNREADABLE)?;
+    let parent = pm_native_migrate::platform::open_dir(parent).map_err(|_| UNREADABLE)?;
     let root = open_at(
         &parent,
         &CString::new(folder_bytes).map_err(|_| UNREADABLE)?,
@@ -1247,7 +1252,7 @@ pub(crate) fn store_publish_fixture(profile: &Path, needs_fix: bool) -> Prepared
         plan,
         handle: "fixture".into(),
         publisher_id: "synthetic".into(),
-        root: File::open(profile).unwrap(),
+        root: pm_native_migrate::platform::open_dir(profile).unwrap(),
         inputs: vec![Input {
             path: "index.ts".into(),
             bytes: b"// Extension fixture".to_vec(),
