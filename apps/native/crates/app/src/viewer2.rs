@@ -1156,12 +1156,42 @@ pub fn screens() -> Vec<serde_json::Value> {
 mod popout {
     use super::*;
 
+    /// An embedded pane's state shared between the controller and its view.
+    struct Embed {
+        owner: crate::platform::Native,
+        /// The pane window.
+        hwnd: std::cell::Cell<windows::Win32::Foundation::HWND>,
+        input: RefCell<Option<async_channel::Sender<PaneInput>>>,
+        /// The picture rect inside the pane window, logical px.
+        picture: std::cell::Cell<[f64; 4]>,
+        /// The tile in editor content coords, logical px (the menu anchor).
+        tile: std::cell::Cell<[f64; 4]>,
+        /// The last physical screen rect the pane was placed at.
+        placed: std::cell::Cell<Option<[i32; 4]>>,
+        shown: std::cell::Cell<bool>,
+        menu: RefCell<Option<PaneMenu>>,
+        /// The view needs a re-render (the pump notifies).
+        dirty: std::cell::Cell<bool>,
+    }
+    /// A pane's pull-down: the title shown in its corner, the rows
+    /// (`v4_native::menu_at` options) and what a picked row index does.
+    pub struct PaneMenu {
+        pub title: String,
+        pub options: Vec<serde_json::Value>,
+        pub pick: Rc<dyn Fn(usize)>,
+    }
+
     /// A second viewer on the same engine device, following the editor's
     /// publications and transport. Its window is an owned GPUI window (it
     /// rides above the editor and dies with it, as the Mac's child-ish
     /// titled popout); its frames are the viewer's presented pictures,
     /// polled on a display-phase timer — the Windows analog of the Mac's
-    /// layer + display link + output binding.
+    /// layer + display link + output binding. An embedded pane is the same
+    /// viewer in a borderless `PopUp` window owned by the editor and kept
+    /// exactly over its viewer tile: NOT a WS_CHILD window, because GPUI's
+    /// DirectComposition target is created topmost
+    /// (`CreateTargetForHwnd(hwnd, true)`), so the editor's composition
+    /// paints over any child HWND.
     pub struct Popout {
         /// The popout's window.
         pub window: crate::platform::Native,
@@ -1172,8 +1202,8 @@ mod popout {
         pub output: Rc<std::cell::Cell<Option<pm_engine_service::Output>>>,
         /// Last transport state mirrored from the editor: (playing, ticks).
         pub mirrored: Option<(bool, i64)>,
-        /// `set_link_paused`'s flag, read by the frame pump each tick.
-        paused: Rc<std::cell::Cell<bool>>,
+        /// Some for a Studio 3D pane embedded over the editor's viewer tile.
+        embed: Option<Rc<Embed>>,
     }
 
     /// The latest frame a `PopoutView` has been handed: the shared GPU
@@ -1200,14 +1230,17 @@ mod popout {
         output: Rc<std::cell::Cell<Option<pm_engine_service::Output>>>,
         closed: async_channel::Sender<()>,
         ground: gpui::Rgba,
-        /// `set_link_paused`'s flag; paused ticks present nothing.
-        paused: Rc<std::cell::Cell<bool>>,
+        /// Some for an embedded pane: its picture rect, input and pull-down.
+        embed: Option<Rc<Embed>>,
     }
     impl PopoutView {
         /// Pulls the viewer's newest presented frame into `frame` and asks
         /// for a repaint when it changed. Runs on a timer, so it is the
         /// display tick the Windows viewer doesn't get from a link.
         fn pump(&mut self, cx: &mut gpui::Context<Self>) {
+            if self.embed.as_ref().is_some_and(|e| e.dirty.replace(false)) {
+                cx.notify();
+            }
             let Some(viewer) = self.viewer.borrow().clone() else {
                 return;
             };
@@ -1255,53 +1288,186 @@ mod popout {
             _window: &mut gpui::Window,
             cx: &mut gpui::Context<Self>,
         ) -> impl gpui::IntoElement {
-            use gpui::{IntoElement as _, ParentElement as _, Styled as _};
+            use gpui::{IntoElement as _, InteractiveElement as _, ParentElement as _, Styled as _};
             let frame = self.frame.borrow().clone_view();
-            gpui::div()
+            let canvas = gpui::canvas(
+                move |_, _, _| frame,
+                move |bounds, frame, window, _| {
+                    let Some(frame) = frame else {
+                        return;
+                    };
+                    let (iw, ih) = frame.pixels;
+                    if iw <= 0. || ih <= 0. {
+                        return;
+                    }
+                    let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                    let fit = (bw / iw).min(bh / ih);
+                    let (w, h) = (iw * fit, ih * fit);
+                    let image_bounds = gpui::Bounds::new(
+                        gpui::point(
+                            bounds.origin.x + gpui::px((bw - w) / 2.),
+                            bounds.origin.y + gpui::px((bh - h) / 2.),
+                        ),
+                        gpui::size(gpui::px(w), gpui::px(h)),
+                    );
+                    if let Some(gpu) = frame.gpu {
+                        window.paint_surface(
+                            image_bounds,
+                            gpui::SurfaceSource::WindowsShared(gpu),
+                        );
+                    } else if let Some(cpu) = frame.cpu {
+                        let _ = window.paint_image(
+                            bounds,
+                            image_bounds,
+                            gpui::Corners::all(gpui::px(0.)),
+                            0.,
+                            cpu,
+                            0,
+                            false,
+                        );
+                    }
+                },
+            )
+            .size_full();
+            let Some(embed) = self.embed.clone() else {
+                return gpui::div()
+                    .size_full()
+                    .bg(self.ground)
+                    .child(canvas)
+                    .into_any_element();
+            };
+            // An embedded pane covers its whole tile and paints the
+            // viewer's ground; the picture is contain-fitted inside the
+            // picture rect (the Mac's backdrop view and fitted NSView).
+            let picture = embed.picture.get();
+            let mut root = gpui::div()
+                .relative()
                 .size_full()
                 .bg(self.ground)
                 .child(
-                    gpui::canvas(
-                        move |_, _, _| frame,
-                    move |bounds, frame, window, _| {
-                        let Some(frame) = frame else {
-                            return;
-                        };
-                        let (iw, ih) = frame.pixels;
-                        if iw <= 0. || ih <= 0. {
-                            return;
-                        }
-                        let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                        let fit = (bw / iw).min(bh / ih);
-                        let (w, h) = (iw * fit, ih * fit);
-                        let image_bounds = gpui::Bounds::new(
-                            gpui::point(
-                                bounds.origin.x + gpui::px((bw - w) / 2.),
-                                bounds.origin.y + gpui::px((bh - h) / 2.),
-                            ),
-                            gpui::size(gpui::px(w), gpui::px(h)),
-                        );
-                        if let Some(gpu) = frame.gpu {
-                            window.paint_surface(
-                                image_bounds,
-                                gpui::SurfaceSource::WindowsShared(gpu),
-                            );
-                        } else if let Some(cpu) = frame.cpu {
-                            let _ = window.paint_image(
-                                bounds,
-                                image_bounds,
-                                gpui::Corners::all(gpui::px(0.)),
-                                0.,
-                                cpu,
-                                0,
-                                false,
-                            );
-                        }
-                    },
-                    )
-                    .size_full(),
+                    gpui::div()
+                        .absolute()
+                        .left(gpui::px(picture[0] as f32))
+                        .top(gpui::px(picture[1] as f32))
+                        .w(gpui::px(picture[2].max(1.) as f32))
+                        .h(gpui::px(picture[3].max(1.) as f32))
+                        .child(canvas),
                 )
-                .into_any_element()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, e: &gpui::MouseDownEvent, _, _| {
+                        this.send_input(PaneInput::Down(this.uv(e.position)));
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, _| {
+                    if e.pressed_button == Some(gpui::MouseButton::Left) {
+                        this.send_input(PaneInput::Drag(this.uv(e.position)));
+                    }
+                }))
+                .on_mouse_up(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, e: &gpui::MouseUpEvent, _, _| {
+                        this.send_input(PaneInput::Up(this.uv(e.position)));
+                    }),
+                )
+                .on_scroll_wheel(cx.listener(|this, e: &gpui::ScrollWheelEvent, _, _| {
+                    // A mouse wheel reports lines; a trackpad reports points.
+                    let dy = match e.delta {
+                        gpui::ScrollDelta::Lines(l) => l.y * 10.,
+                        gpui::ScrollDelta::Pixels(p) => f32::from(p.y),
+                    };
+                    this.send_input(PaneInput::Scroll(dy as f64));
+                }));
+            if let Some(menu) = embed.menu.borrow().as_ref() {
+                // The pull-down opens in the EDITOR window: `menu_at` needs
+                // a window with an installed pm_shell host, and a menu is a
+                // topmost PopUp itself, so it shows above this pane.
+                let title = menu.title.clone();
+                let options = menu.options.clone();
+                let pick = menu.pick.clone();
+                let owner = embed.owner;
+                let tile = embed.tile.get();
+                let at = [tile[0] + picture[0] + 6., tile[1] + picture[1] + 6.];
+                root = root.child(
+                    gpui::div()
+                        .absolute()
+                        .left(gpui::px((picture[0] + 6.) as f32))
+                        .top(gpui::px((picture[1] + 6.) as f32))
+                        .px(gpui::px(6.))
+                        .py(gpui::px(2.))
+                        .rounded(gpui::px(4.))
+                        .bg(gpui::rgba(0x00000099))
+                        .text_color(gpui::rgb(0xffffff))
+                        .text_size(gpui::px(11.))
+                        .child(title)
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |_this, _e, _window, cx| {
+                                cx.stop_propagation();
+                                let options = options.clone();
+                                let pick = pick.clone();
+                                cx.defer(move |cx| {
+                                    let handle = cx.windows().into_iter().find(|handle| {
+                                        handle
+                                            .update(cx, |_, window, _| {
+                                                matches!(
+                                                    raw_window_handle::HasWindowHandle::window_handle(window).map(|h| h.as_raw()),
+                                                    Ok(raw_window_handle::RawWindowHandle::Win32(h))
+                                                        if h.hwnd.get() as *mut std::ffi::c_void == owner.0.0
+                                                )
+                                            })
+                                            .unwrap_or(false)
+                                    });
+                                    let Some(handle) = handle else {
+                                        return;
+                                    };
+                                    let bounds = gpui::Bounds::new(
+                                        gpui::point(
+                                            gpui::px(at[0] as f32),
+                                            gpui::px(at[1] as f32),
+                                        ),
+                                        gpui::size(gpui::px(1.), gpui::px(20.)),
+                                    );
+                                    let _ = handle.update(cx, move |_, window, cx| {
+                                        crate::v4_native::menu_at(
+                                            window,
+                                            &options,
+                                            crate::v4_native::Place::Below(bounds),
+                                            cx,
+                                            move |i, _| {
+                                                if let Some(i) = i {
+                                                    pick(i);
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            }),
+                        ),
+                );
+            }
+            root.into_any_element()
+        }
+    }
+    impl PopoutView {
+        /// A pointer position as the pane's normalized coordinates
+        /// (top-left origin) inside its picture.
+        fn uv(&self, position: gpui::Point<gpui::Pixels>) -> [f64; 2] {
+            let picture = self.embed.as_ref().map_or([0., 0., 1., 1.], |e| e.picture.get());
+            [
+                ((f32::from(position.x) as f64 - picture[0]) / picture[2].max(1.)).clamp(0., 1.),
+                ((f32::from(position.y) as f64 - picture[1]) / picture[3].max(1.)).clamp(0., 1.),
+            ]
+        }
+        /// One pane input event to the controller's channel (dropped when
+        /// nobody listens, as the Mac's `input` ivar).
+        fn send_input(&self, input: PaneInput) {
+            let Some(embed) = &self.embed else {
+                return;
+            };
+            if let Some(tx) = &*embed.input.borrow() {
+                let _ = tx.try_send(input);
+            }
         }
     }
     /// The owned frame struct behind `Rc<RefCell<_>>`: cloned views are
@@ -1332,7 +1498,6 @@ mod popout {
             let viewer: Rc<RefCell<Option<pm_engine_service::Viewer>>> = Default::default();
             let output: Rc<std::cell::Cell<Option<pm_engine_service::Output>>> = Default::default();
             let frame: Rc<RefCell<PopoutFrame>> = Default::default();
-            let paused: Rc<std::cell::Cell<bool>> = Default::default();
             let (closed, rx) = async_channel::bounded(1);
             let ground = gpui::rgb(
                 pm_design::Tokens::new(Default::default(), Default::default())
@@ -1345,12 +1510,7 @@ mod popout {
                 )),
             );
             let title = title.to_owned();
-            let (v2, o2, f2, p2) = (
-                viewer.clone(),
-                output.clone(),
-                frame.clone(),
-                paused.clone(),
-            );
+            let (v2, o2, f2) = (viewer.clone(), output.clone(), frame.clone());
             let hwnd_out2 = hwnd_out.clone();
             let handle = cx.open_window(
                 WindowOptions {
@@ -1395,7 +1555,7 @@ mod popout {
                         }
                     }
                     window.set_window_title(&title);
-                    let (v3, o3, f3, p3) = (v2.clone(), o2.clone(), f2.clone(), p2.clone());
+                    let (v3, o3, f3) = (v2.clone(), o2.clone(), f2.clone());
                     cx.new(|cx| {
                         // The close button answers `closed` once, then the
                         // window goes (as `windowWillClose:` on the Mac).
@@ -1430,17 +1590,12 @@ mod popout {
                         )
                         .detach();
                         // The frame pump: vsync-paced polling of the
-                        // viewer's presented status (`set_link_paused`
-                        // gates it, as the link's pause does).
-                        let p4 = p3.clone();
+                        // viewer's presented status.
                         cx.spawn(async move |this, cx| {
                             loop {
                                 cx.background_executor()
                                     .timer(std::time::Duration::from_millis(16))
                                     .await;
-                                if p4.get() {
-                                    continue;
-                                }
                                 if this.update(cx, |v, cx| v.pump(cx)).is_err() {
                                     break;
                                 }
@@ -1453,7 +1608,7 @@ mod popout {
                             output: o3,
                             closed,
                             ground,
-                            paused: p3,
+                            embed: None,
                         }
                     })
                 },
@@ -1465,9 +1620,236 @@ mod popout {
                 viewer,
                 output,
                 mirrored: None,
-                paused,
+                embed: None,
             };
             Ok((popout, rx))
+        }
+        /// A Studio 3D pane over the editor's viewer tile: a borderless
+        /// `PopUp` window owned by the editor (never a child window — see
+        /// `Popout`), kept exactly over the tile in screen coordinates by
+        /// `place`. `WS_EX_NOACTIVATE` keeps its clicks from taking
+        /// activation or the keyboard from the editor.
+        pub fn embed<D>(
+            _device: &D,
+            owner: crate::platform::Native,
+            cx: &mut gpui::App,
+        ) -> anyhow::Result<Self> {
+            use gpui::*;
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GWL_EXSTYLE, GWL_HWNDPARENT, GetWindowLongPtrW, HWND_NOTOPMOST, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE,
+            };
+            let layer = pm_engine_service::Layer::new();
+            let viewer: Rc<RefCell<Option<pm_engine_service::Viewer>>> = Default::default();
+            let output: Rc<std::cell::Cell<Option<pm_engine_service::Output>>> = Default::default();
+            let frame: Rc<RefCell<PopoutFrame>> = Default::default();
+            // Panes never close on their own; the channel is only the
+            // shape `open` shares.
+            let (closed, _) = async_channel::bounded(1);
+            let ground = gpui::rgb(
+                pm_design::Tokens::new(Default::default(), Default::default())
+                    .colors
+                    .viewer,
+            );
+            let embed = Rc::new(Embed {
+                owner,
+                hwnd: std::cell::Cell::new(HWND(std::ptr::null_mut())),
+                input: Default::default(),
+                picture: std::cell::Cell::new([0., 0., 1., 1.]),
+                tile: std::cell::Cell::new([0.; 4]),
+                placed: std::cell::Cell::new(None),
+                shown: std::cell::Cell::new(false),
+                menu: Default::default(),
+                dirty: std::cell::Cell::new(true),
+            });
+            let hwnd_out: Rc<std::cell::Cell<crate::platform::Native>> = Rc::new(
+                std::cell::Cell::new(pm_shell::NativeWindow(HWND(std::ptr::null_mut()))),
+            );
+            let (v2, o2, f2) = (viewer.clone(), output.clone(), frame.clone());
+            let hwnd_out2 = hwnd_out.clone();
+            let embed2 = embed.clone();
+            let handle = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(16.), px(9.)),
+                    ))),
+                    titlebar: None,
+                    is_resizable: false,
+                    is_movable: false,
+                    is_minimizable: false,
+                    kind: WindowKind::PopUp,
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    if let Ok(raw_window_handle::RawWindowHandle::Win32(h)) =
+                        raw_window_handle::HasWindowHandle::window_handle(window)
+                            .map(|h| h.as_raw())
+                    {
+                        let hwnd = HWND(h.hwnd.get() as *mut _);
+                        hwnd_out2.set(pm_shell::NativeWindow(hwnd));
+                        embed2.hwnd.set(hwnd);
+                        unsafe {
+                            // Owned by the editor: it rides above it and
+                            // dies with it, as the Mac's in-window view.
+                            SetWindowLongPtrW(hwnd, GWL_HWNDPARENT, owner.0.0 as isize);
+                            // GPUI gives a PopUp WS_EX_TOPMOST, which would
+                            // float the pane over other apps; drop it.
+                            let _ = SetWindowPos(
+                                hwnd,
+                                Some(HWND_NOTOPMOST),
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                            // Clicks never take activation or the keyboard
+                            // from the editor.
+                            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                            SetWindowLongPtrW(
+                                hwnd,
+                                GWL_EXSTYLE,
+                                style | WS_EX_NOACTIVATE.0 as isize,
+                            );
+                        }
+                    }
+                    let (v3, o3, f3) = (v2.clone(), o2.clone(), f2.clone());
+                    let embed3 = embed2.clone();
+                    cx.new(|cx| {
+                        // The frame pump: vsync-paced polling of the
+                        // viewer's presented status.
+                        cx.spawn(async move |this, cx| {
+                            loop {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(16))
+                                    .await;
+                                if this
+                                    .update(cx, |v: &mut PopoutView, cx| v.pump(cx))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                        PopoutView {
+                            frame: f3,
+                            viewer: v3,
+                            output: o3,
+                            closed,
+                            ground,
+                            embed: Some(embed3),
+                        }
+                    })
+                },
+            );
+            let _handle = handle?;
+            Ok(Self {
+                window: hwnd_out.get(),
+                layer,
+                viewer,
+                output,
+                mirrored: None,
+                embed: Some(embed),
+            })
+        }
+        /// Places an embedded pane over its tile: `rect` is the picture and
+        /// `tile` the pane's tile, both `[x, y, w, h]` in editor content
+        /// logical px, top-left origin. The window covers the whole tile in
+        /// screen coordinates; the picture is contain-fitted inside `rect`.
+        /// Cheap to call every display tick: Win32 is touched only on a
+        /// change.
+        pub fn place(&self, rect: [f64; 4], tile: [f64; 4]) {
+            use windows::Win32::Foundation::POINT;
+            use windows::Win32::Graphics::Gdi::ClientToScreen;
+            use windows::Win32::UI::HiDpi::GetDpiForWindow;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                IsIconic, IsWindowVisible, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+                SetWindowPos,
+            };
+            let Some(embed) = &self.embed else {
+                return;
+            };
+            let owner = embed.owner.0;
+            unsafe {
+                if IsIconic(owner).as_bool() || !IsWindowVisible(owner).as_bool() {
+                    self.hide();
+                    return;
+                }
+            }
+            let scale = unsafe { GetDpiForWindow(owner) } as f64 / 96.;
+            let mut origin = POINT::default();
+            unsafe {
+                let _ = ClientToScreen(owner, &mut origin);
+            }
+            let x = (origin.x as f64 + tile[0] * scale).round() as i32;
+            let y = (origin.y as f64 + tile[1] * scale).round() as i32;
+            let w = (tile[2] * scale).round().max(1.) as i32;
+            let h = (tile[3] * scale).round().max(1.) as i32;
+            let physical = [x, y, w, h];
+            if embed.placed.get() != Some(physical) || !embed.shown.get() {
+                unsafe {
+                    let _ = SetWindowPos(
+                        embed.hwnd.get(),
+                        None,
+                        x,
+                        y,
+                        w,
+                        h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+                embed.placed.set(Some(physical));
+                embed.shown.set(true);
+            }
+            let picture = [rect[0] - tile[0], rect[1] - tile[1], rect[2], rect[3]];
+            if embed.picture.get() != picture || embed.tile.get() != tile {
+                embed.picture.set(picture);
+                embed.tile.set(tile);
+                embed.dirty.set(true);
+            }
+            let output = pm_engine_service::Output {
+                width: (rect[2] * scale).round().max(1.) as u32,
+                height: (rect[3] * scale).round().max(1.) as u32,
+                display: 0,
+                headroom: 1.,
+                crop: None,
+            };
+            if self.output.get() != Some(output) {
+                self.output.set(Some(output));
+                if let Some(v) = &*self.viewer.borrow() {
+                    let _ = v.configure(output);
+                }
+            }
+        }
+        /// Takes an embedded pane off screen until it is placed again.
+        pub fn hide(&self) {
+            use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+            let Some(embed) = &self.embed else {
+                return;
+            };
+            if embed.shown.replace(false) {
+                unsafe {
+                    let _ = ShowWindow(embed.hwnd.get(), SW_HIDE);
+                }
+            }
+        }
+        /// Where an embedded pane's pointer input goes.
+        pub fn listen(&self, input: async_channel::Sender<PaneInput>) {
+            if let Some(embed) = &self.embed {
+                *embed.input.borrow_mut() = Some(input);
+            }
+        }
+        /// The pane's pull-down (title, rows, pick); drawn in its corner.
+        pub fn set_menu(&self, menu: PaneMenu) {
+            if let Some(embed) = &self.embed {
+                *embed.menu.borrow_mut() = Some(menu);
+                embed.dirty.set(true);
+            }
         }
         /// Attach the popout's viewer to its output; old viewers retire.
         pub fn bind(&mut self, viewer: pm_engine_service::Viewer, _hz: f64) {
@@ -1486,10 +1868,14 @@ mod popout {
             }
         }
         /// Stops feeds and retires the viewer; the window closes (WM_CLOSE
-        /// through the normal path, as the Mac's `window.close()`).
+        /// through the normal path, as the Mac's `window.close()`). A pane
+        /// drops its input channel with it.
         pub fn shutdown(self) {
             if let Some(v) = self.viewer.borrow_mut().take() {
                 v.retire();
+            }
+            if let Some(embed) = &self.embed {
+                embed.input.borrow_mut().take();
             }
             pm_shell::request_close(&self.window);
         }
@@ -1504,21 +1890,10 @@ mod popout {
                 crop: None,
             })
         }
-        /// Pause/resume the frame pump (`set_link_paused`).
-        pub fn set_link_paused(&self, paused: bool) {
-            self.paused.set(paused);
-        }
-        /// Studio panes' in-window viewer: a pane paints inside the editor
-        /// surface, which has no equivalent yet — studio panes stay off.
-        pub fn embed(&mut self, _window: &crate::platform::Native) {
-            pm_shell::pending("popout embed");
-        }
-        /// Route pane pointer/scroll input to the viewer.
-        pub fn listen(&self, _input: async_channel::Sender<PaneInput>) {}
-        /// Place the popout's layer within its window.
-        pub fn place(&self, _rect: [f64; 4], _tile: [f64; 4]) {}
-        /// Hide the popout without tearing down.
-        pub fn hide(&self) {}
+        /// The Windows pump pulls presented frames whether or not the
+        /// transport runs (scrubs present while stopped), so there is no
+        /// link to pause — the Mac's `set_link_paused` is a no-op here.
+        pub fn set_link_paused(&self, _paused: bool) {}
     }
     /// A display on the system: monitor handle, work area (the Mac's
     /// `visibleFrame` — the desktop minus taskbars), frame and refresh.
