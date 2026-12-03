@@ -6271,6 +6271,7 @@ dependencies = [
  "tar",
  "tempfile",
  "url",
+ "windows 0.62.2",
 ]
 
 [[package]]
