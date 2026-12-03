@@ -55,7 +55,7 @@ pub use win::text;
 #[cfg(windows)]
 pub use win::host::{for_native as host_for_native, for_window as host_for_window};
 #[cfg(windows)]
-pub use win::{dialog_hwnds, register_dialog};
+pub use win::{apply_appearance, dialog_hwnds, register_dialog};
 #[cfg(windows)]
 pub use win::sheet;
 #[cfg(windows)]
@@ -133,6 +133,7 @@ pub use win::{
     quit_blocker_window, region_pick, request_close, resize_from_top,
     screen_pixels,
     send_menu_command, set_extension_menus, set_quit_hook, set_viewer_menu, set_viewer_preference,
+    settings,
     show_in_tab_group, system_accent, viewer_preference, viewer_slot,
     viewer_window, window_backdrop, window_shown,
 };

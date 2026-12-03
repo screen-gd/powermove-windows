@@ -1560,7 +1560,7 @@ impl Controller {
         })
         .detach();
         // The profile's Appearance, from launch on.
-        crate::appearance::follow(&kernel.state());
+        crate::appearance::follow(&kernel.state(), cx);
         let events = kernel.subscribe();
         let (tx, rx) = async_channel::unbounded();
         std::thread::spawn(move || {
@@ -1611,7 +1611,7 @@ impl Controller {
                                 KernelEvent::StateChanged { change, .. } => {
                                     if !matches!(change, pm_kernel::state::StateChange::Ui { .. }) {
                                         force_panels = true;
-                                        crate::appearance::follow(&v.kernel.state());
+                                        crate::appearance::follow(&v.kernel.state(), cx);
                                     }
                                 }
                                 _ => {}

@@ -53,6 +53,9 @@ pub fn chrome(
     let title = h.shown_project_name().unwrap_or_default();
     let subtitle = h.document_title().1;
     let pages = h.pages();
+    // The strip shows under Tabs mode, or whenever windows merged into a
+    // group (the Mac's tab bar appears once a window has tabs).
+    let grouped = h.group_members().len() > 1;
     let task = h.task.borrow().clone();
     let export = h.export_activity.borrow().clone();
     let agent = h.agent_status.borrow().clone();
@@ -117,7 +120,7 @@ pub fn chrome(
         ),
     );
     left = left.child(div().w(px(TAB_GAP as f32)));
-    if crate::tabs_mode() {
+    if crate::tabs_mode() || grouped {
         left = left.child(tab_strip(host, &pages.0, pages.1, &title, in_home, viewport_w, kit, values, w));
     } else if !in_home && !title.is_empty() {
         // The project cell: title over the state line, then the menu's

@@ -2523,7 +2523,19 @@ static CHIME_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// intro's animation frames on the main UI thread.
 #[cfg(windows)]
 fn play_chime() {
-    pm_shell::pending("onboarding chime");
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+    const SOUND: &[u8] = include_bytes!("../assets/onboarding-chime.wav");
+    if pm_shell::settings().reduce_motion {
+        return;
+    }
+    // PlaySoundW is asynchronous: no worker thread, no stall on the intro.
+    unsafe {
+        let _ = PlaySoundW(
+            windows::core::PCWSTR(SOUND.as_ptr() as _),
+            None,
+            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+        );
+    }
 }
 /// See the Windows variant's doc.
 #[cfg(target_os = "macos")]
@@ -2559,6 +2571,14 @@ fn play_chime() {
 }
 fn stop_chime() {
     CHIME_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::Media::Audio::PlaySoundW(
+            None,
+            None,
+            windows::Win32::Media::Audio::SND_ASYNC,
+        );
+    }
 }
 #[cfg(test)]
 #[path = "first_run_tests.rs"]

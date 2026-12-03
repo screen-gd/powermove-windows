@@ -3843,9 +3843,20 @@ impl Controller {
                         let picked = pm_shell::region_pick::pick(&editor).recv().await.ok().flatten();
                         #[cfg(windows)]
                         let picked = {
-                            let _ = (&editor, &popover);
-                            pm_shell::pending("region pick");
-                            None
+                            use windows::Win32::UI::WindowsAndMessaging::{
+                                SW_HIDE, SW_SHOW, ShowWindow,
+                            };
+                            // The popover gives way to the crosshair, as the
+                            // Mac's orderOut; it comes back after.
+                            if let Some(popover) = &popover {
+                                unsafe { let _ = ShowWindow(popover.0, SW_HIDE); }
+                            }
+                            let picked =
+                                pm_shell::region_pick::pick(&editor).recv().await.ok().flatten();
+                            if let Some(popover) = &popover {
+                                unsafe { let _ = ShowWindow(popover.0, SW_SHOW); }
+                            }
+                            picked
                         };
                         if let Some(rect) = picked {
                             let _ = editor_handle.update(cx, |_, window, cx| {

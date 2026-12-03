@@ -2,6 +2,7 @@
 //! `Host` is pending (`windows/host.rs`).
 pub mod canvas_text;
 pub mod chooser;
+pub(crate) mod flowchart;
 pub mod host;
 pub mod native_control;
 pub mod overlay;
@@ -344,9 +345,25 @@ pub fn tokens() -> Tokens {
     let scheme = match std::env::var("PM_NATIVE_APPEARANCE").as_deref() {
         Ok("light") => Scheme::Light,
         Ok("dark") => Scheme::Dark,
-        _ => system_scheme(),
+        _ => APPEARANCE
+            .lock()
+            .unwrap()
+            .unwrap_or_else(system_scheme),
     };
     theme::tokens(scheme, settings())
+}
+/// The profile's Appearance choice, between `PM_NATIVE_APPEARANCE` and the
+/// OS scheme in `tokens`' order (None follows Windows live).
+static APPEARANCE: std::sync::Mutex<Option<Scheme>> = std::sync::Mutex::new(None);
+/// Re-tokens every editor window for `scheme`, the way the Mac's
+/// NSAppearance switch recolours the whole app at once.
+pub fn apply_appearance(scheme: Option<Scheme>, cx: &mut App) {
+    *APPEARANCE.lock().unwrap() = scheme;
+    for handle in cx.windows() {
+        if let Some(editor) = handle.downcast::<view::Editor>() {
+            let _ = editor.update(cx, |editor, _, cx| editor.reapply_tokens(cx));
+        }
+    }
 }
 /// The accessibility switches the shell follows. `PM_NATIVE_ACCESSIBILITY`
 /// forces any of them in development builds, as on macOS; reading the real
@@ -1489,23 +1506,10 @@ pub fn viewer_window(
 /// The viewer's native layer placement; pending (raster host).
 pub mod viewer_slot {}
 
-/// A screen-region pick over a window (crosshair UI is pending).
-pub mod region_pick {
-    use super::host::NativeWindow;
-    /// `None` until a region is picked; `Some` is `(x, y, w, h)` screen points.
-    pub type Picked = Option<(f64, f64, f64, f64)>;
-    /// Cancel a pick over `window`; whether one was running.
-    pub fn cancel_over(_window: &NativeWindow) -> bool {
-        false
-    }
-    /// Begin a pick over `window`; immediately yields `None` for now.
-    pub fn pick(_window: &NativeWindow) -> async_channel::Receiver<Picked> {
-        super::host::pending("region pick");
-        let (tx, rx) = async_channel::bounded(1);
-        let _ = tx.try_send(None);
-        rx
-    }
-}
+/// A screen-region pick over a window (the Mac's crosshair child panel, as
+/// a layered owned window).
+#[path = "region_pick.rs"]
+pub mod region_pick;
 
 /// Copies the window's painted pixels into `path` using PrintWindow with
 /// PW_RENDERFULLCONTENT, which reaches DirectComposition-hosted content.

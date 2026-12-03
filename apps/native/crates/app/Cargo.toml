@@ -173,6 +173,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_Security_Credentials",
+    "Win32_Media_Audio",
     "UI_Notifications",
     "Data_Xml_Dom",
 ] }

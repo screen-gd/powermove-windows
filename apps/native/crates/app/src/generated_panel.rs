@@ -1073,10 +1073,12 @@ impl Controller {
             _ if control["type"] == "color" => "A colour as #RRGGBB.".into(),
             _ => String::new(),
         };
+        #[cfg(target_os = "macos")]
         use crate::alert::{Alert, Button};
+        #[cfg(target_os = "macos")]
         let alert = Alert::new(
             label.clone(),
-            range,
+            range.clone(),
             vec![
                 Button::new("Set", true).default(),
                 Button::new("Cancel", false).cancel(),
@@ -1128,8 +1130,99 @@ impl Controller {
         }
         #[cfg(windows)]
         {
-            let _ = (numeric, bound, current);
-            pm_shell::pending("generated panel edit");
+            use pm_shell::sheet::{Control, Item, Note, SheetButton, Spec, TextCell};
+            use std::cell::{Cell, RefCell};
+            use std::rc::Rc;
+            let value: TextCell = Rc::new(RefCell::new(current.clone()));
+            let (tx, rx) = async_channel::bounded::<Option<String>>(1);
+            {
+                let host = self.host.borrow();
+                let t = &host.tokens;
+                let mut spec = Spec::default();
+                spec.title = label.clone();
+                if !range.is_empty() {
+                    spec.items.push(Item::Line {
+                        note: Note::new(&range, t.colors.secondary),
+                        size: t.typography.body,
+                        semibold: false,
+                    });
+                }
+                spec.items.push(Item::Row {
+                    label: label.clone(),
+                    notes: vec![],
+                    numeric,
+                    lead: None,
+                    controls: vec![if numeric {
+                        Control::Number {
+                            id: "value".into(),
+                            value: value.clone(),
+                            unit: String::new(),
+                            enabled: true,
+                        }
+                    } else {
+                        Control::Text {
+                            id: "value".into(),
+                            value: value.clone(),
+                            secure: false,
+                            enabled: true,
+                            placeholder: None,
+                        }
+                    }],
+                });
+                spec.first = Some("value".into());
+                spec.buttons = vec![
+                    SheetButton {
+                        id: "set".into(),
+                        label: "Set".into(),
+                        enabled: Rc::new(Cell::new(true)),
+                        default: true,
+                        cancel: false,
+                        destructive: false,
+                        key: None,
+                    },
+                    SheetButton {
+                        id: "cancel".into(),
+                        label: "Cancel".into(),
+                        enabled: Rc::new(Cell::new(true)),
+                        default: false,
+                        cancel: true,
+                        destructive: false,
+                        key: None,
+                    },
+                ];
+                let (tx_actions, _actions) = async_channel::unbounded::<String>();
+                host.sheet_open(spec, tx_actions);
+                if let Some(open) = host.sheet.borrow_mut().as_mut() {
+                    let cell = value.clone();
+                    let tx = tx.clone();
+                    open.on_action = Some(Box::new(move |id| {
+                        let _ = tx.try_send((id == "set").then(|| cell.borrow().clone()));
+                    }));
+                    open.end_on_action.set(true);
+                }
+            }
+            cx.spawn(async move |this, cx| {
+                let Some(text) = rx.recv().await.ok().flatten() else {
+                    return;
+                };
+                let next = if numeric {
+                    match text.trim().parse::<f64>() {
+                        Ok(n) if n.is_finite() => json!(n),
+                        _ => {
+                            let _ = this.update(cx, |v, cx| {
+                                v.note(format!("{label} needs a number."), cx)
+                            });
+                            return;
+                        }
+                    }
+                } else {
+                    json!(text)
+                };
+                let _ = this.update(cx, |v, cx| {
+                    v.generated_set_on(&panel, index, next, bound, cx)
+                });
+            })
+            .detach();
         }
     }
 }

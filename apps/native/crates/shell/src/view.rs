@@ -494,6 +494,20 @@ impl Editor {
         }
         cx.notify();
     }
+    /// The appearance override's new tokens (`apply_appearance`): follows
+    /// the host's scheme and repaints, as `follow_appearance` does.
+    #[cfg(windows)]
+    pub fn reapply_tokens(&mut self, cx: &mut Context<Self>) {
+        let tokens = crate::platform::tokens();
+        if tokens == self.tokens {
+            return;
+        }
+        self.tokens = tokens;
+        if let Some(h) = &self.host {
+            h.borrow_mut().update_tokens(self.tokens.clone());
+        }
+        cx.notify();
+    }
     fn rebuild_tokens(&mut self) {
         self.tokens = crate::theme::tokens(self.tokens.scheme, crate::native::settings());
         if let Some(h) = &self.host {

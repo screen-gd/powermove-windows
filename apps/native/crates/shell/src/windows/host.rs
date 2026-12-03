@@ -5,6 +5,7 @@
 use crate::host_model::{
     Command, ExportActivity, MenuEntry, MenuState, NativePanelGeometry, TaskStatus,
 };
+use gpui::AppContext;
 use pm_design::Tokens;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::{Cell, RefCell};
@@ -71,13 +72,26 @@ fn route_command(id: u64, name: &str) {
         host.borrow().forward(name, vec![]);
     }
 }
-/// Brings a host's window forward (`selectTab`'s raise).
+/// Brings a host's window forward (`selectTab`'s raise). Its tab group's
+/// other members hide, as the Mac's tab bar shows one window at a time.
 fn activate_host(host: &Rc<RefCell<Host>>) {
     use windows::Win32::UI::WindowsAndMessaging::{
-        SW_RESTORE, SetForegroundWindow, ShowWindow,
+        ShowWindow, SW_HIDE, SW_RESTORE, SetForegroundWindow,
     };
     let hwnd = host.borrow().hwnd;
+    let others: Vec<HWND> = host
+        .borrow()
+        .group_members()
+        .into_iter()
+        .filter_map(|member| {
+            let hwnd = member.borrow().hwnd;
+            (hwnd != host.borrow().hwnd).then_some(hwnd)
+        })
+        .collect();
     unsafe {
+        for hwnd in others {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
         let _ = ShowWindow(hwnd, SW_RESTORE);
         let _ = SetForegroundWindow(hwnd);
     }
@@ -231,6 +245,13 @@ pub struct Host {
     /// Asks of the GPUI pop-up surface (`crate::win::popup`), drained by
     /// the editor's render pass.
     pub popup_requests: RefCell<Vec<crate::win::popup::Request>>,
+    /// The open flowchart card: its open flag and (once made) window slot.
+    pub(crate) flowchart_card: RefCell<
+        Option<(
+            std::rc::Rc<Cell<bool>>,
+            std::rc::Rc<RefCell<Option<crate::win::popup::GuestSlot>>>,
+        )>,
+    >,
     /// Palette recents (`PowermovePaletteRecents`): in-memory on Windows.
     pub palette_recents: RefCell<Vec<String>>,
     /// The last `publish_menu_state`, for the Alt menubar row.
@@ -323,6 +344,7 @@ impl Host {
             recording: Cell::new(false),
             agent_button_context: Cell::new((false, false)),
             popup_requests: RefCell::new(Vec::new()),
+            flowchart_card: RefCell::new(None),
             palette_recents: RefCell::new(Vec::new()),
             menu_state: RefCell::new(None),
             menubar_open: Cell::new(false),
@@ -971,6 +993,19 @@ impl Host {
         for member in self.group_members() {
             member.borrow().sync_tabs();
         }
+        // A new tab takes the group's spot: the other members hide (the
+        // Mac's tab shows in the shared window).
+        for member in self.group_members() {
+            let hwnd = member.borrow().hwnd;
+            if hwnd != self.hwnd {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                    );
+                }
+            }
+        }
     }
 
     /// Leaves its tab group, a window of its own again (Window ▸ Move Tab
@@ -990,6 +1025,13 @@ impl Host {
         for member in self.group_members_of(leader) {
             member.borrow().sync_tabs();
         }
+        // Back to a window of its own: it was hidden while a member.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                self.hwnd,
+                windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+            );
+        }
     }
 
     /// Window ▸ Merge All Windows: every editor window joins this window's
@@ -1004,6 +1046,9 @@ impl Host {
             }
         }
         self.sync_tabs();
+        // The joins hid every member including this one: the leader is
+        // the window the group shows.
+        activate_window_id(leader);
     }
 
     /// The next/previous group member comes forward (Show Next/Previous
@@ -1298,20 +1343,88 @@ impl Host {
     pub fn composition_canvas_focused(&self) -> bool {
         false
     }
-    /// Close the flowchart popover if open.
-    pub fn close_flowchart(&mut self) {}
-    /// Whether the flowchart popover is showing.
-    pub fn flowchart_open(&self) -> bool {
-        false
+    /// Close the flowchart card if open.
+    pub fn close_flowchart(&mut self) {
+        let Some((open, slot)) = self.flowchart_card.borrow_mut().take() else {
+            return;
+        };
+        open.set(false);
+        let Some(slot) = slot.borrow_mut().take() else {
+            return;
+        };
+        self.popup_requests
+            .borrow_mut()
+            .push(crate::win::popup::Request::ViewApply(std::rc::Rc::new(
+                move |cx| {
+                    if let Some(handle) = *slot.borrow() {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                },
+            )));
     }
-    /// Toggle the flowchart with `rows`; whether it ended open.
+    /// Whether the flowchart card is showing.
+    pub fn flowchart_open(&self) -> bool {
+        self.flowchart_card
+            .borrow()
+            .as_ref()
+            .is_some_and(|(open, _)| open.get())
+    }
+    /// Toggle the flowchart with `rows`; whether it ended open. The card
+    /// sits under the viewer rect, as the Mac's popover over the canvas.
     pub fn toggle_flowchart(
         &mut self,
-        _rows: Vec<crate::host_model::FlowchartRow>,
-        _document: u64,
+        rows: Vec<crate::host_model::FlowchartRow>,
+        document: u64,
     ) -> bool {
-        pending("flowchart");
-        false
+        if self.flowchart_open() {
+            self.close_flowchart();
+            return true;
+        }
+        let Some(rect) = self.viewer_rect.get() else {
+            return false;
+        };
+        let width = self.tokens.metrics.popover_width;
+        let height = self.tokens.metrics.row * rows.len().max(1) as f32;
+        let sender = self.sender.clone();
+        let tokens = self.tokens.clone();
+        // `open` is the open flag; `slot` the card's window once made.
+        let open = std::rc::Rc::new(std::cell::Cell::new(false));
+        let slot: std::rc::Rc<
+            std::cell::RefCell<Option<crate::win::popup::GuestSlot>>,
+        > = std::rc::Rc::new(std::cell::RefCell::new(None));
+        self.flowchart_card
+            .borrow_mut()
+            .replace((open.clone(), slot.clone()));
+        let open_in_card = open.clone();
+        let open_in_close = open.clone();
+        self.popup_requests
+            .borrow_mut()
+            .push(crate::win::popup::Request::View {
+                anchor: Some([rect.x, rect.y, 1., 1.]),
+                size: (width, height),
+                fullscreen: false,
+                close_on_deactivate: true,
+                make: std::rc::Rc::new(move |_, cx, guest_slot| {
+                    open.set(true);
+                    *slot.borrow_mut() = Some(guest_slot.clone());
+                    cx.new(|_| {
+                        super::flowchart::Flowchart::new(
+                            rows.clone(),
+                            document,
+                            sender.clone(),
+                            tokens.clone(),
+                            guest_slot,
+                            open_in_card.clone(),
+                        )
+                    })
+                    .into()
+                }),
+                on_close: Some(std::rc::Rc::new(move |cx| {
+                    let _ = cx;
+                    open_in_close.set(false);
+                })),
+            });
+        true
     }
 }
 
@@ -1375,9 +1488,11 @@ impl Host {
                     let m = member.borrow();
                     (
                         m.window_id.get(),
+                        // A tab needs a label even when its window names no
+                        // project: the Mac's tab bar shows "Untitled" there.
                         m.shown_project_name()
                             .or_else(|| m.restored_name.clone())
-                            .unwrap_or_default(),
+                            .unwrap_or_else(|| m.document.borrow().0.clone()),
                     )
                 };
                 cells.push((format!("w{id}"), title));
@@ -1415,6 +1530,15 @@ impl Host {
         }
         *self.pages.borrow_mut() = (cells, shown);
         *self.strip_targets.borrow_mut() = targets;
+        // Its leader gone, a hidden member is a lone window again.
+        if members.len() <= 1 && !self.window.isVisible() {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    self.hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                );
+            }
+        }
         self.repaint();
     }
     /// The pages open in this window's strip (`set_pages`), and the one

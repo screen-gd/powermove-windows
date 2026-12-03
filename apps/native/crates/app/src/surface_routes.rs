@@ -81,11 +81,14 @@ impl Controller {
             #[cfg(debug_assertions)]
             command if command.starts_with("reviewAppearance:") => {
                 use crate::appearance::{Mode, apply_later};
-                apply_later(match &command["reviewAppearance:".len()..] {
-                    "light" => Mode::Light,
-                    "dark" => Mode::Dark,
-                    _ => Mode::System,
-                });
+                apply_later(
+                    match &command["reviewAppearance:".len()..] {
+                        "light" => Mode::Light,
+                        "dark" => Mode::Dark,
+                        _ => Mode::System,
+                    },
+                    cx,
+                );
             }
             // Development builds: an event on a built-in panel's node, by
             // semantic id (`reviewPanel:<panel>:<event>:<semantic>`).
