@@ -62,7 +62,51 @@ pub(crate) fn font_families() -> Vec<String> {
     out.dedup();
     out
 }
-#[cfg(not(target_os = "macos"))]
+/// The font families this PC has: DirectWrite's system collection, by each
+/// family's en-US name (else its first), sorted and deduplicated.
+#[cfg(windows)]
+pub(crate) fn font_families() -> Vec<String> {
+    use windows::Win32::Graphics::DirectWrite::*;
+    use windows::core::{BOOL, w};
+    // SAFETY: DirectWrite calls on owned interfaces; buffers are sized as it reports.
+    let names = unsafe {
+        let Ok(factory) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else {
+            return vec![];
+        };
+        let mut collection = None;
+        if factory
+            .GetSystemFontCollection(&mut collection, false)
+            .is_err()
+        {
+            return vec![];
+        }
+        let Some(collection) = collection else {
+            return vec![];
+        };
+        (0..collection.GetFontFamilyCount())
+            .filter_map(|i| {
+                let names = collection.GetFontFamily(i).ok()?.GetFamilyNames().ok()?;
+                let (mut index, mut exists) = (0, BOOL(0));
+                let _ = names.FindLocaleName(w!("en-us"), &mut index, &mut exists);
+                if !exists.as_bool() {
+                    index = 0;
+                }
+                let len = names.GetStringLength(index).ok()? as usize;
+                let mut buffer = vec![0u16; len + 1];
+                names.GetString(index, &mut buffer).ok()?;
+                Some(String::from_utf16_lossy(&buffer[..len]))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut out: Vec<String> = names
+        .into_iter()
+        .filter(|name| !name.is_empty() && !name.starts_with('.'))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) fn font_families() -> Vec<String> {
     vec![]
 }
@@ -2038,5 +2082,15 @@ mod page_style_tests {
             assert!(!page.contains("select.sel"));
             assert!(page.contains("document.documentElement.dataset.theme="));
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod font_family_tests {
+    #[test]
+    fn the_system_families_are_listed_sorted_and_unique() {
+        let families = super::font_families();
+        assert!(families.iter().any(|f| f == "Segoe UI"), "{families:?}");
+        assert!(families.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }
