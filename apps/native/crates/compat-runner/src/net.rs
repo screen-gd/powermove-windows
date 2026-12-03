@@ -474,6 +474,8 @@ mod system {
 
         /// The body, refused once it passes `limit`; a streamed one goes to
         /// `chunks` as it arrives (counted against the limit, never kept).
+        /// WinHTTP's synchronous `ReadData` waits for the requested size or
+        /// the response's end, so streaming asks how much has arrived first.
         fn read(
             &self,
             limit: usize,
@@ -482,13 +484,21 @@ mod system {
             let mut buffer = vec![0u8; 64 * 1024];
             let (mut body, mut total) = (vec![], 0usize);
             loop {
+                let mut available = 0u32;
+                // SAFETY: a live request handle and a u32 out parameter.
+                unsafe { WinHttpQueryDataAvailable(self.request, &mut available) }
+                    .map_err(failure)?;
+                if available == 0 {
+                    return Ok(body);
+                }
+                let wanted = available.min(buffer.len() as u32);
                 let mut read = 0u32;
-                // SAFETY: a buffer of the length given.
+                // SAFETY: a buffer at least `wanted` bytes long.
                 unsafe {
                     WinHttpReadData(
                         self.request,
                         buffer.as_mut_ptr().cast(),
-                        buffer.len() as u32,
+                        wanted,
                         &mut read,
                     )
                 }
