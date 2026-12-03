@@ -224,11 +224,10 @@ pub(super) fn resize_target(
         .collect();
     ([at[0] + offset[0], at[1] + offset[1]], guides)
 }
-/// The system's alignment feedback when a move catches a guide.
+/// The system's alignment feedback when a move catches a guide. Windows
+/// has no haptic feedback channel on desktop, so snapping is silent here.
 #[cfg(windows)]
-pub fn haptic() {
-    pm_shell::pending("snap haptic");
-}
+pub fn haptic() {}
 /// The system's alignment feedback when a move catches a guide.
 #[cfg(target_os = "macos")]
 pub fn haptic() {

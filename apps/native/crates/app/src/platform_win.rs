@@ -422,20 +422,71 @@ pub fn import_media_paths(
 ) -> async_channel::Receiver<Vec<PathBuf>> {
     choose_paths(window, false, true, extensions, "Import Media")
 }
-/// The named pasteboard the review tools inspect.
-pub fn review_pasteboard(_name: Option<String>) {
-    pm_shell::pending("review_pasteboard");
+thread_local! {
+    static REVIEW_BOARD: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(debug_assertions)]
+static NAMED_BOARDS: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The named pasteboard the review tools inspect. Windows has a single
+/// clipboard and no named boards, so a named review board is an in-memory
+/// string store: text only, isolated from the OS clipboard like the Mac's
+/// `NSPasteboard pasteboardWithName:`.
+pub fn review_pasteboard(name: Option<String>) {
+    REVIEW_BOARD.with(|b| *b.borrow_mut() = name);
+}
+#[cfg(debug_assertions)]
+fn review_board() -> Option<String> {
+    REVIEW_BOARD.with(|b| b.borrow().clone())
+}
+#[cfg(debug_assertions)]
+fn named_read(name: &str) -> Result<String, String> {
+    Ok(NAMED_BOARDS
+        .lock()
+        .unwrap()
+        .get(name)
+        .cloned()
+        .unwrap_or_default())
+}
+#[cfg(debug_assertions)]
+fn named_write(name: &str, text: &str) -> Result<String, String> {
+    NAMED_BOARDS
+        .lock()
+        .unwrap()
+        .insert(name.to_owned(), text.to_owned());
+    Ok(String::new())
 }
 
-/// The app's clipboard as `navigator.clipboard` has it.
+/// The app's clipboard as `navigator.clipboard` has it, on the clipboard
+/// Paste reads (chosen now, on the main thread); called from the realm's
+/// thread.
 pub fn text_clipboard() -> pm_compat_runner::TextClipboard {
-    std::sync::Arc::new(|write| match write {
-        Some(text) => clipboard_write(text),
-        None => clipboard_read(),
+    #[cfg(debug_assertions)]
+    let name = review_board();
+    #[cfg(not(debug_assertions))]
+    let name: Option<String> = None;
+    std::sync::Arc::new(move |write| {
+        match &name {
+            #[cfg(debug_assertions)]
+            Some(name) => match write {
+                Some(text) => named_write(name, text),
+                None => named_read(name),
+            },
+            _ => match write {
+                Some(text) => clipboard_write(text),
+                None => clipboard_read(),
+            },
+        }
     })
 }
 
 fn clipboard_read() -> Result<String, String> {
+    #[cfg(debug_assertions)]
+    if let Some(name) = review_board() {
+        return named_read(&name);
+    }
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
@@ -463,6 +514,10 @@ fn clipboard_read() -> Result<String, String> {
 }
 
 fn clipboard_write(text: &str) -> Result<String, String> {
+    #[cfg(debug_assertions)]
+    if let Some(name) = review_board() {
+        return named_write(&name, text).map(|_| text.to_owned());
+    }
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
