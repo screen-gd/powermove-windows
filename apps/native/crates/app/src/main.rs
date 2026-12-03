@@ -45,10 +45,6 @@ mod diag;
 #[path = "surfaces/dialogs.rs"]
 mod dialogs;
 mod entry;
-#[cfg(target_os = "macos")]
-mod effect_lab;
-#[cfg(windows)]
-#[path = "effect_lab_win.rs"]
 mod effect_lab;
 mod error_log;
 mod export_coordinator;
@@ -607,8 +603,6 @@ fn main() -> Result<()> {
     let _ = lane_flags;
     #[cfg(target_os = "macos")]
     diag::trace_unhide();
-    #[cfg(windows)]
-    pm_shell::pending("trace unhide");
     let plan = first_run::Plan::resolve(
         profile,
         std::env::var_os("PM_NATIVE_ELECTRON_PROFILE").map(PathBuf::from),

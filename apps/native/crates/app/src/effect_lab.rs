@@ -3,14 +3,18 @@
 //! prepared here. One GPU renderer serves the entire sweep.
 use crate::mcp_services::{Rgba, decode_png, fit, image, png};
 use anyhow::{Result, anyhow, bail, ensure};
+#[cfg(target_os = "macos")]
 use objc2::runtime::AnyObject;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSColor, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSGraphicsContext,
 };
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSAttributedString, NSDictionary, NSPoint, NSString};
 use pm_mcp::effect_lab::{Backdrop, Context, Request, Shape};
 use pm_mcp::services::ToolOutput;
@@ -587,7 +591,8 @@ impl Sheet {
 }
 
 /// AppKit paints the system font into a memory-only bitmap on the MCP worker.
-fn paint_label(
+#[cfg(target_os = "macos")]
+pub(crate) fn paint_label(
     width: u32,
     height: u32,
     title: &str,
@@ -665,6 +670,151 @@ fn paint_label(
             None => title,
         },
     ))
+}
+
+/// Windows paints the same label through GDI: Segoe UI, white on #1a1a1a,
+/// into a top-down 32-bit DIB section on the MCP worker.
+#[cfg(windows)]
+pub(crate) fn paint_label(
+    width: u32,
+    height: u32,
+    title: &str,
+    score: Option<&str>,
+) -> Result<(Vec<u8>, String)> {
+    use anyhow::Context as _;
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        CreateCompatibleDC, CreateDIBSection, CreateFontW, DIB_RGB_COLORS, DEFAULT_CHARSET,
+        DEFAULT_PITCH, DeleteDC, DeleteObject, ETO_OPTIONS, ExtTextOutW, FF_SWISS, FW_NORMAL,
+        GetTextExtentPoint32W, HGDIOBJ, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor,
+        TRANSPARENT,
+    };
+    use windows::Win32::Foundation::COLORREF;
+    use windows::core::w;
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        ensure!(!dc.is_invalid(), "Could not create the label DC.");
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bmp = CreateDIBSection(
+            Some(dc),
+            &info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            None,
+            0,
+        )
+        .context("Could not create the label bitmap.")?;
+        let old_bmp = SelectObject(dc, HGDIOBJ(bmp.0));
+        let pixels = width as usize * height as usize;
+        std::slice::from_raw_parts_mut(bits.cast::<u32>(), pixels).fill(0xFF1A1A1A);
+        let font = CreateFontW(
+            if width < 64 { -12 } else { -15 },
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
+            w!("Segoe UI"),
+        );
+        let old_font = SelectObject(dc, HGDIOBJ(font.0));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(0x00FF_FFFF));
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let measure = |s: &str| -> (f64, f64) {
+            let text = wide(s);
+            let mut size = windows::Win32::Foundation::SIZE::default();
+            let _ = GetTextExtentPoint32W(dc, &text, &mut size);
+            (size.cx as f64, size.cy as f64)
+        };
+        let padding = if width < 64 { 3. } else { 8. };
+        let score_text = score.map(|s| (wide(s), measure(s)));
+        let score_width = score_text.as_ref().map_or(0., |(_, (w, _))| *w);
+        let stacked = height == 44;
+        let mut max_width = f64::from(width) - 2. * padding;
+        if !stacked && score_text.is_some() {
+            max_width -= score_width + 8.;
+        }
+        let mut title = title.to_owned();
+        if measure(&title).0 > max_width {
+            let ends: Vec<_> = title.char_indices().map(|(offset, _)| offset).collect();
+            let keep = ends.partition_point(|end| {
+                measure(&format!("{}…", &title[..*end])).0 <= max_width
+            });
+            let end = ends.get(keep.saturating_sub(1)).copied().unwrap_or(0);
+            title.truncate(end);
+            title.push('…');
+        }
+        let baseline = |row_height: f64, line_height: f64| {
+            ((row_height - line_height) / 2.).floor().max(0.)
+        };
+        let row_height = if stacked { 22. } else { f64::from(height) };
+        let title_text = wide(&title);
+        let (_, title_h) = measure(&title);
+        let y = baseline(row_height, title_h) + if stacked { row_height } else { 0. };
+        let _ = ExtTextOutW(
+            dc,
+            padding as i32,
+            y as i32,
+            ETO_OPTIONS(0),
+            None,
+            windows::core::PCWSTR::from_raw(title_text.as_ptr()),
+            title_text.len() as u32,
+            None,
+        );
+        if let Some((text, (score_w, score_h))) = &score_text {
+            let x = (f64::from(width) - padding - score_w).max(padding);
+            let _ = ExtTextOutW(
+                dc,
+                x as i32,
+                baseline(row_height, *score_h) as i32,
+                ETO_OPTIONS(0),
+                None,
+                windows::core::PCWSTR::from_raw(text.as_ptr()),
+                text.len() as u32,
+                None,
+            );
+        }
+        // BGRA DIB -> tightly packed RGBA; the label is opaque throughout.
+        let mut out = vec![0u8; pixels * 4];
+        for (rgba, bgra) in out
+            .chunks_exact_mut(4)
+            .zip(std::slice::from_raw_parts(bits.cast::<u8>(), pixels * 4).chunks_exact(4))
+        {
+            rgba[0] = bgra[2];
+            rgba[1] = bgra[1];
+            rgba[2] = bgra[0];
+            rgba[3] = 255;
+        }
+        SelectObject(dc, old_bmp);
+        SelectObject(dc, old_font);
+        let _ = DeleteObject(HGDIOBJ(font.0));
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(dc);
+        Ok((
+            out,
+            match score {
+                Some(score) => format!("{title} · {score}"),
+                None => title,
+            },
+        ))
+    }
 }
 
 #[cfg(test)]
