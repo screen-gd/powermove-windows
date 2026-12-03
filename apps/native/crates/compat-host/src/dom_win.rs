@@ -96,7 +96,14 @@ impl Shared {
             if self.ready.get() {
                 return Err(Error::InvalidRequest);
             }
-            if self.trust.is_store() && m["payload"]["origin"] != "null" {
+            // The Mac's opaque-origin check: WKWebView gives custom-scheme
+            // documents a "null" origin. WebView2 gives the registered
+            // pmcompat scheme its own — still only ever `host` pages.
+            let opaque = m["payload"]["origin"] == "null"
+                || m["payload"]["origin"]
+                    .as_str()
+                    .is_some_and(|o| o == "pmcompat://host");
+            if self.trust.is_store() && !opaque {
                 self.closed.set(true);
                 self.handler
                     .event(HostEvent::Failure("compat_store_origin_not_opaque"));
@@ -599,7 +606,10 @@ impl MacDomHost {
         let env_done = {
             let shared = shared.clone();
             CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
-                move |_result, environment| {
+                move |result, environment| {
+                    if let Err(e) = &result {
+                        eprintln!("compat dom: environment failed: {e}");
+                    }
                     let Some(environment) = environment else {
                         return Ok(());
                     };
@@ -615,7 +625,10 @@ impl MacDomHost {
                         let shared = shared.clone();
                         let html = html.clone();
                         CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
-                            move |_result, controller| {
+                            move |result, controller| {
+                                if let Err(e) = &result {
+                                    eprintln!("compat dom: controller failed: {e}");
+                                }
                                 let Some(controller) = controller else {
                                     return Ok(());
                                 };
@@ -628,9 +641,17 @@ impl MacDomHost {
                                     })?;
                                 }
                                 let web = unsafe { controller.CoreWebView2()? };
-                                install(&shared, &web, controller)?;
+                                install(&shared, &web, controller, html)?;
+                                // The document loads over pmcompat:// — the
+                                // Mac's base-URL load, giving page and bridge
+                                // the same origin.
                                 unsafe {
-                                    web.NavigateToString(PCWSTR(HSTRING::from(&html).as_ptr()))?;
+                                    web.Navigate(PCWSTR(
+                                        HSTRING::from(
+                                            shared.channel.borrow().base().as_str(),
+                                        )
+                                        .as_ptr(),
+                                    ))?;
                                 }
                                 Ok(())
                             },
@@ -645,8 +666,19 @@ impl MacDomHost {
                 },
             ))
         };
-        let environment_options: ICoreWebView2EnvironmentOptions =
-            webview2_com::CoreWebView2EnvironmentOptions::default().into();
+        // The page talks to the host over `pmcompat://`; WebView2 only issues
+        // subresource requests to a scheme declared on the environment.
+        let options_impl = webview2_com::CoreWebView2EnvironmentOptions::default();
+        let scheme = webview2_com::CoreWebView2CustomSchemeRegistration::new(
+            "pmcompat".to_string(),
+        );
+        unsafe {
+            scheme.set_treat_as_secure(true);
+            scheme.set_has_authority_component(true);
+            scheme.set_allowed_origins(vec!["pmcompat://host".to_string()]);
+            options_impl.set_scheme_registrations(vec![Some(scheme.into())]);
+        }
+        let environment_options: ICoreWebView2EnvironmentOptions = options_impl.into();
         unsafe {
             CreateCoreWebView2EnvironmentWithOptions(None, None, &environment_options, &env_done)
                 .map_err(|_| Error::Unsupported("compat_webview_environment"))?;
@@ -723,6 +755,11 @@ impl MacDomHost {
         let id = serde_json::to_string(panel).map_err(|_| Error::InvalidRequest)?;
         Ok(self.evaluate_json(generation, &READ_CONTRIBUTION.replace("$ID", &id)))
     }
+    /// Debug reviews: run `source` in the page and hand back its JSON text.
+    #[doc(hidden)]
+    pub fn review_eval(&self, source: &str) -> CaptureTicket<Value> {
+        self.evaluate_json(self.shared.channel.borrow().generation, source)
+    }
     /// Runs one of this crate's fixed scripts, which returns JSON text.
     fn evaluate_json(&self, generation: Generation, source: &str) -> CaptureTicket<Value> {
         let (sender, ticket) = crate::capture::ticket();
@@ -750,7 +787,10 @@ impl MacDomHost {
             },
         ));
         unsafe {
-            let _ = web.ExecuteScript(PCWSTR(HSTRING::from(source).as_ptr()), &callback);
+            if let Err(e) = web.ExecuteScript(PCWSTR(HSTRING::from(source).as_ptr()), &callback)
+            {
+                eprintln!("compat dom: ExecuteScript failed: {e}");
+            }
         }
         ticket
     }
@@ -931,12 +971,15 @@ fn install(
     shared: &Rc<Shared>,
     web: &ICoreWebView2,
     controller: ICoreWebView2Controller,
+    html: String,
 ) -> windows::core::Result<()> {
     unsafe {
-        // pmcompat:// requests never navigate; they're answered by the
-        // resource handler below.
+        // pmcompat:// requests never leave the host; they're answered by the
+        // resource handler below, scoped to this document's token.
         web.AddWebResourceRequestedFilter(
-            PCWSTR(w!("pmcompat://host/*").as_ptr()),
+            PCWSTR(
+                HSTRING::from(format!("{}*", shared.channel.borrow().base())).as_ptr(),
+            ),
             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
         )?;
         let settings = web.Settings()?;
@@ -948,6 +991,7 @@ fn install(
     let mut token: i64 = 0;
     let resource = {
         let shared = shared.clone();
+        let html = html;
         WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
             let Some(args) = args else { return Ok(()) };
             // Even an unhandled request must end with a deferral completed.
@@ -958,7 +1002,21 @@ fn install(
                 request.Uri(&mut uri)?;
             }
             let uri = unsafe { uri.to_string().unwrap_or_default() };
-            match shared.channel.borrow().route(&uri) {
+            // The document itself loads from the channel's base address, so
+            // the page and its bridge calls share the pmcompat://host origin.
+            if uri == shared.channel.borrow().base() {
+                respond_bytes(
+                    &args,
+                    &deferral,
+                    &shared,
+                    200,
+                    html.as_bytes(),
+                    "text/html",
+                );
+                return Ok(());
+            }
+            let route = shared.channel.borrow().route(&uri);
+            match route {
                 Ok((route, Some(q))) if route == "canvas" => {
                     let resource = q
                         .parse::<u64>()
@@ -1029,15 +1087,16 @@ fn install(
     unsafe {
         web.add_WebResourceRequested(&resource, &mut token)?;
     }
-    // Navigation: the shell loads once via NavigateToString (a data: address
-    // the page never sees again) and nothing navigates afterwards — the
-    // Mac's "about:blank once" Guard.
-    let nav_seen = Rc::new(Cell::new(false));
+    // Navigation: the document loads once, from the channel's base address,
+    // and nothing navigates afterwards — the Mac's Guard.
     let nav = {
-        let nav_seen = nav_seen.clone();
+        let shared = shared.clone();
         NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
             let Some(args) = args else { return Ok(()) };
-            let allow = !nav_seen.replace(true);
+            let mut uri = windows::core::PWSTR::null();
+            unsafe { args.Uri(&mut uri)? };
+            let uri = unsafe { uri.to_string().unwrap_or_default() };
+            let allow = uri == shared.channel.borrow().base();
             unsafe {
                 args.SetCancel(!allow)?;
             }

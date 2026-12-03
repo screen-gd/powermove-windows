@@ -257,6 +257,97 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
             eprintln!("review: ext injected");
             continue;
         }
+        // `review/dom` builds a WebView2 extension document, then polls it:
+        // a DOM read must round-trip over the script bridge, and a fetch to
+        // an external origin must be refused by the page's CSP.
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/dom" {
+            use pm_compat_host::{
+                HostEvent, MacDomHost, StoreDataStores, SyncHandler, Trust,
+            };
+            struct ReviewHandler;
+            impl SyncHandler for ReviewHandler {
+                fn event(&self, _event: HostEvent) {}
+                fn remote_dom(&self, _payload: serde_json::Value) -> pm_compat_host::Result<()> {
+                    Ok(())
+                }
+            }
+            thread_local! {
+                static REVIEW_DOM: std::cell::RefCell<Option<MacDomHost>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            let mut stores = StoreDataStores::default();
+            let trust = Trust::Store {
+                extension: "review".into(),
+                permissions: Default::default(),
+            };
+            match MacDomHost::new_remote_dom(
+                (),
+                trust,
+                std::rc::Rc::new(ReviewHandler),
+                &mut stores,
+                "",
+            ) {
+                Ok(host) => {
+                    REVIEW_DOM.with(|h| *h.borrow_mut() = Some(host));
+                    cx.spawn(async move |cx| {
+                        let mut phase = 0;
+                        let mut ticket = None;
+                        for _ in 0..60 {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(200))
+                                .await;
+                            // 0: still loading/in flight, 1: step passed, 2: done
+                            let state = cx.update(|_| {
+                                REVIEW_DOM.with(|h| {
+                                    let h = h.borrow();
+                                    let Some(host) = h.as_ref() else {
+                                        return 2;
+                                    };
+                                    if ticket.is_none() {
+                                        let source = match phase {
+                                            0 => "JSON.stringify(document.readyState+'|'+location.href+'|'+(typeof PM_HOST_CONFIG))",
+                                            1 => "(()=>{try{const r=new XMLHttpRequest();r.open('GET',PM_HOST_CONFIG.base+'call?q='+encodeURIComponent(JSON.stringify({kind:'noop',panel:0,payload:{origin:location.origin},generation:PM_HOST_CONFIG.generation})),false);r.send();return JSON.stringify('xhr:'+r.status+' '+r.responseText)}catch(e){return JSON.stringify('xhr-err:'+e)}})()",
+                                            _ => "(()=>{try{const r=new XMLHttpRequest();r.open('GET','https://example.com/',false);r.send();return JSON.stringify('ext:'+r.status)}catch(e){return JSON.stringify('ext-blocked:'+e)}})()",
+                                        };
+                                        ticket = Some(host.review_eval(source));
+                                    }
+                                    match ticket.as_ref().unwrap().try_take() {
+                                        Some(Ok(result)) => {
+                                            eprintln!("review: dom phase {phase}: {result:?}");
+                                            1
+                                        }
+                                        Some(Err(e)) => {
+                                            eprintln!("review: dom phase {phase} err: {e}");
+                                            // Dead ticket (e.g. `web` still
+                                            // absent): re-issue next poll.
+                                            3
+                                        }
+                                        None => 0,
+                                    }
+                                })
+                            });
+                            match state {
+                                2 => return,
+                                3 => ticket = None,
+                                1 => {
+                                    ticket = None;
+                                    phase += 1;
+                                    if phase > 2 {
+                                        return;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        eprintln!("review: dom never ready");
+                    })
+                    .detach();
+                }
+                Err(e) => eprintln!("review: dom failed: {e}"),
+            }
+            continue;
+        }
         #[cfg(all(debug_assertions, windows))]
         if raw == "powermove://review/fonts" {
             let families = crate::colour_panel::font_families();
