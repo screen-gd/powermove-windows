@@ -175,9 +175,14 @@ pub fn menu_at(
             pm_shell::popup::Request::MenuPick { items, at: anchor, pick },
         );
         window.refresh();
-    } else if let Some(choose) = pick.borrow_mut().take() {
-        // No installed host (a headless test window): close unchosen.
-        choose(None, cx);
+    } else if pick.borrow_mut().is_some() {
+        // No installed host (a headless test window): close unchosen after the
+        // caller's update returns, as a real menu's dismissal arrives.
+        cx.defer(move |cx| {
+            if let Some(choose) = pick.borrow_mut().take() {
+                choose(None, cx);
+            }
+        });
     }
 }
 /// A screen-reader announcement. VoiceOver on macOS; on Windows a hidden
