@@ -190,6 +190,10 @@ pub enum Request {
         make: std::rc::Rc<dyn Fn(&mut Window, &mut App, GuestSlot) -> gpui::AnyView>,
         on_close: Option<std::rc::Rc<dyn Fn(&mut App)>>,
     },
+    /// Apply a change to a live view from the caller's side (the agent
+    /// chooser's `update_chooser`): runs with `&mut App` where the host
+    /// methods that queue it have no app context.
+    ViewApply(std::rc::Rc<dyn Fn(&mut App)>),
     /// Close whatever is open (`dismiss_transients`).
     Dismiss,
 }
@@ -1413,12 +1417,15 @@ impl Popup {
                             .bg(rgb((rgbv & 0x00ff_ffff) as u32)),
                     );
                 }
-                let label = div()
+                let mut label = div()
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .child(choice.display_label(&picker.query));
+                if let Some(family) = &choice.font {
+                    label = label.font_family(family.clone());
+                }
                 row = row.child(label);
                 if !choice.detail.is_empty() {
                     row = row.child(
@@ -1875,6 +1882,10 @@ fn open(
                 on_close,
                 cx,
             );
+            return;
+        }
+        Request::ViewApply(apply) => {
+            apply(cx);
             return;
         }
         Request::Dismiss => {

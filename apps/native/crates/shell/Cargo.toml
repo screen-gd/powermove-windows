@@ -32,11 +32,13 @@ gpui = { package = "gpui-ce", path = "../../vendor/gpui-ce/crates/gpui", default
 gpui_windows = { package = "gpui_ce_windows", path = "../../vendor/gpui-ce/crates/gpui_windows" }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_Pipes",
     "Win32_Storage_Xps",
+    "Win32_System_Com",
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

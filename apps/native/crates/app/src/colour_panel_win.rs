@@ -85,7 +85,8 @@ pub fn choose(
             + tokens.metrics.control
             + tokens.space.md * 2.
             + tokens.space.sm
-            + 14.,
+            + 14.
+            + tokens.space.xs,
     );
     pm_shell::popup::request(
         &host,

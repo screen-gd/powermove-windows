@@ -1,6 +1,7 @@
 //! Windows application host. Mirrors `macos.rs`; the Win32 chrome behind
 //! `Host` is pending (`windows/host.rs`).
 pub mod canvas_text;
+pub mod chooser;
 pub mod host;
 pub mod native_control;
 pub mod overlay;
@@ -209,9 +210,11 @@ fn launch(
     open_urls: Option<OpenUrls>,
     drop_directory: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    if drop_directory.is_some() {
-        pending("drop_directory");
-    }
+    // macOS passes `drop_directory` to its platform so file promises dropped
+    // mid-drag can materialise; Windows OLE drops resolve to real paths
+    // before they land (`gpui_windows`' IDropTarget), so there is nothing
+    // to stage.
+    let _ = drop_directory;
     let theme_error = theme::load_from_env();
     if let Some(e) = &theme_error {
         eprintln!("{e}");
@@ -1294,7 +1297,9 @@ pub(crate) fn view3d_checked(args: &[serde_json::Value]) -> bool {
 pub fn check_palette_typing() {
     host::pending("palette typing");
 }
-/// Snapshot the agent's picker area for an attachment; pending.
+/// Renders a picker to PNG for the `capture_agent_pickers` fixture, which
+/// is macOS-only (`fn main() {}` elsewhere), so nothing calls this on
+/// Windows. Returns `None` until a Windows fixture needs it.
 pub fn capture_agent_picker(
     _t: &pm_design::Tokens,
     _input: &serde_json::Value,
@@ -1302,7 +1307,6 @@ pub fn capture_agent_picker(
     _anchor: crate::layout::Rect,
     _query: &str,
 ) -> Option<(Vec<u8>, crate::layout::Rect, Vec<String>)> {
-    host::pending("agent picker capture");
     None
 }
 /// An `rrggbb` colour as linear-ish components; placeholder shape for callers.

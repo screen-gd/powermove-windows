@@ -32,11 +32,26 @@ pub mod child_window {
     pub fn when_shown(work: impl FnOnce() + 'static) {
         work();
     }
-    pub fn hold_sheets_while_inactive(_hold: bool) {
-        pm_shell::pending("inactive sheet hold");
-    }
-    pub fn raise_if_active(_window: &crate::platform::Native) {
-        pm_shell::pending("raise_if_active");
+    /// Sheets are in-window overlays on Windows: they draw whenever the
+    /// editor paints, so there is no inactive-app queue to hold them in.
+    pub fn hold_sheets_while_inactive(_hold: bool) {}
+    /// Raise `window` only while this app owns the foreground: a sheet or
+    /// alert finishing may raise its owner, but never steals activation
+    /// from another app (AppKit's `orderFront` while already active).
+    pub fn raise_if_active(window: &crate::platform::Native) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
+            SetForegroundWindow,
+        };
+        unsafe {
+            let foreground = GetForegroundWindow();
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(foreground, Some(&mut pid));
+            if pid == std::process::id() {
+                let _ = BringWindowToTop(window.0);
+                let _ = SetForegroundWindow(window.0);
+            }
+        }
     }
 }
 /// A held file-drop session (`ReceivedDrop` on macOS). Windows drops arrive
