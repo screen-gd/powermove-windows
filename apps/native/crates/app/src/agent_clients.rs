@@ -23,7 +23,7 @@ fn home() -> Option<PathBuf> {
     if let Some(dev) = std::env::var_os("PM_DEV_AGENT_HOME") {
         return Some(PathBuf::from(dev));
     }
-    std::env::var_os("HOME").map(PathBuf::from)
+    pm_first_launch::user_home()
 }
 /// `pm-mcp` registration for this app and profile.
 pub fn registration(
@@ -51,14 +51,22 @@ pub fn registration(
     }
     Ok(registration)
 }
+/// The applications folder registration inspects. Windows has no one bundle
+/// folder like `/Applications`; Program Files is the closest stable root.
+fn applications(home: &Path) -> PathBuf {
+    if std::env::var_os("PM_DEV_AGENT_HOME").is_some() && cfg!(debug_assertions) {
+        return home.join("Applications");
+    }
+    #[cfg(windows)]
+    return std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    #[cfg(not(windows))]
+    PathBuf::from("/Applications")
+}
 fn system(profile: &Path) -> Result<Registration, String> {
     let home = home().ok_or("Powermove’s home folder is unknown.")?;
-    let applications = if std::env::var_os("PM_DEV_AGENT_HOME").is_some() && cfg!(debug_assertions)
-    {
-        home.join("Applications")
-    } else {
-        PathBuf::from("/Applications")
-    };
+    let applications = applications(&home);
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     registration(profile, &home, &applications, executable)
 }

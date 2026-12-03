@@ -257,16 +257,51 @@ fn dock_label(id: &str) -> String {
         None => "Dock".into(),
     }
 }
+/// The signed-in user's home folder, including Windows' standard variables.
+fn user_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .or_else(|| {
+                let mut combined = std::env::var_os("HOMEDRIVE")?;
+                combined.push(std::env::var_os("HOMEPATH")?);
+                Some(combined)
+            })
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+/// The per-user application-data folder this platform gives ordinary apps.
+fn application_support() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| user_home().map(|home| home.join("AppData/Roaming")))
+    }
+    #[cfg(not(windows))]
+    {
+        user_home().map(|home| home.join("Library/Application Support"))
+    }
+}
+
 /// The window session file. `PM_NATIVE_SHELL_STATE` names an isolated state
 /// file; its directory then holds the session.
 pub fn session_path() -> Option<PathBuf> {
     let state = std::env::var_os("PM_NATIVE_SHELL_STATE")
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var_os("HOME").map(|h| {
-                PathBuf::from(h)
-                    .join("Library/Application Support/Powermove Native/Shell/layouts.json")
-            })
+            application_support().map(|support| support.join("Powermove Native/Shell/layouts.json"))
         })?;
     Some(state.with_file_name("session.json"))
 }

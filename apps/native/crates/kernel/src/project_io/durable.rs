@@ -432,10 +432,35 @@ impl FileVersion {
     }
 }
 
+/// Windows application-data roots documents should not be mistaken for.
+#[cfg(windows)]
+fn windows_private_roots() -> Vec<PathBuf> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .or_else(|| {
+            let mut combined = std::env::var_os("HOMEDRIVE")?;
+            combined.push(std::env::var_os("HOMEPATH")?);
+            Some(combined)
+        })
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
+    let mut roots: Vec<PathBuf> = ["APPDATA", "LOCALAPPDATA"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if let Some(home) = home {
+        roots.push(home.join("AppData"));
+    }
+    roots
+}
+
 /// Whether `path` is somewhere a person keeps documents: not inside a
 /// hidden folder (a Trash is one), not inside a bundle or another package
 /// (known by the folder's extension), not in a system folder, and not in the
-/// user's Library other than the folders sync clients keep documents in.
+/// user's private library or application-data folders other than the folders
+/// sync clients keep documents in.
 pub(crate) fn is_document_place(path: &Path) -> bool {
     const PACKAGES: &[&str] = &[
         "app",
@@ -487,10 +512,18 @@ pub(crate) fn is_document_place(path: &Path) -> bool {
     if SYSTEM.iter().any(|folder| path.starts_with(folder)) {
         return false;
     }
+    #[cfg(not(windows))]
     if let Some(library) = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library"))
         && path.starts_with(&library)
         && !path.starts_with(library.join("Mobile Documents"))
         && !path.starts_with(library.join("CloudStorage"))
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    if windows_private_roots()
+        .iter()
+        .any(|root| path.starts_with(root))
     {
         return false;
     }
@@ -3619,6 +3652,7 @@ mod tests {
         ] {
             assert!(!is_document_place(Path::new(place)), "{place}");
         }
+        #[cfg(not(windows))]
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             let library = home.join("Library");
             assert!(!is_document_place(&library.join("Caches/x/cut.pmv")));
@@ -3628,6 +3662,10 @@ mod tests {
             assert!(is_document_place(
                 &library.join("CloudStorage/Provider-Name/job/cut.pmv")
             ));
+        }
+        #[cfg(windows)]
+        for root in windows_private_roots() {
+            assert!(!is_document_place(&root.join("x/cut.pmv")), "{root:?}");
         }
     }
 

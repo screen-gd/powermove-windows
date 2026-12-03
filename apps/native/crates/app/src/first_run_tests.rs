@@ -26,7 +26,17 @@ fn source(support: &Path) {
 }
 /// Default layout under a synthetic support folder, as `Plan::resolve` builds it.
 fn plan(home: &Path) -> Plan {
-    Plan::resolve(None, None, Some(home.as_os_str().to_owned())).unwrap()
+    Plan::resolve(None, None, Some(home.join(APPLICATION_SUPPORT))).unwrap()
+}
+#[cfg(windows)]
+#[test]
+fn windows_default_profile_uses_roaming_app_data_without_home() {
+    let support = PathBuf::from(r"C:\Users\Ana\AppData\Roaming");
+    let plan = Plan::resolve(None, None, Some(support.clone())).unwrap();
+    assert_eq!(
+        plan.profile,
+        support.join("com.zellzoi.powermove.native-beta")
+    );
 }
 fn home() -> (tempfile::TempDir, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
@@ -92,7 +102,7 @@ fn an_override_keeps_full_migration_disabled() {
     let plan = Plan::resolve(
         Some(isolated.clone()),
         None,
-        Some(home.as_os_str().to_owned()),
+        Some(home.join(APPLICATION_SUPPORT)),
     )
     .unwrap();
     assert_eq!(plan.config, None);
@@ -1134,7 +1144,7 @@ fn existing_isolated_library_can_only_offer_extensions_with_an_explicit_source()
     let isolated = Plan::resolve(
         Some(native.clone()),
         Some(source),
-        Some(home.into_os_string()),
+        Some(home.join(APPLICATION_SUPPORT)),
     )
     .unwrap();
     assert_eq!(isolated.launch, Launch::Fresh);
@@ -1168,7 +1178,7 @@ fn overridden_existing_library_discovers_original_and_not_now_survives_relaunch(
         Plan::resolve(
             Some(native.clone()),
             None,
-            Some(home.as_os_str().to_owned()),
+            Some(home.join(APPLICATION_SUPPORT)),
         )
         .unwrap()
     };
@@ -1203,7 +1213,7 @@ fn explicit_original_overrides_default_discovery() {
     let plan = Plan::resolve(
         Some(native.clone()),
         Some(original.clone()),
-        Some(home.as_os_str().to_owned()),
+        Some(home.join(APPLICATION_SUPPORT)),
     )
     .unwrap();
     assert_eq!(plan.electron(), Some(original.clone()));
@@ -1324,7 +1334,7 @@ fn pm348_refused_worker_updates_without_a_window() {
     let plan = Plan::resolve(
         Some(isolated.clone()),
         Some(support.join("Powermove")),
-        Some(home.as_os_str().to_owned()),
+        Some(home.join(APPLICATION_SUPPORT)),
     )
     .unwrap();
     assert_eq!(plan.launch, Launch::Migrate);

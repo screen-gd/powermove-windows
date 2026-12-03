@@ -38,6 +38,9 @@ use std::{
     time::Duration,
 };
 
+#[cfg(all(test, windows))]
+const APPLICATION_SUPPORT: &str = "AppData/Roaming";
+#[cfg(all(test, not(windows)))]
 const APPLICATION_SUPPORT: &str = "Library/Application Support";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,11 +59,9 @@ impl Plan {
     pub fn resolve(
         profile: Option<PathBuf>,
         electron: Option<PathBuf>,
-        home: Option<std::ffi::OsString>,
+        application_support: Option<PathBuf>,
     ) -> Option<Self> {
-        let support = home
-            .filter(|home| !home.is_empty())
-            .map(|home| PathBuf::from(home).join(APPLICATION_SUPPORT));
+        let support = application_support.filter(|support| !support.as_os_str().is_empty());
         let isolated = profile.is_some();
         let defaults = support.as_deref().map(pm_first_launch::default_paths);
         let profile = profile.or_else(|| defaults.as_ref().map(|c| c.native_profile.clone()))?;
