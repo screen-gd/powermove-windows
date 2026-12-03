@@ -1,4 +1,6 @@
+// Powermove notice: use Windows file I/O to append trace lines.
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 const profile_paths = @import("profile_paths.zig");
 
@@ -400,12 +402,18 @@ fn writeLine(line: []const u8) void {
     }
 }
 
+/// Appends one trace line while holding the log file's exclusive lock.
 fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8) void {
     var file = std.Io.Dir.createFileAbsolute(zio, path, .{
         .truncate = false,
         .lock = .exclusive,
     }) catch return;
     defer file.close(zio);
+    if (builtin.os.tag == .windows) {
+        const end = file.length(zio) catch return;
+        file.writePositionalAll(zio, line, end) catch {};
+        return;
+    }
     _ = std.c.lseek(file.handle, 0, std.posix.SEEK.END);
     file.writeStreamingAll(zio, line) catch {};
 }

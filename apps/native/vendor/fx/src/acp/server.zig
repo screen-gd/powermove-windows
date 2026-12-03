@@ -421,7 +421,7 @@ pub const ServerState = struct {
         if (self.token_pass_run) |*check| check.finish(self.alloc, "shutdown");
         // Terminals end with this process. Ending them first also releases
         // an active prompt waiting on one.
-        self.terminal_client.closeOwnedTerminals();
+        if (!host_target.windows_libfx) self.terminal_client.closeOwnedTerminals();
         reapActivePrompt(self, true);
         // A subagent inside a command uses `managed_executions` until it stops. Ended first, the runtime
         // leaves that subagent waiting for ever on the ended runtime's mutex while `closeActiveSession` waits
@@ -429,8 +429,8 @@ pub const ServerState = struct {
         // `fx ask`. A prompt that is still running, or a `session/cancel` that left one at work, can leave a
         // subagent inside a command here.
         disableSubagentHost(self);
-        self.managed_executions.deinit();
-        self.terminal_client.deinit();
+        if (!host_target.windows_libfx) self.managed_executions.deinit();
+        if (!host_target.windows_libfx) self.terminal_client.deinit();
         closeActiveSession(self) catch |err| {
             debug_trace.logf(
                 "session",
@@ -627,6 +627,8 @@ pub fn prepareCredentialForProvider(state: *ServerState, provider: model_provide
             .token = try state.alloc.dupe(u8, state.cfg.credential_override.?),
             .source = .ai_gateway_api_key,
         }
+    else if (host_target.windows_libfx)
+        error.ProviderCredentialUnavailable
     else blk: {
         break :blk (try auth_runtime.prepareCredential(
             state.alloc,
@@ -729,6 +731,7 @@ pub fn refreshModelCredential(
     expected_account_id: ?[]const u8,
     rejected_token: ?[]const u8,
 ) !?[]u8 {
+    if (host_target.windows_libfx) return null;
     const state: *ServerState = @ptrCast(@alignCast(raw));
     if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
         debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
@@ -941,13 +944,16 @@ fn destroyActiveSession(state: *ServerState) void {
     active.session_rt.deinit(state.alloc);
     // Before the session closes: a start capture still running uses it.
     active.turn_capture.deinit();
-    if (active.v2) |v2| v2.close();
+    if (!host_target.windows_libfx) {
+        if (active.v2) |v2| v2.close();
+    }
     if (active.wasm_state) |*wasm_state| wasm_state.deinit(state.alloc);
     if (active.wasm_revision) |revision| state.alloc.free(revision);
     state.active_session = null;
 }
 
 pub fn enableSubagentHost(state: *ServerState) void {
+    if (host_target.windows_libfx) return;
     disableSubagentHost(state);
     const active = if (state.active_session) |*session| session else return;
     const v2 = active.v2 orelse return;
@@ -1163,7 +1169,7 @@ pub fn runWithTransport(
         .web_search_runtime = web_search_runtime.Runtime.init(.{
             .provider = cfg.provider_set.gateway.fx_search,
         }),
-        .terminal_client = terminal_client_runtime.Runtime.init(
+        .terminal_client = if (host_target.windows_libfx) .{} else terminal_client_runtime.Runtime.init(
             cfg.process_provider,
         ),
         .managed_executions = managed_execution.Runtime.init(alloc),
@@ -1171,8 +1177,8 @@ pub fn runWithTransport(
         .lifecycle_view = lifecycle_view,
     };
     defer state.deinit();
-    // The wasm host keeps its sessions in the JS host's store (D63).
-    if (comptime !host_target.is_wasm) {
+    // The Wasm and Windows libfx hosts own their session stores.
+    if (comptime !host_target.is_wasm and !host_target.windows_libfx) {
         state.sessions_v2 = (if (cfg.home_override) |home|
             session_adapter.Store.open(alloc, home)
         else
@@ -1695,15 +1701,21 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         return writePromptInProgress(state, alloc, msg.id);
     }
 
-    if (comptime host_target.is_wasm) {
+    if (comptime host_target.is_wasm or host_target.windows_libfx) {
         return switch (method) {
-            .session_new => sessions.handleNewWasmSession(state, alloc, msg),
-            .session_load => sessions.handleLoadWasmSession(state, alloc, msg),
-            .session_list => sessions.handleListWasmSessions(state, alloc, msg),
-            .session_remove => sessions.handleRemoveWasmSession(state, alloc, msg),
             .session_prompt => startPrompt(state, alloc, msg),
-            .session_set_config_option => handleSetConfigOption(state, alloc, msg),
-            .session_set_mode => handleSetMode(state, alloc, msg),
+            .session_new, .session_load, .session_list, .session_remove, .session_set_config_option, .session_set_mode => if (host_target.is_wasm)
+                switch (method) {
+                    .session_new => sessions.handleNewWasmSession(state, alloc, msg),
+                    .session_load => sessions.handleLoadWasmSession(state, alloc, msg),
+                    .session_list => sessions.handleListWasmSessions(state, alloc, msg),
+                    .session_remove => sessions.handleRemoveWasmSession(state, alloc, msg),
+                    .session_set_config_option => handleSetConfigOption(state, alloc, msg),
+                    .session_set_mode => handleSetMode(state, alloc, msg),
+                    else => unreachable,
+                }
+            else
+                methodUnavailable(state, alloc, msg),
             .libfx_checkpoint => handleKernelCheckpoint(state, alloc, msg),
             .libfx_restore => handleKernelRestore(state, alloc, msg),
             .libfx_new => sessions.handleNewLibfxSession(state, alloc, msg),
@@ -1714,10 +1726,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
             .libfx_snapshot => handleKernelSnapshot(state, alloc, msg),
             .libfx_journal_open => handleKernelJournalOpen(state, alloc, msg),
             .libfx_journal_images => handleKernelJournalImages(state, alloc, msg),
-            else => state.writer.writeError(alloc, msg.id, .{
-                .code = ErrorCode.method_not_found,
-                .message = "Method not available in the web core yet",
-            }),
+            else => methodUnavailable(state, alloc, msg),
         };
     }
 
@@ -1751,6 +1760,14 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
             .message = "Method not found",
         }),
     };
+}
+
+/// Rejects ACP methods the platform's host handles outside the core.
+fn methodUnavailable(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !void {
+    return state.writer.writeError(alloc, msg.id, .{
+        .code = ErrorCode.method_not_found,
+        .message = if (host_target.is_wasm) "Method not available in the web core yet" else "Method not found",
+    });
 }
 
 fn requestIdsEqual(lhs: jsonrpc.RequestId, rhs: jsonrpc.RequestId) bool {
@@ -3050,7 +3067,7 @@ fn applyTokenPassStartModel(state: *ServerState) void {
 }
 
 fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !app_lifecycle.StartupState {
-    if (state.cfg.minimal_kernel) {
+    if (host_target.windows_libfx or state.cfg.minimal_kernel) {
         var startup = try app_lifecycle.loadLibfxStartupState(
             alloc,
             state.cfg.workspace_root_override orelse "/",
@@ -3117,7 +3134,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
 
     var startup = loadConfiguredStartupState(state, alloc) catch |err| {
         const model_message = config_runtime.modelNotSelectedMessage(err);
-        const settings_message = if (model_message == null) try config_runtime.configuredProviderMessage(alloc, err) else null;
+        const settings_message = if (!host_target.windows_libfx and model_message == null)
+            try config_runtime.configuredProviderMessage(alloc, err)
+        else
+            null;
         defer if (settings_message) |message| alloc.free(message);
         return state.writer.writeError(alloc, msg.id, .{
             .code = if (model_message != null or settings_message != null) ErrorCode.invalid_request else ErrorCode.internal_error,
@@ -3125,14 +3145,14 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         });
     };
     defer startup.deinit(alloc);
-    if (state.cfg.auth_mode == .local and startup.credential == null and
+    if (!host_target.windows_libfx and state.cfg.auth_mode == .local and startup.credential == null and
         !(startup.provider == .gateway and state.cfg.credential_override != null))
     {
         if (startup.credential_load_failure) |failure| {
             if (auth_runtime.preparationError(auth_runtime.classifyCredentialFailure(failure.source, failure.err))) |err| return err;
         }
     }
-    if (!state.cfg.minimal_kernel) {
+    if (!host_target.windows_libfx and !state.cfg.minimal_kernel) {
         try app_lifecycle.applyWorkspaceLaunch(
             &startup,
             alloc,
@@ -3179,7 +3199,14 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.gateway_source_preference = startup.credential_source_preference;
     state.configured_model = try alloc.dupe(u8, startup.configured_model);
 
-    if (state.cfg.auth_mode == .host_managed or hostManagesRoute(state.cfg, state.provider)) {
+    if (host_target.windows_libfx and state.provider == .gateway) {
+        // The C ABI supplies a placeholder and strips it from host fetches.
+        var credential: credentials.Credential = .{
+            .token = try alloc.dupe(u8, state.cfg.credential_override orelse return error.ProviderCredentialUnavailable),
+            .source = .ai_gateway_api_key,
+        };
+        adoptServerCredential(state, &credential);
+    } else if (host_target.windows_libfx or state.cfg.auth_mode == .host_managed or hostManagesRoute(state.cfg, state.provider)) {
         state.api_key = &.{};
         state.credential_source = .host_managed;
         state.credential_refresh_after_ms = null;
@@ -3251,7 +3278,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         (state.cfg.model_override == null or startup.fast_mode_source != .compiled_default);
     configureUltrafastStartup(state, &startup);
     if (comptime !host_target.is_wasm) {
-        if (!state.cfg.minimal_kernel) startTokenPassCheck(state, alloc, startup.model_source);
+        if (!host_target.windows_libfx and !state.cfg.minimal_kernel) startTokenPassCheck(state, alloc, startup.model_source);
     }
     state.effort = startup.effort;
     state.first_call_tool_choice = startup.first_call_tool_choice;
@@ -3261,7 +3288,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.workspace_capture = startup.workspace_capture;
 
     if (comptime !host_target.is_wasm) {
-        if (!state.cfg.minimal_kernel) {
+        if (!host_target.windows_libfx and !state.cfg.minimal_kernel) {
             var loaded_skills = try app_runtime_setup.loadSkills(alloc, state.workspace_root, builtin_skills.root_policy);
             errdefer loaded_skills.deinit(alloc);
             skill_runtime.traceDiagnostics("acp_startup", loaded_skills.diagnostics);
@@ -3270,7 +3297,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         }
     }
 
-    if (!state.cfg.minimal_kernel) {
+    if (!host_target.windows_libfx and !state.cfg.minimal_kernel) {
         const startup_catalog = catalogProviderFor(state, state.provider) orelse
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_request,
@@ -4600,7 +4627,7 @@ pub const StartingMode = struct {
 /// follows a mode another fx process saved, and returns the registered mode
 /// that applies it, or the default mode when none does.
 pub fn loadStartingMode(state: *ServerState, alloc: Allocator) StartingMode {
-    if (comptime !host_target.is_wasm) {
+    if (comptime !host_target.is_wasm and !host_target.windows_libfx) {
         if (!state.cfg.minimal_kernel and state.workspace_root.len > 0) {
             if (app_lifecycle.loadSavedPermissionMode(alloc, state.cfg.home_override, state.workspace_root)) |saved| {
                 state.permission_mode = saved;

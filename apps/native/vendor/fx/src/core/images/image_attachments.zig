@@ -1,3 +1,4 @@
+// Powermove notice: use the platform's creation attributes for snapshots.
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -262,7 +263,7 @@ pub fn createTempSnapshotDir(alloc: std.mem.Allocator) ![]u8 {
         std.Io.Dir.createDirAbsolute(
             io_mod.getIo(),
             path,
-            std.Io.File.Permissions.fromMode(0o700),
+            io_mod.private_dir_permissions,
         ) catch |err| switch (err) {
             error.PathAlreadyExists => {
                 alloc.free(path);
@@ -586,7 +587,7 @@ pub fn captureInlineImageBytes(
             .{
                 .truncate = false,
                 .exclusive = true,
-                .permissions = std.Io.File.Permissions.fromMode(0o600),
+                .permissions = io_mod.private_file_permissions,
                 .resolve_beneath = true,
             },
         );
@@ -742,7 +743,7 @@ fn streamSourceToFile(
         .{
             .truncate = false,
             .exclusive = true,
-            .permissions = std.Io.File.Permissions.fromMode(0o600),
+            .permissions = io_mod.private_file_permissions,
             .resolve_beneath = true,
         },
     );
@@ -1080,7 +1081,9 @@ pub fn noteAttachmentLocations(arena: std.mem.Allocator, messages: []const types
     return result orelse messages;
 }
 
+/// Flushes snapshot directory entries where directory sync is supported.
 fn syncSnapshotDirectory(snapshot_dir: std.Io.Dir) !void {
+    if (builtin.os.tag == .windows) return;
     io_mod.syncVerifiedDir(snapshot_dir) catch |err| switch (err) {
         error.OperationUnsupported => {},
         else => return err,
@@ -1193,7 +1196,7 @@ fn openOrCreateSnapshotDirectoryNoFollow(path: []const u8) !std.Io.Dir {
             parent.createDir(
                 io_mod.getIo(),
                 name,
-                std.Io.File.Permissions.fromMode(0o700),
+                io_mod.private_dir_permissions,
             ) catch |create_err| switch (create_err) {
                 error.PathAlreadyExists => {},
                 else => return unsafeSnapshotPathError(create_err),
@@ -1425,7 +1428,7 @@ fn copyVerifiedImageAttachmentToDir(
         .{
             .truncate = false,
             .exclusive = true,
-            .permissions = std.Io.File.Permissions.fromMode(0o600),
+            .permissions = io_mod.private_file_permissions,
             .resolve_beneath = true,
         },
     );

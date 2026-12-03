@@ -1,8 +1,10 @@
-//! L0 (posix storage): the only code in the session manager that touches the
+//! Powermove notice: Windows uses inherited ACLs and native file attributes.
+//! L0 (storage): the only code in the session manager that touches the
 //! file system. It knows nothing about sessions.
 //!
 //! Policy owned here:
-//! - every folder is created `0700` and every file `0600`;
+//! - POSIX folders and files use their explicit modes; Windows entries
+//!   inherit the container's ACL, with read-only blobs;
 //! - nothing under the root is reached through a symlink: existing files and
 //!   folders open with `follow_symlinks = false`, and new files are created
 //!   exclusively, which fails on any existing name, a symlink included;
@@ -13,6 +15,7 @@
 //! and the driver. Without hooks that code does not exist in the binary.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const Io = std.Io;
 
@@ -23,6 +26,15 @@ pub const folder_mode: std.posix.mode_t = 0o700;
 pub const file_mode: std.posix.mode_t = 0o600;
 /// A blob never changes once written, and a tool may open it by path (D49).
 pub const blob_mode: std.posix.mode_t = 0o400;
+
+/// Applies the stored POSIX mode or the Windows read-only attribute.
+fn filePermissions(mode: std.posix.mode_t) Io.File.Permissions {
+    if (builtin.os.tag == .windows) {
+        const attributes: std.os.windows.FILE.ATTRIBUTE = .{ .READONLY = mode == blob_mode };
+        return @fromBackingInt(@bitCast(attributes));
+    }
+    return .fromMode(mode);
+}
 
 pub const Error = error{
     /// No file or folder by that name.
@@ -72,7 +84,7 @@ pub const Kind = enum { file, directory, other };
 pub const Stat = struct {
     size: u64,
     kind: Kind,
-    /// Permission bits only (`0o777` mask).
+    /// POSIX permission bits (`0o777` mask), or zero on Windows.
     mode: std.posix.mode_t,
     /// Last modification, milliseconds since the epoch.
     mtime_ms: i64,
@@ -101,7 +113,7 @@ pub const Storage = struct {
         // Missing parents are the manager's own folders, so private too, for
         // example `~/.fx/sessions` on a machine that never ran v1 (D19).
         // Existing ones are left as they are.
-        _ = cwd.createDirPathStatus(s.io, parent_path, .fromMode(folder_mode)) catch |err| return translate(err);
+        _ = cwd.createDirPathStatus(s.io, parent_path, filePermissions(folder_mode)) catch |err| return translate(err);
         var parent = cwd.openDir(s.io, parent_path, .{}) catch |err| return translate(err);
         defer parent.close(s.io);
         return s.ensureDir(.{ .handle = parent }, name);
@@ -151,7 +163,7 @@ pub const Storage = struct {
         try s.alive();
         try s.mutate();
         assertComponent(name);
-        parent.handle.createDir(s.io, name, .fromMode(folder_mode)) catch |err|
+        parent.handle.createDir(s.io, name, filePermissions(folder_mode)) catch |err|
             return translate(err);
         if (hooks) if (s.fault) |f| try f.noteCreate(s, parent, name);
     }
@@ -176,7 +188,7 @@ pub const Storage = struct {
             .read = true,
             .truncate = false,
             .exclusive = true,
-            .permissions = .fromMode(mode),
+            .permissions = filePermissions(mode),
             .resolve_beneath = true,
         }) catch |err| return translate(err);
         if (hooks) if (s.fault) |f| {
@@ -381,7 +393,7 @@ pub const Storage = struct {
                 .directory => .directory,
                 else => .other,
             },
-            .mode = st.permissions.toMode() & 0o777,
+            .mode = if (builtin.os.tag == .windows) 0 else st.permissions.toMode() & 0o777,
             .mtime_ms = st.mtime.toMilliseconds(),
         };
     }

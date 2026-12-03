@@ -135,13 +135,23 @@ impl SessionFolder {
             io::ErrorKind::InvalidData => StoreError::Corrupt(error.to_string()),
             _ => StoreError::Io(error),
         })?;
-        let events = private_file(
-            OpenOptions::new().read(true).append(true),
-            &dir.join("events"),
-        )?;
+        let mut event_options = OpenOptions::new();
+        event_options.read(true);
+        #[cfg(unix)]
+        event_options.append(true);
+        #[cfg(windows)]
+        event_options.write(true);
+        let events = private_file(&mut event_options, &dir.join("events"))?;
         if scan.torn {
             events.set_len(scan.valid_len)?;
             events.sync_all()?;
+        }
+        #[cfg(windows)]
+        {
+            use std::io::{Seek, SeekFrom};
+            // Windows append-only handles cannot truncate a torn record.
+            // The writer lock lets this handle append from the repaired end.
+            (&events).seek(SeekFrom::Start(scan.valid_len))?;
         }
         let tail_bytes = scan.stored.journal_json.len();
         let head = Head {
@@ -285,7 +295,7 @@ impl SessionFolder {
         }
         // Published by this call or another: its directory entry is on disk
         // before the journal names it.
-        File::open(&images)?.sync_all()?;
+        open_dir(&images)?.sync_all()?;
         Ok(name)
     }
 

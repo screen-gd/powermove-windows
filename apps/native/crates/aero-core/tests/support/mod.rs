@@ -161,6 +161,7 @@ pub fn http(
 }
 
 /// Waits until `fd` is readable or `timeout_ms` passes, then empties it.
+#[cfg(unix)]
 pub fn wait_ready(runtime: &Runtime, timeout_ms: i32) {
     use std::os::fd::AsRawFd;
     let Some(fd) = runtime.ready_fd() else {
@@ -178,6 +179,12 @@ pub fn wait_ready(runtime: &Runtime, timeout_ms: i32) {
     let mut sink = [0u8; 64];
     // SAFETY: non-blocking read into a local buffer; wake bytes carry no state.
     while unsafe { libc::read(fd, sink.as_mut_ptr().cast(), sink.len()) } > 0 {}
+}
+
+/// Waits between polls of a Windows runtime's queues.
+#[cfg(windows)]
+pub fn wait_ready(_: &Runtime, timeout_ms: i32) {
+    std::thread::sleep(Duration::from_millis(timeout_ms as u64));
 }
 
 // ---------------------------------------------------------------------------
@@ -536,6 +543,7 @@ pub const SYNTHETIC_CREDENTIALS: [pm_aero_core::Credential<'static>; 3] = [
 ];
 
 /// Threads in this process.
+#[cfg(target_os = "macos")]
 pub fn thread_count() -> i32 {
     // SAFETY: an all-zero proc_taskinfo is valid; the call writes at most
     // its size.
@@ -551,6 +559,32 @@ pub fn thread_count() -> i32 {
         );
         assert_eq!(got, size, "proc_pidinfo");
         info.pti_threadnum
+    }
+}
+
+/// Counts this process's threads in a Windows Toolhelp snapshot.
+#[cfg(windows)]
+pub fn thread_count() -> i32 {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: the snapshot is closed after enumeration, and each call gets a
+    // writable entry with its size set as required by Toolhelp.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        assert_ne!(snapshot, INVALID_HANDLE_VALUE, "CreateToolhelp32Snapshot");
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = Process32FirstW(snapshot, &mut entry) != 0;
+        while found && entry.th32ProcessID != std::process::id() {
+            found = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+        assert!(found, "this process is missing from the Toolhelp snapshot");
+        entry.cntThreads as i32
     }
 }
 

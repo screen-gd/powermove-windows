@@ -456,8 +456,12 @@ const pulse: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .c
 // Guarded host calls (P-PANIC): a panic on the host's thread unwinds here
 // ---------------------------------------------------------------------------
 
-/// Callee-saved state of a guarded call on aarch64: x19 to x30, sp, d8 to d15.
-const JumpBuffer = extern struct { regs: [21]u64 = @splat(0) };
+/// Saved state on aarch64 (x19 to x30, sp, d8 to d15), or a pointer to the
+/// Windows CRT jump buffer on the stack of fx_windows_guarded_call.
+const JumpBuffer = if (builtin.os.tag == .windows)
+    struct { saved: ?*anyopaque = null }
+else
+    extern struct { regs: [21]u64 = @splat(0) };
 
 /// Calls `function(context)` and returns its result, or the code a later
 /// `unwind` on this thread passes back from anywhere inside that call. The
@@ -512,12 +516,16 @@ fn unwindImpl() callconv(.naked) noreturn {
 
 const GuardedFn = *const fn (*anyopaque) callconv(.c) i32;
 const GuardedCallFn = *const fn (GuardedFn, *anyopaque, *JumpBuffer) callconv(.c) i32;
+extern fn fx_windows_guarded_call(GuardedFn, *anyopaque, *?*anyopaque) c_int;
+extern fn fx_windows_unwind(*anyopaque, c_int) noreturn;
 
-/// Calls the naked `guardedCallImpl` as an opaque C function. The address
+/// Starts the platform's panic guard. On aarch64, calls the naked
+/// `guardedCallImpl` as an opaque C function. The address
 /// goes through an empty asm so the optimiser cannot see the callee: it
 /// would otherwise call it directly with its declared `noreturn` type and
 /// drop the code after the call.
 fn guardedCall(function: GuardedFn, context: *anyopaque, buffer: *JumpBuffer) i32 {
+    if (builtin.os.tag == .windows) return fx_windows_guarded_call(function, context, &buffer.saved);
     const address = asm volatile (""
         : [out] "=r" (-> usize),
         : [in] "0" (@intFromPtr(&guardedCallImpl)),
@@ -526,7 +534,9 @@ fn guardedCall(function: GuardedFn, context: *anyopaque, buffer: *JumpBuffer) i3
     return call(function, context, buffer);
 }
 
+/// Returns a failed status from the platform's active panic guard.
 fn unwind(buffer: *JumpBuffer, code: i32) noreturn {
+    if (builtin.os.tag == .windows) fx_windows_unwind(buffer.saved.?, code);
     const address = asm volatile (""
         : [out] "=r" (-> usize),
         : [in] "0" (@intFromPtr(&unwindImpl)),
@@ -536,7 +546,8 @@ fn unwind(buffer: *JumpBuffer, code: i32) noreturn {
 }
 
 comptime {
-    if (builtin.cpu.arch != .aarch64) @compileError("the C ABI entry's panic guard is written for aarch64");
+    if (builtin.os.tag != .windows and builtin.cpu.arch != .aarch64)
+        @compileError("the C ABI entry's panic guard requires Windows or aarch64");
 }
 
 const Guard = struct {
@@ -618,12 +629,24 @@ fn failEveryRuntime(message: []const u8) void {
 /// Parks the calling core thread for good.
 fn park() noreturn {
     while (true) {
-        const ts: std.c.timespec = .{ .sec = 3600, .nsec = 0 };
+        sleepNs(3600 * std.time.ns_per_s);
+    }
+}
+
+/// Sleeps even when a panic happens before the core's own I/O is initialized.
+fn sleepNs(ns: u64) void {
+    if (builtin.os.tag == .windows) {
+        std.Io.Threaded.global_single_threaded.io().sleep(.{ .nanoseconds = ns }, .awake) catch {};
+    } else {
+        const ts: std.c.timespec = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
         _ = std.c.nanosleep(&ts, null);
     }
 }
 
+/// Reads the monotonic clock for the host-call deadlines.
 fn nowMs() u64 {
+    if (builtin.os.tag == .windows)
+        return @intCast(std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds());
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
@@ -1046,8 +1069,7 @@ const Runtime = struct {
         if (!faultHit(&self.faults[@intFromEnum(Fault.input_locked)])) return;
         const started = nowMs();
         while (self.running() and nowMs() -| started < 2000) {
-            const ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
-            _ = std.c.nanosleep(&ts, null);
+            sleepNs(std.time.ns_per_ms);
         }
         std.debug.panic("fault injected at {s}", .{@tagName(Fault.input_locked)});
     }
@@ -3042,8 +3064,7 @@ fn shutdown(runtime: *Runtime) void {
         if (rounds < 64) {
             std.Thread.yield() catch {};
         } else {
-            const ts: std.c.timespec = .{ .sec = 0, .nsec = 50_000 };
-            _ = std.c.nanosleep(&ts, null);
+            sleepNs(50_000);
         }
     }
 }

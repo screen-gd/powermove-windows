@@ -1,8 +1,8 @@
 # Powermove: the Zig toolchain this vendored core is built with. build.rs reads
-# this file and uses exactly this Zig, found under $PM_ZIG_HOME (default
-# ~/.cache/powermove/zig) as zig-<target>-<version>/zig; it never downloads.
-# install-zig.sh downloads the tarball below, checks its sha256 and unpacks it
-# there. Values are from ziglang.org's download index
+# this file and uses exactly this Zig, found under $PM_ZIG_HOME as
+# zig-<target>-<version>/zig (zig.exe on Windows); it never downloads.
+# install-zig.sh and install-zig.ps1 verify and unpack the pinned archive.
+# Values are from ziglang.org's download index
 # (https://ziglang.org/download/index.json).
 [zig]
 version = "0.17.1"
@@ -11,3 +11,8 @@ version = "0.17.1"
 tarball = "https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz"
 sha256 = "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"
 size = 54001240
+
+[zig.x86_64-windows]
+tarball = "https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip"
+sha256 = "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e"
+size = 100343666

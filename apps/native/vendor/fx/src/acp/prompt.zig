@@ -513,6 +513,7 @@ const AcpContext = struct {
     /// Keeps the identity shown for `name` so session/load can replay it
     /// before its server reconnects. A failure costs only replay detail.
     fn rememberToolIdentity(self: *AcpContext, name: []const u8, identity: catalog_state.ToolIdentity) void {
+        if (host_target.windows_libfx) return;
         const session = if (self.state.active_session) |*active| active else return;
         // The session keeps the record as a setting (D46).
         const target: tool_call_identities.Target = if (session.v2) |v2| .{ .v2 = v2 } else .none;
@@ -1387,11 +1388,11 @@ pub fn handlePrompt(
 
     // A v2 prompt opens its turn on disk before the model is asked, so a full
     // or read-only disk fails the prompt without a model call.
-    if (session.v2) |v2| {
+    if (!host_target.windows_libfx) if (session.v2) |v2| {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
         try v2.beginTurn();
-    }
+    };
 
     var tool_projection = try state.cfg.mode_registry.buildModelToolProjection(alloc, activeToolSet(state), captured_mode, .{
         .permission_mode = captured_permission_mode,
@@ -1568,7 +1569,7 @@ fn maybeStartAcpTitleTask(
     // Unit tests share the real provider bundles; never spawn network side
     // calls from a test process. Wiring is covered by e2e mock servers.
     if (comptime @import("builtin").is_test) return;
-    if (comptime host_target.is_wasm) return;
+    if (comptime host_target.is_wasm or host_target.windows_libfx) return;
     if (!state.session_titles or recovery) return;
     if (session.title_task != null) return;
     if (session.session_rt.agent.history.items.len != 0) return;
@@ -2530,7 +2531,9 @@ fn publishSteeringReplay(ctx: *AcpContext, text: []const u8, request_id: ?jsonrp
     try ctx.state.writer.writeNotification(ctx.alloc, "session/update", update.written());
 }
 
+/// Releases a terminal owned by the standalone ACP session.
 fn releaseAgentTerminalLease(raw_ctx: *anyopaque, session_id: []const u8) !void {
+    if (host_target.windows_libfx) return;
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     return tool_runtime.release_agent_terminal_lease(ctx.toolContext(), session_id);
 }
@@ -2911,7 +2914,9 @@ fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, dis
     });
 }
 
+/// Resolves a standalone terminal's display location for a tool call.
 fn resolveToolActionDisplayTarget(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !?[]const u8 {
+    if (host_target.windows_libfx) return null;
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     return tool_presentation.resolveTerminalDisplayTarget(
         arena,
@@ -3000,7 +3005,7 @@ fn executeToolCall(
     tool_ctx.session_grants = request.session_grants;
     tool_ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
     tool_ctx.max_tool_result_bytes = request.max_tool_result_bytes;
-    const result = (if (comptime host_target.is_wasm)
+    const result = (if (comptime host_target.is_wasm or host_target.windows_libfx)
         tool_runtime.executeHostToolCallAuthorized(tool_ctx, request)
     else
         tool_runtime.executeToolCallAuthorized(tool_ctx, request)) catch |err| {
@@ -3551,6 +3556,7 @@ fn commitCancelledJournalTurn(alloc: Allocator, session_alloc: Allocator, sessio
 }
 
 fn sessionChildCapability(session: *server.ActiveSessionState) ?*session_child_store.SessionChildCapability {
+    if (host_target.windows_libfx) return null;
     const v2 = session.v2 orelse return null;
     return v2.childCapability() catch null;
 }
@@ -3589,7 +3595,7 @@ fn persistAcpHistoryTurn(
         if (session.wasm_state != null) try sessions.commitWasmSessionLocked(alloc, session);
         return;
     }
-    if (session.v2) |v2| {
+    if (!host_target.windows_libfx) if (session.v2) |v2| {
         try v2.prepareTurn(&prepared);
         const capture_token = session.turn_capture.token();
         const committed = if (capture_token) |token|
@@ -3606,7 +3612,7 @@ fn persistAcpHistoryTurn(
         prepared_owned = false;
         if (current_prompt_input) |prompt_input| prompt_input.retainImageSnapshots();
         return;
-    }
+    };
     // No saved store: the turn lives in memory, within its image window.
     session.session_rt.commitPreparedHistoryEntry(alloc, prepared);
     prepared_owned = false;
@@ -3636,7 +3642,7 @@ fn commitContextCompaction(
     const prepared = try session_runtime.prepareCompactedHistory(ctx.alloc, session.session_rt.agent.history.items, summary, retained_from orelse .{ .turns = history_range.rawHistoryTurnCount(session.session_rt.agent.history.items) });
     var prepared_owned = true;
     defer if (prepared_owned) types.freeHistoryTurnSlice(ctx.alloc, prepared);
-    if (session.v2) |v2| {
+    if (!host_target.windows_libfx) if (session.v2) |v2| {
         v2.commitCompaction(summary, active_prefix != null, retained_from) catch |err| {
             if (session_adapter.writeMayHaveLanded(err) and active_prefix != null) {
                 if (ctx.current_prompt_input) |input| input.retainImageSnapshots();
@@ -3646,7 +3652,7 @@ fn commitContextCompaction(
         if (active_prefix != null) {
             if (ctx.current_prompt_input) |input| input.retainImageSnapshots();
         }
-    }
+    };
     if (comptime host_target.is_wasm) {
         if (session.wasm_state) |*base| {
             var next = try base.dupe(ctx.alloc);

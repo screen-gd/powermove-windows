@@ -1,6 +1,6 @@
 //! Builds the vendored libfx core (apps/native/vendor/fx) with the pinned Zig
 //! and links it statically. Never downloads anything: the pinned Zig is
-//! installed by vendor/fx/install-zig.sh. Without it (or on a target the core
+//! installed by the scripts in vendor/fx. Without it (or on a target the core
 //! is not built for) the crate compiles a Rust stub (`src/sys.rs`; there is
 //! no C stub library) whose every call returns `Unavailable`, with one cargo
 //! warning, so the workspace still builds.
@@ -10,12 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The only target the core is built for so far.
-const CORE_TARGET: &str = "aarch64-apple-darwin";
-const ZIG_TARGET: &str = "aarch64-macos";
-/// The macOS the app supports, as Zig names it.
-const ZIG_TRIPLE: &str = "aarch64-macos.13.0";
-
+/// Builds the real core for supported targets when the pinned Zig is installed.
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let vendor = manifest.join("../../vendor/fx");
@@ -34,26 +29,46 @@ fn main() {
     }
 
     let target = env::var("TARGET").unwrap_or_default();
-    if target != CORE_TARGET {
-        return stub(&format!(
-            "the libfx core is only built for {CORE_TARGET}, not {target}"
-        ));
-    }
+    let (zig_platform, zig_target, zig_exe, archive, fake_server, installer) = match target.as_str()
+    {
+        "aarch64-apple-darwin" => (
+            "aarch64-macos",
+            "aarch64-macos.13.0",
+            "zig",
+            "libfx_core.a",
+            "fake-inference-server",
+            "install-zig.sh",
+        ),
+        "x86_64-pc-windows-msvc" => (
+            "x86_64-windows",
+            "x86_64-windows-msvc",
+            "zig.exe",
+            "fx_core.lib",
+            "fake-inference-server.exe",
+            "install-zig.ps1",
+        ),
+        _ => return stub(&format!("the libfx core is not built for {target}")),
+    };
     let version = match pinned_version(&vendor.join("toolchain.toml")) {
         Some(version) => version,
         None => panic!("vendor/fx/toolchain.toml has no [zig] version"),
     };
-    let zig_home = match env::var_os("PM_ZIG_HOME") {
-        Some(home) if !home.is_empty() => PathBuf::from(home),
-        _ => match env::var_os("HOME") {
-            Some(home) => PathBuf::from(home).join(".cache/powermove/zig"),
-            None => return stub("neither PM_ZIG_HOME nor HOME is set"),
-        },
+    let zig_relative = PathBuf::from(format!("zig-{zig_platform}-{version}")).join(zig_exe);
+    let zig_homes = zig_homes();
+    let Some(zig_home) = zig_homes
+        .iter()
+        .find(|home| home.join(&zig_relative).is_file())
+    else {
+        // The archive preserves the executable's mtime; also track the
+        // directories so a later install rebuilds the real core.
+        for home in &zig_homes {
+            println!("cargo::rerun-if-changed={}", home.display());
+        }
+        return stub(&format!(
+            "the pinned Zig {version} was not found (run apps/native/vendor/fx/{installer})"
+        ));
     };
-    let zig = zig_home.join(format!("zig-{ZIG_TARGET}-{version}/zig"));
-    // Tracked whether or not it exists, so installing the pinned Zig into
-    // the same place after a stub build rebuilds the real core (Sol's item
-    // 10); see the missing case below for the folder.
+    let zig = zig_home.join(zig_relative);
     println!("cargo::rerun-if-changed={}", zig.display());
     match Command::new(&zig).arg("version").output() {
         Ok(output)
@@ -66,14 +81,9 @@ fn main() {
                 String::from_utf8_lossy(&output.stdout).trim()
             ));
         }
-        Err(_) => {
-            // The binary a later install brings keeps the tarball's old
-            // mtime, so its own path cannot tell cargo it arrived. The
-            // folder it lands in changes when it does (or, missing, keeps
-            // this script rerunning until it exists).
-            println!("cargo::rerun-if-changed={}", zig_home.display());
+        Err(error) => {
             return stub(&format!(
-                "the pinned Zig {version} is not at {} (run apps/native/vendor/fx/install-zig.sh)",
+                "could not run {} ({error}; run apps/native/vendor/fx/{installer})",
                 zig.display()
             ));
         }
@@ -87,7 +97,7 @@ fn main() {
         .current_dir(&vendor)
         .env("ZIG_GLOBAL_CACHE_DIR", zig_home.join("zig-cache"))
         .args(["build", "capi", "fake-server"])
-        .arg(format!("-Dtarget={ZIG_TRIPLE}"))
+        .arg(format!("-Dtarget={zig_target}"))
         .arg("--cache-dir")
         .arg(out.join("zig-cache"))
         .arg("--prefix")
@@ -100,17 +110,18 @@ fn main() {
         panic!("zig build of the libfx core failed ({status})");
     }
     let lib = prefix.join("lib");
-    if !lib.join("libfx_core.a").exists() {
-        panic!(
-            "zig build did not produce {}",
-            lib.join("libfx_core.a").display()
-        );
+    if !lib.join(archive).exists() {
+        panic!("zig build did not produce {}", lib.join(archive).display());
     }
     println!("cargo::rustc-link-search=native={}", lib.display());
     println!("cargo::rustc-link-lib=static=fx_core");
+    if target == "x86_64-pc-windows-msvc" {
+        // Zig's TLS client uses the Windows certificate store.
+        println!("cargo::rustc-link-lib=crypt32");
+    }
     println!(
         "cargo::rustc-env=PM_AERO_FAKE_SERVER={}",
-        prefix.join("bin/fake-inference-server").display()
+        prefix.join("bin").join(fake_server).display()
     );
     println!(
         "cargo::metadata=include={}",
@@ -118,14 +129,41 @@ fn main() {
     );
 }
 
+/// Finds Zig for the build script's host, using platform defaults on Windows.
+fn zig_homes() -> Vec<PathBuf> {
+    let mut homes = Vec::new();
+    if let Some(home) = env::var_os("PM_ZIG_HOME").filter(|home| !home.is_empty()) {
+        homes.push(PathBuf::from(home));
+        if !cfg!(windows) {
+            return homes;
+        }
+    }
+    if cfg!(windows) {
+        for (var, suffix) in [
+            ("LOCALAPPDATA", "powermove/zig"),
+            ("USERPROFILE", ".cache/powermove/zig"),
+        ] {
+            println!("cargo::rerun-if-env-changed={var}");
+            if let Some(home) = env::var_os(var).filter(|home| !home.is_empty()) {
+                homes.push(PathBuf::from(home).join(suffix));
+            }
+        }
+    }
+    println!("cargo::rerun-if-env-changed=HOME");
+    if let Some(home) = env::var_os("HOME").filter(|home| !home.is_empty()) {
+        homes.push(PathBuf::from(home).join(".cache/powermove/zig"));
+    }
+    homes
+}
+
+/// Reports a missing core, or fails the build when the core is required.
 fn stub(reason: &str) {
     // A build that must carry the core (the owner's trial Sandbox: pm-native-app's
     // `aero-trial` feature turns on `require-core`) fails here instead of shipping
     // the stub: a trial build once went out without the core.
     if env::var_os("CARGO_FEATURE_REQUIRE_CORE").is_some() {
         panic!(
-            "pm-aero-core: this build requires the libfx core, but it would be the stub ({reason}). \
-             Install the pinned Zig with apps/native/vendor/fx/install-zig.sh and set PM_ZIG_HOME."
+            "pm-aero-core: this build requires the libfx core, but it would be the stub ({reason})."
         );
     }
     println!(

@@ -1,5 +1,7 @@
 //! L2: one session and its lifecycle.
 //!
+//! Powermove notice: use the Windows PID for session lock records.
+//!
 //! - `openNew` touches nothing on disk. `set` lines are held in memory until
 //!   the first `turn_started`, which publishes the session (D2).
 //! - `append` assigns seq and ts under the Session mutex, checks the batch
@@ -2291,8 +2293,10 @@ pub const LockStatus = union(enum) {
     busy: ?i64,
 };
 
+/// Returns the PID recorded in the session's lock file.
 fn currentPid() i64 {
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .freestanding) return 0;
+    if (comptime builtin.os.tag == .windows) return std.os.windows.GetCurrentProcessId();
     return std.c.getpid();
 }
 

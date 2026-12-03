@@ -180,8 +180,7 @@ fn a_session_resumes_after_its_host_is_killed_mid_turn() {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    // SAFETY: the pid is the child this test started.
-    unsafe { libc::kill(process.id() as i32, libc::SIGKILL) };
+    let _ = process.kill();
     let _ = process.wait();
     assert!(ready, "the child never reached its tool call");
 

@@ -83,7 +83,7 @@ pub const max_url_bytes = 16 * 1024;
 
 pub const max_active_runtimes = 64;
 
-pub const ReadyNotifier = struct {
+pub const ReadyNotifier = if (@import("builtin").os.tag == .windows) @import("capi_ready_windows.zig") else struct {
     reader: ?c_int,
     writer: c_int,
 

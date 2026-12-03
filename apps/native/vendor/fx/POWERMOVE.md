@@ -21,9 +21,9 @@ core and nothing else.
 | `src/gateway/host_chat_completions.zig`, `src/gateway/chat_completions.zig`, `src/gateway/configured_transport.zig`, `src/gateway/anthropic_messages_protocol.zig` | Upstream files patched for P-HOST-MESSAGES. |
 | `include/fx_core.h` | The C ABI, version 2 (patch P-CAPI): threads, liveness, leases, ownership, copies, sizes and closed/failed behaviour per function. |
 | `build.zig`, `build.zig.zon` | Trimmed build: the `capi` static library and the `fake-server` test binary only. |
-| `test-support/fake-inference-server.zig` | Upstream's `benchmarks/libfx/fake-inference-server.zig`, verbatim: the deterministic fake model for tests and benchmarks. |
-| `toolchain.toml` | The pinned Zig (0.17.1) with the tarball's sha256 from ziglang.org's index. |
-| `install-zig.sh` | Downloads that tarball, checks the sha256, unpacks it into `$PM_ZIG_HOME`. |
+| `test-support/fake-inference-server.zig` | The deterministic fake model for tests and benchmarks, adapted from upstream for Windows. |
+| `toolchain.toml` | The pinned Zig (0.17.1) and archive hashes from Zig's download index. |
+| `install-zig.sh`, `install-zig.ps1` | Download, verify and install the pinned Zig for macOS and Windows. |
 | `tools/sync.sh` | Re-pins to another upstream commit: our patch series merged three ways onto it, then the closure re-derived (below). |
 | `tools/derive-closure.sh`, `tools/closure.txt` | Derives the closure from the build graph and refreshes `src/` to it. |
 | `tools/extract-core-runtime.py` | Copies the N-API entry's runtime pieces verbatim into `src/libfx_core_runtime.zig`. |
@@ -51,7 +51,14 @@ downloads.** A person or CI installs the pinned Zig once:
 
     apps/native/vendor/fx/install-zig.sh
 
-Without that Zig (or on a target other than aarch64-apple-darwin), `build.rs`
+On x64 Windows, run `apps/native/vendor/fx/install-zig.ps1`. It installs to
+`%LOCALAPPDATA%\powermove\zig` by default. Cargo also searches
+`%USERPROFILE%\.cache\powermove\zig` and `$HOME/.cache/powermove/zig`, with
+`PM_ZIG_HOME` checked first on both platforms. The Windows build produces
+`fx_core.lib` and `fake-inference-server.exe`. Windows hosts poll for work.
+
+Without that Zig (or on a target other than `aarch64-apple-darwin` or
+`x86_64-pc-windows-msvc`), `build.rs`
 builds a stub (`cfg(aero_core = "unavailable")`) whose every call returns
 `Unavailable`, with one cargo warning, so the workspace and pm-gate build on a
 machine without Zig. The stub is Rust only (`crates/aero-core/src/sys.rs`):
@@ -64,7 +71,7 @@ ready fd is `cfg(unix)`).
 
 ## Static link
 
-`libfx_core.a` is one object (Zig compiles the whole module as one unit). Its
+On macOS, `libfx_core.a` is one object (Zig compiles the whole module as one unit). Its
 only global definitions are the 25 `fx_*` functions of `fx_core.h`; every
 other symbol is local (the panic guard is naked Zig, not a C file, so it adds
 no symbol). Zig's compiler-rt and UBSan runtime are not bundled
@@ -74,6 +81,9 @@ against Rust's `compiler_builtins` and libSystem at the final link, so no
 symbol can be defined twice. Checked with `nm -gU` (defined globals) and
 `nm -gu` (undefined) on the archive; the link of the crate's tests proves the
 undefined ones resolve.
+
+On Windows, the C ABI uses the MSVC CRT to return a panic to the guarded
+host call. The archive includes that guard as a C object.
 
 ## Closure
 
