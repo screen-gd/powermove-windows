@@ -176,7 +176,7 @@ pub(crate) fn drop_expired() {
 /// the keyboard next, delivered through the same insert path as real input
 /// (the platform's `replace_text_in_range` is not injectable from outside).
 #[cfg(windows)]
-pub(crate) fn push_typed(text: &str) {
+pub fn push_typed(text: &str) {
     TYPED.with(|t| t.borrow_mut().push_str(text));
 }
 

@@ -436,7 +436,7 @@ pub fn open(parent: Retained<NSWindow>, cx: &mut App) {
 }
 
 /// Shows the flow as it stands.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 fn refresh(sheet: &Rc<RefCell<Sheet>>, cx: &mut App) {
     let (view, frame) = {
         let s = sheet.borrow();
@@ -446,9 +446,28 @@ fn refresh(sheet: &Rc<RefCell<Sheet>>, cx: &mut App) {
         view.update(cx, |v, cx| v.set_frame(frame, cx));
     }
 }
+/// Shows the flow as it stands. On Windows an action lands inside the
+/// window update that still leases the view (a field's `Changed` from the
+/// input handler, a button's press), so the frame goes up next tick.
+#[cfg(windows)]
+fn refresh(sheet: &Rc<RefCell<Sheet>>, cx: &mut App) {
+    let (view, frame) = {
+        let s = sheet.borrow();
+        (s.view.clone(), sheet_frame(&s.flow))
+    };
+    if let Some(view) = view {
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(0))
+                .await;
+            let _ = view.update(cx, |v, cx| v.set_frame(frame, cx));
+        })
+        .detach();
+    }
+}
 
 /// Closes the sheet; a Google sign-in still out is let go.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 fn close(sheet: &Rc<RefCell<Sheet>>, cx: &mut App) {
     crate::cloud::cancel_google(cx);
     crate::cloud::cancel_human(cx);
@@ -456,6 +475,24 @@ fn close(sheet: &Rc<RefCell<Sheet>>, cx: &mut App) {
     OPEN.with(|open| *open.borrow_mut() = None);
     if let Some(window) = window {
         let _ = window.update(cx, |_, window, _| window.remove_window());
+    }
+}
+/// Closes the sheet; a Google sign-in still out is let go. Like `refresh`,
+/// the window removal runs after the update that delivered the action.
+#[cfg(windows)]
+fn close(sheet: &Rc<RefCell<Sheet>>, cx: &mut App) {
+    crate::cloud::cancel_google(cx);
+    crate::cloud::cancel_human(cx);
+    let window = sheet.borrow_mut().window.take();
+    OPEN.with(|open| *open.borrow_mut() = None);
+    if let Some(window) = window {
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(0))
+                .await;
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        })
+        .detach();
     }
 }
 

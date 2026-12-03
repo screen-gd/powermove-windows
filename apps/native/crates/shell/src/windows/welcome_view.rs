@@ -1,14 +1,16 @@
 //! Windows counterpart of `welcome_view.rs`: a simplified GPUI welcome —
 //! the same frame, on_action and window helpers, drawn without the AppKit
 //! controls and stage imagery the macOS version layers on.
-use crate::welcome::{Button, Frame};
+use crate::welcome::{Button, Frame, SignInStage};
+use crate::text::{TextEvent, TextField, TextKind};
 use gpui::{
-    InteractiveElement as _,
+    InteractiveElement as _, Subscription,
     AnyElement, App, AppContext as _, Bounds, Context, CursorStyle, Entity, IntoElement, MouseButton,
     MouseDownEvent, ParentElement as _, Render, Styled as _, Window, WindowBounds, WindowHandle,
     WindowKind, WindowOptions, div, point, px, rgb, size,
 };
 use pm_design::Tokens;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -26,6 +28,12 @@ pub struct WelcomeView {
     pub frame: Frame,
     on_action: OnAction,
     extension_slot: Option<ExtensionSlot>,
+    /// The sign-in stage's field, per field name (email/code/handle); its
+    /// edits are the `field:<name>:<text>` and `key:<name>` actions.
+    fields: BTreeMap<&'static str, Entity<TextField>>,
+    subs: Vec<Subscription>,
+    /// The sign-in `revision` last put into its field.
+    revision: u64,
     opened_at: Instant,
 }
 impl WelcomeView {
@@ -36,6 +44,9 @@ impl WelcomeView {
             frame,
             on_action,
             extension_slot: None,
+            fields: BTreeMap::new(),
+            subs: Vec::new(),
+            revision: 0,
             opened_at: Instant::now(),
         }
     }
@@ -59,7 +70,7 @@ impl WelcomeView {
     }
 }
 impl Render for WelcomeView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.tokens;
         let frame = &self.frame;
         let mut column = div()
@@ -81,6 +92,69 @@ impl Render for WelcomeView {
             .child(div().text_sm().child(frame.line.clone()));
         if let Some(error) = &frame.error {
             column = column.child(div().text_sm().text_color(rgb(t.colors.danger)).child(error.clone()));
+        }
+        // The sign-in stage's field: email, the code it was sent, or the
+        // publisher handle to claim.
+        if let Some(sign_in) = &frame.sign_in {
+            let (name, text) = match sign_in.stage {
+                SignInStage::Email => ("email", sign_in.email.clone()),
+                SignInStage::Code => ("code", sign_in.code.clone()),
+                SignInStage::Handle => ("handle", sign_in.handle.clone()),
+                _ => ("", String::new()),
+            };
+            if !name.is_empty() {
+                let tokens = t.clone();
+                let value = text.clone();
+                let on_action = self.on_action.clone();
+                let field = self.fields.entry(name).or_insert_with(|| {
+                    let field = cx.new(|cx| {
+                        let mut f = TextField::new(
+                            TextKind::Form,
+                            name,
+                            &value,
+                            tokens,
+                            window,
+                            cx,
+                        );
+                        if name == "code" {
+                            // Digits only, six of them; the flow sends once
+                            // the sixth lands.
+                            f.set_placeholder("123456");
+                        } else if name == "handle" {
+                            f.set_placeholder("handle");
+                        } else {
+                            f.set_placeholder("you@example.com");
+                        }
+                        // First responder: the Mac sheet opens editing its
+                        // stage's field.
+                        f.begin_editing(cx);
+                        f
+                    });
+                    let id: &'static str = name;
+                    let sub = cx.subscribe(
+                        &field,
+                        move |_, _, event: &TextEvent, cx| match event {
+                            TextEvent::Changed(text) => {
+                                on_action(&format!("field:{id}:{text}"), cx)
+                            }
+                            TextEvent::Committed(_) => on_action("key:Enter", cx),
+                            TextEvent::Cancelled => on_action("key:Escape", cx),
+                            TextEvent::Key("tab") => on_action("key:Tab", cx),
+                            _ => {}
+                        },
+                    );
+                    self.subs.push(sub);
+                    field
+                });
+                if self.revision != sign_in.revision {
+                    let revision = sign_in.revision;
+                    field.update(cx, |f, cx| {
+                        f.set_value_from_host(&text, revision, cx)
+                    });
+                    self.revision = revision;
+                }
+                column = column.child(div().w(px(300.)).child(field.clone()));
+            }
         }
         for button in &frame.buttons {
             column = column.child(self.button(button, t));
