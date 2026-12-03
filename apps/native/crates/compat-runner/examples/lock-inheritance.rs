@@ -1,9 +1,12 @@
 //! Deterministic diagnostic for clean profile reopen while a concurrent fork
 //! still holds an inherited descriptor. Run before V8 initialization.
 //! This returns failure until the kernel explicitly unlocks its stable inode.
+#[cfg(unix)]
 use pm_kernel::locks::FileLock;
+#[cfg(unix)]
 use std::{io, os::fd::RawFd};
 
+#[cfg(unix)]
 fn pipe() -> io::Result<[RawFd; 2]> {
     let mut fds = [-1; 2];
     // SAFETY: two writable descriptor slots, checked before use.
@@ -12,6 +15,7 @@ fn pipe() -> io::Result<[RawFd; 2]> {
     }
     Ok(fds)
 }
+#[cfg(unix)]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let profile = tempfile::tempdir()?;
     let path = profile.path().canonicalize()?.join("synthetic.lock");
@@ -61,6 +65,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 }
+// The diagnostic forks, so it is Unix-only.
+#[cfg(not(unix))]
+fn main() {}
+#[cfg(unix)]
 fn main() {
     if let Err(error) = run() {
         eprintln!("{error}");
