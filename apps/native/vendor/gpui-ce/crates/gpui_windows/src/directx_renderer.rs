@@ -2942,6 +2942,84 @@ mod amd {
     }
 }
 
+/// A Direct3D renderer for GPUI's headless windows. It draws through the same
+/// swapchain path as a window, on a hidden static control, so captures exercise
+/// the real rasterizer without showing anything on screen.
+#[cfg(any(test, feature = "headless-support", feature = "frame-capture"))]
+pub struct DirectXHeadlessRenderer {
+    hwnd: HWND,
+    renderer: DirectXRenderer,
+}
+
+#[cfg(any(test, feature = "headless-support", feature = "frame-capture"))]
+impl DirectXHeadlessRenderer {
+    pub fn new() -> Result<Self> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPED,
+        };
+        use windows::core::w;
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("gpui directx headless renderer"),
+                WS_OVERLAPPED,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let renderer = (|| {
+            let devices = DirectXDevices::new()?;
+            DirectXRenderer::new(hwnd, &devices, true)
+        })();
+        let renderer = match renderer {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                let _ = unsafe { DestroyWindow(hwnd) };
+                return Err(error);
+            }
+        };
+        Ok(Self { hwnd, renderer })
+    }
+}
+
+#[cfg(any(test, feature = "headless-support", feature = "frame-capture"))]
+impl Drop for DirectXHeadlessRenderer {
+    fn drop(&mut self) {
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+#[cfg(any(test, feature = "headless-support", feature = "frame-capture"))]
+impl PlatformHeadlessRenderer for DirectXHeadlessRenderer {
+    fn render_scene_to_image(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> Result<image::RgbaImage> {
+        self.renderer.resize(size)?;
+        self.renderer
+            .render_to_image(scene, WindowBackgroundAppearance::Opaque)
+    }
+
+    fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {
+        self.renderer.resize(size)?;
+        self.renderer.render(scene, WindowBackgroundAppearance::Opaque)
+    }
+
+    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+        self.renderer.sprite_atlas()
+    }
+}
+
 mod dxgi {
     use windows::{
         Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIDevice},

@@ -37,6 +37,8 @@ pub(crate) use vsync::*;
 pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
+#[cfg(any(test, feature = "headless-support", feature = "frame-capture"))]
+pub use directx_renderer::DirectXHeadlessRenderer;
 pub use platform::WindowsPlatform;
 pub use window::d3d11_adapter_luid;
 

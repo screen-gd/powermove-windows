@@ -155,7 +155,7 @@ pm-compat-runner = { path = "../compat-runner", features = ["macos-sandbox"] }
 pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
 
 [target.'cfg(windows)'.dependencies]
-gpui_windows = { package = "gpui_ce_windows", path = "../../vendor/gpui-ce/crates/gpui_windows" }
+gpui_windows = { package = "gpui_ce_windows", path = "../../vendor/gpui-ce/crates/gpui_windows", features = ["headless-support", "frame-capture"] }
 gpui_parley = { package = "gpui_ce_parley", path = "../../vendor/gpui-ce/crates/gpui_ce_parley" }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
