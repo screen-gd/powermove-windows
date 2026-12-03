@@ -13,6 +13,8 @@ pub use transport::*;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(windows)]
+mod dom_win;
+#[cfg(windows)]
 mod win;
 #[cfg(windows)]
 pub use win::*;

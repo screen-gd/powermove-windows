@@ -445,7 +445,7 @@ pub fn menubar(state: Option<&crate::host_model::MenuState>) -> Vec<(&'static st
             })
             .collect()
     };
-    menu::menus()
+    let mut menus: Vec<(&'static str, Vec<MenuEntry>)> = menu::menus()
         .into_iter()
         .map(|(title, items)| {
             let stateful = STATEFUL.contains(&title);
@@ -505,7 +505,60 @@ pub fn menubar(state: Option<&crate::host_model::MenuState>) -> Vec<(&'static st
             if title == "View" {
                 entries.extend(viewer_entries(state));
             }
+            // Extension sections naming this menu append after a separator,
+            // as the Mac tags them into the matching top-level menu.
+            if let Some(extra) = extension_entries(title) {
+                entries.push(MenuEntry::separator());
+                entries.extend(extra);
+            }
             (title, entries)
+        })
+        .collect();
+    // Sections naming no built-in menu become new top-level menus at the
+    // end, as the Mac adds them to `mainMenu`. `&'static` menu titles are
+    // interned: a section name is leaked once per distinct name.
+    for section in crate::win::extension_menu_sections() {
+        if section.items.is_empty()
+            || menus
+                .iter()
+                .any(|(title, _)| title.eq_ignore_ascii_case(&section.menu_name))
+        {
+            continue;
+        }
+        let name: &'static str = Box::leak(section.menu_name.clone().into_boxed_str());
+        menus.push((name, extension_rows(&section.items)));
+    }
+    menus
+}
+
+/// Extension items for the top-level menu `title`, converted to rows (the
+/// Mac's tagged NSMenuItems). `None` when no section names this menu.
+fn extension_entries(title: &str) -> Option<Vec<MenuEntry>> {
+    let items: Vec<MenuEntry> = crate::win::extension_menu_sections()
+        .into_iter()
+        .filter(|s| s.menu_name.eq_ignore_ascii_case(title))
+        .flat_map(|s| extension_rows(&s.items))
+        .collect();
+    (!items.is_empty()).then_some(items)
+}
+
+/// `ExtensionMenuItem`s as menu rows, recursing into submenus; a separator
+/// spec is an empty entry, as `menu_rows` reads separators.
+fn extension_rows(items: &[crate::host_model::ExtensionMenuItem]) -> Vec<MenuEntry> {
+    items
+        .iter()
+        .map(|item| {
+            if item.separator {
+                return MenuEntry::separator();
+            }
+            let mut e = MenuEntry::item(&item.label, item.command.as_deref().unwrap_or(""));
+            e.enabled = !item.disabled;
+            e.checked = item.checked;
+            e.shortcut = item.key.clone();
+            if !item.submenu.is_empty() {
+                e.children = extension_rows(&item.submenu);
+            }
+            e
         })
         .collect()
 }

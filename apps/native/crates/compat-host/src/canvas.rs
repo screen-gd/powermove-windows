@@ -1,9 +1,9 @@
 //! Native bitmap resources travel separately from the DOM mutation protocol.
 //! The worker freezes/encodes pixels; AppKit only admits cached bytes and queues IDs.
 use crate::Generation;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 use crate::{Error, MAX_PENDING_BYTES, Result};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -25,13 +25,13 @@ pub struct CanvasFrame {
 /// Per-host generation; resource IDs never repeat, including after consumption.
 /// Failed queue admission rolls back the insertion, never evicts an older frame.
 #[derive(Default)]
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) struct CanvasResources {
     next: u64,
     bytes: usize,
     entries: BTreeMap<u64, (Arc<[u8]>, Arc<str>)>,
 }
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 impl CanvasResources {
     #[cfg(target_os = "macos")]
     pub fn is_empty(&self) -> bool {

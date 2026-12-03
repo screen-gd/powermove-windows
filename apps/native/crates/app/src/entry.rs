@@ -203,6 +203,60 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
             }
             continue;
         }
+        // `review/ext` injects synthetic extension chrome — one toolbar item
+        // per zone, a hidden mod on the panels button, add-menu rows — so
+        // the band can be checked without an installed extension.
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/ext" {
+            use pm_shell::host_model::{
+                ExtensionAddMenuItem, ExtensionToolbarItem, ExtensionToolbarMod,
+            };
+            let mk = |id: &str, label: &str, zone: &str| ExtensionToolbarItem {
+                id: id.into(),
+                label: label.into(),
+                icon: None,
+                tooltip: format!("{label} item"),
+                active: false,
+                badge: None,
+                command: "undo".into(),
+                zone: zone.into(),
+                order: 0,
+                variant: String::new(),
+                disabled: false,
+                menu: vec![],
+            };
+            for window in cx.windows() {
+                window
+                    .update(cx, |_, window, _| {
+                        if let Some(host) = pm_shell::host_for_window(window) {
+                            let mut h = host.borrow_mut();
+                            h.set_extension_toolbar(&[
+                                mk("lead", "Lead", "extToolbarLeading"),
+                                mk("cent", "Center", "extToolbarCenter"),
+                                mk("aft", "After", "extToolbar"),
+                                mk("trail", "Trail", "extToolbarTrailing"),
+                            ]);
+                            h.set_extension_toolbar_mods(&[ExtensionToolbarMod {
+                                target: "panelLibrary".into(),
+                                hidden: Some(true),
+                                ..Default::default()
+                            }]);
+                            h.set_extension_add_items(&[ExtensionAddMenuItem {
+                                id: "ext-shape".into(),
+                                label: "Ext Shape".into(),
+                                icon: None,
+                                section: Some("My Extension".into()),
+                                tooltip: None,
+                                command: "undo".into(),
+                            }]);
+                            window.refresh();
+                        }
+                    })
+                    .ok();
+            }
+            eprintln!("review: ext injected");
+            continue;
+        }
         #[cfg(all(debug_assertions, windows))]
         if raw == "powermove://review/fonts" {
             let families = crate::colour_panel::font_families();

@@ -1305,9 +1305,20 @@ pub fn set_viewer_menu(entries: Vec<crate::host_model::MenuEntry>) {
 pub(crate) fn viewer_menu_entries() -> Vec<crate::host_model::MenuEntry> {
     VIEWER_MENU.with(|m| m.borrow().clone())
 }
-/// The contributed extension menu sections; pending.
-pub fn set_extension_menus(_sections: &[crate::host_model::ExtensionMenuSection]) {
-    host::pending("extension menus");
+thread_local! {
+    /// The contributed extension menu sections (`set_extension_menus`), read
+    /// when a menubar popup builds its rows as the Mac tags its NSMenuItems.
+    static EXT_MENUS: std::cell::RefCell<Vec<crate::host_model::ExtensionMenuSection>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+/// Register the extension-contributed menu sections (the Mac's
+/// `set_extension_menus` re-syncing `mainMenu`).
+pub fn set_extension_menus(sections: &[crate::host_model::ExtensionMenuSection]) {
+    EXT_MENUS.with(|m| *m.borrow_mut() = sections.to_vec());
+}
+/// The contributed sections; the popup merges them when it builds.
+pub(crate) fn extension_menu_sections() -> Vec<crate::host_model::ExtensionMenuSection> {
+    EXT_MENUS.with(|m| m.borrow().clone())
 }
 thread_local! {
     /// `set_quit_hook`'s callback (the quit coordinator's `chosen`), answered
