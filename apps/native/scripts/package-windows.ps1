@@ -14,8 +14,8 @@ Steps:
   2. Stages dist\windows\Powermove\: Powermove.exe and the helpers; FFmpeg's
      ffmpeg/ffprobe, DLLs and MSYS2 runtime DLLs (engine/third_party/ffmpeg/
      build-windows.sh); DXC's dxcompiler.dll and dxil.dll (engine/third_party/
-     dxc/fetch-windows.ps1); the notification sound; transcribe\ when
-     PM_TRANSCRIBE_RUNTIME names a runtime; licenses\ and NOTICE.txt.
+     dxc/fetch-windows.ps1); the notification sound; transcribe\ from
+     PM_TRANSCRIBE_RUNTIME or the engine cache; licenses\ and NOTICE.txt.
   3. Embeds packaging/windows/powermove.rc (icons, version, manifest) into
      Powermove.exe, until the app's build.rs does it at link time.
   4. Checks every staged exe and DLL loads only staged DLLs or Windows' own.
@@ -24,8 +24,9 @@ Steps:
 
 Inputs (environment): CARGO_TARGET_DIR (default apps/native/target),
 PM_FFMPEG_DIR and PM_ENGINE_CACHE (engine/env.ps1 defaults), PM_RELEASE_VERSION
-(default: the workspace version), PM_TRANSCRIBE_RUNTIME (optional), PM_ISCC
-(ISCC.exe, else found from the Inno Setup install).
+(default: the workspace version), PM_TRANSCRIBE_RUNTIME (optional; default:
+PM_ENGINE_CACHE\transcribe when present), PM_ISCC (ISCC.exe, else found from
+the Inno Setup install).
 
 Signing hook: set PM_WINDOWS_SIGN to a command line with $f where the file
 path goes, for example
@@ -38,7 +39,7 @@ Nothing here tags, uploads or publishes.
 param(
     [string]$Version = $env:PM_RELEASE_VERSION,
     [ValidateSet('dist', 'release')][string]$Profile = 'dist',
-    [string]$Features = '',
+    [string]$Features = 'telemetry,pm-agents/require-core',
     [switch]$SkipBuild,
     [switch]$NoInstaller
 )
@@ -72,10 +73,8 @@ if (-not $SkipBuild) {
         New-Item -ItemType Junction -Path $gnRoot -Target $v8.FullName | Out-Null
     }
     if (-not $env:PM_BUILD_COMMIT) { $env:PM_BUILD_COMMIT = (git -C $root rev-parse --short=10 HEAD) }
-    # release.sh builds the app with telemetry,pm-agents/require-core. The Aero
-    # core is built for macOS only (require-core would fail), and pm-telemetry's
-    # live system probes are macOS-only so far: -Features telemetry turns it on
-    # once they build on Windows.
+    # Match release.sh: shipped Windows builds carry telemetry and fail rather
+    # than ship a stub Aero core. Callers can override either with -Features.
     $app = @('-p', 'pm-native-app', '--bin', 'powermove-native')
     if ($Features) { $app += '--features', $Features }
     $builds = @(
@@ -131,12 +130,17 @@ foreach ($dll in 'dxcompiler.dll', 'dxil.dll') {
 # are in NOTICE.txt here.
 Copy-Item "$native\bundle\little-victory-deep.wav" $stage
 Copy-Item "$windows\powermove.ico", "$windows\document.ico" $stage
-if ($env:PM_TRANSCRIBE_RUNTIME -and (Test-Path "$env:PM_TRANSCRIBE_RUNTIME\contract.json")) {
+$transcribe = if ($env:PM_TRANSCRIBE_RUNTIME) { $env:PM_TRANSCRIBE_RUNTIME } else { Join-Path $cache 'transcribe' }
+if (Test-Path "$transcribe\contract.json") {
     New-Item -ItemType Directory "$stage\transcribe" | Out-Null
-    Copy-Item "$env:PM_TRANSCRIBE_RUNTIME\contract.json" "$stage\transcribe"
-    Get-ChildItem "$env:PM_TRANSCRIBE_RUNTIME\*.dll" | Copy-Item -Destination "$stage\transcribe"
+    Copy-Item "$transcribe\contract.json" "$stage\transcribe"
+    $transcribeDlls = Get-ChildItem "$transcribe\*.dll"
+    if (-not ($transcribeDlls | Where-Object { $_.Name -ieq 'transcribe.dll' })) {
+        Fail "$transcribe has contract.json but no transcribe.dll; run apps/native/scripts/fetch-transcribe-windows.ps1"
+    }
+    $transcribeDlls | Copy-Item -Destination "$stage\transcribe"
 } else {
-    Write-Warning 'PM_TRANSCRIBE_RUNTIME is unset; Generate Captions will say its runtime is missing.'
+    Write-Warning "no transcribe runtime at $transcribe; Generate Captions will say its runtime is missing."
 }
 
 # Licenses: the app's AGPL, FFmpeg and the libraries built into it (with the
