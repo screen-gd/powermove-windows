@@ -359,6 +359,7 @@ mod tests {
     use super::{Cloud, CloudFiles, Fixture, prompt, target_flags};
     use std::path::PathBuf;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_symlinked_original_is_judged_by_the_file_it_points_to() {
         // No test can make a real placeholder (only a File Provider sets

@@ -909,6 +909,7 @@ mod tests {
         write(&root.join("Media Store/Index/y.json"), b"{broken");
         assert!(leftover_media(root).is_empty());
     }
+    #[cfg(unix)]
     #[test]
     fn removing_a_part_takes_only_that_part_and_never_follows_links() {
         let t = tempfile::tempdir().unwrap();

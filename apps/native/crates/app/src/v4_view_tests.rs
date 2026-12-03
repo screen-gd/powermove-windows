@@ -3534,6 +3534,7 @@ fn conversation_page(rig: &Rig, rows: usize, tick: usize) -> Publication {
 
 /// Use the first frame drawn by each publication, before another layout can
 /// restore a row that was left out. The optional captures are those same frames.
+#[cfg(target_os = "macos")]
 #[test]
 fn streaming_conversation_never_paints_empty() {
     use gpui::HeadlessAppContext;

@@ -428,6 +428,7 @@ fn a_denied_keychain_offers_a_fresh_click_and_carrying_on_without() {
     assert!(flow.model.keychain_error.is_none());
     assert!(!flow.frame().line.contains("wasn’t found"));
 }
+#[cfg(unix)]
 #[test]
 fn a_running_original_app_waits_and_the_copy_starts_when_it_quits() {
     let (_temp, home) = home();
@@ -457,6 +458,7 @@ fn a_running_original_app_waits_and_the_copy_starts_when_it_quits() {
         vec![Effect::Run(Run::Ordinary)]
     );
 }
+#[cfg(unix)]
 #[test]
 fn an_owner_on_another_mac_asks_for_a_check() {
     let (_temp, home) = home();
@@ -652,6 +654,7 @@ fn asked_for_recent_work_runs_on_screen_then_opens_the_library() {
     assert_ne!(again.start(), vec![Effect::BringIn]);
     assert!(!again.visible());
 }
+#[cfg(unix)]
 #[test]
 fn a_failed_bring_in_is_recorded_and_no_launch_tries_it_again() {
     use std::os::unix::fs::PermissionsExt;
@@ -1244,6 +1247,7 @@ fn synthetic_runs_can_disable_original_discovery() {
 
 /// Headless pictures of the later-launch screens, for review. Run on demand:
 /// `PM_WELCOME_CAPTURE=<dir> cargo test -p pm-native-app capture_recent_work_frames -- --ignored`
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "writes PNGs; set PM_WELCOME_CAPTURE"]
 fn capture_recent_work_frames() {
@@ -1678,6 +1682,7 @@ fn aeros_connect_on_the_agent_step_is_the_powermove_account_sign_in() {
 /// in the welcome window at its default size, above the pinned actions,
 /// with nothing scrolled out of sight (w127: it was cut off under the
 /// price). `PM_STAGE_SHOTS=<folder>` keeps the picture.
+#[cfg(target_os = "macos")]
 #[test]
 fn the_agent_step_shows_the_whole_plan_card_in_the_welcome_window() {
     use gpui::{AppContext, HeadlessAppContext, px, size};
@@ -1991,6 +1996,7 @@ fn without_a_star_click_no_star_is_recorded() {
 /// The last step by keyboard: Tab walks the two tiles and back to the step,
 /// Shift-Tab the other way, Space presses the one that has the keys, and
 /// Return is Open Powermove's wherever the keys are.
+#[cfg(target_os = "macos")]
 #[test]
 fn the_invitations_take_tab_and_space_and_return_stays_open_powermove() {
     use gpui::{AppContext, HeadlessAppContext, KeyDownEvent, Keystroke, PlatformInput, px, size};

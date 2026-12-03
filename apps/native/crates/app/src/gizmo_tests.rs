@@ -9,7 +9,10 @@ use gpui::{
     App, AppContext, Bounds, CursorStyle, Entity, Modifiers, MouseButton, MouseDownEvent,
     MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px,
 };
+#[cfg(target_os = "macos")]
 use gpui_macos::native_text::TextEvent;
+#[cfg(windows)]
+use crate::gpui_macos_win::native_text::TextEvent;
 use pm_engine_service::OverlayLine;
 use pm_kernel::{Call, Caller, HistoryCall, Request, SelectionCall};
 use std::{

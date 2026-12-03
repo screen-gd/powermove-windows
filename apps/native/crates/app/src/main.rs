@@ -12,7 +12,7 @@
 
 mod action_toast;
 mod access;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[path = "../../../vendor/gpui-ce/crates/gpui_macos/src/native_text_selection.rs"]
 mod native_text_selection;
 mod after_open;
@@ -144,7 +144,7 @@ mod notifications;
 mod panel_bridge;
 #[cfg(all(test, target_os = "macos"))]
 mod panel_capture_tests;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod project_capture_tests;
 mod project_extensions;
 mod panel_library;
@@ -240,7 +240,7 @@ mod v4_quote;
 mod v4_view;
 #[cfg(test)]
 mod v4_view_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod ui_latency_bench;
 mod gesture_publish;
 #[cfg(target_os = "macos")]
@@ -443,10 +443,13 @@ mod profile_guard_tests {
                 "{p:?}"
             );
         }
-        let link = home.path().join("lane-link");
-        std::os::unix::fs::symlink(&native, &link).unwrap();
-        let a = vec![OsString::from("--profile"), link.into_os_string()];
-        assert!(super::profile_refusal(&a, None, None, None, h, true).is_some());
+        #[cfg(unix)]
+        {
+            let link = home.path().join("lane-link");
+            std::os::unix::fs::symlink(&native, &link).unwrap();
+            let a = vec![OsString::from("--profile"), link.into_os_string()];
+            assert!(super::profile_refusal(&a, None, None, None, h, true).is_some());
+        }
     }
 }
 

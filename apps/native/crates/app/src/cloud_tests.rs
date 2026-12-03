@@ -474,6 +474,7 @@ fn publish_uploads_the_files_it_checked_not_ones_added_while_the_sheet_was_open(
     assert!(uploaded(&s, b"export default function () {}"));
 }
 
+#[cfg(unix)]
 #[test]
 fn publish_refuses_a_linked_folder_and_never_follows_a_swapped_one() {
     let (mut s, profile) = maker();

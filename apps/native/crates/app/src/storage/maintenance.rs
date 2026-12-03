@@ -499,6 +499,7 @@ mod tests {
         assert!(custom.is_file(), "unrecognized user file must be kept");
     }
 
+    #[cfg(unix)]
     #[test]
     fn profile_hygiene_worker_protects_provider_state_and_linked_paths() {
         let dir = tempfile::tempdir().unwrap();

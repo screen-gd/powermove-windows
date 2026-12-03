@@ -493,6 +493,7 @@ mod tests {
         assert!(catalog.export_paths(true).paths.contains_key("a"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn reopening_reuses_one_object_per_content_instead_of_copying_the_project() {
         let directory = tempfile::tempdir().unwrap();
@@ -580,6 +581,7 @@ mod tests {
         assert!(!online(&media), "a moved folder is offline");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_retained_original_is_linked_not_copied() {
         let directory = tempfile::tempdir().unwrap();

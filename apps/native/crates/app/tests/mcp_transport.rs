@@ -167,8 +167,14 @@ fn app_headless_clean_reopen_handles_stale_connection_and_torn_lock() {
     assert!(first.child.wait().unwrap().success());
     // A descriptor from a killed/older app must not force the next launch to proxy.
     let descriptor = profile.join("mcp/connection.json");
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&descriptor).unwrap();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&descriptor).unwrap();
     write!(file, "{}", json!({"version":1,"instanceId":"synthetic-stale","pid":i32::MAX,"port":1,"token":"0".repeat(64)})).unwrap();
     drop(file);
     let mut second = Client::new(&profile, None);
