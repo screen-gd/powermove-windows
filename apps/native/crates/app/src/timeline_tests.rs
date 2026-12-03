@@ -333,6 +333,19 @@ impl Stage {
             self.view.update(&mut self.vcx, |v, cx| v.publish(p, cx));
         }
         self.vcx.run_until_parked();
+        // A rebuilt scene waits for the outline it asked the realm for; a slow
+        // realm answers after the publication above. Let that answer land so
+        // the surface shows the model its last job made.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !self.surface.read_with(&self.vcx, |s, _| s.outline_settled())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+            for p in self.rig.runtime.take_publications() {
+                self.view.update(&mut self.vcx, |v, cx| v.publish(p, cx));
+            }
+            self.vcx.run_until_parked();
+        }
         let errors = self.rig.runtime.take_errors();
         assert!(errors.is_empty(), "{errors:?}");
         self.surface.update(&mut self.vcx, |_, cx| cx.notify());
