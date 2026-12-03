@@ -153,6 +153,27 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
             .detach();
             continue;
         }
+        // `review/type/<text>` queues text for whichever field has the
+        // keyboard, through the same insert path as real input.
+        #[cfg(all(debug_assertions, windows))]
+        if let Some(text) = raw.strip_prefix("powermove://review/type/") {
+            pm_shell::typing::push_typed(text);
+            eprintln!("review: typed queued");
+            continue;
+        }
+        // `review/quicklook/<path>` previews that file, to check the guest
+        // card and its Space/Escape close without a panel selection.
+        #[cfg(all(debug_assertions, windows))]
+        if let Some(path) = raw.strip_prefix("powermove://review/quicklook/") {
+            let path = std::path::PathBuf::from(path);
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Preview".into());
+            crate::quick_look::show_at(vec![(path, name)], 0);
+            eprintln!("review: quicklook shown");
+            continue;
+        }
         // `review/toast` shows a system notification directly, to check
         // whether toasts deliver unpackaged (AUMID set by `install`).
         #[cfg(all(debug_assertions, windows))]
@@ -164,6 +185,22 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
                 actions: vec![],
             });
             eprintln!("review: toast shown");
+            continue;
+        }
+        // `review/visual` opens the WebView2 reply viewer with a test
+        // document, to check the window and its lockdown without an agent.
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/visual" {
+            let document = concat!(
+                "<!doctype html><body style='margin:0;background:#1e2430;",
+                "display:grid;place-items:center;height:100vh'>",
+                "<div style='width:120px;height:80px;border-radius:12px;",
+                "background:#4f8cff'></div></body>"
+            );
+            match pm_compat_host::visual_win::show(None, "review", "Review visual", document, 320.) {
+                Ok(()) => eprintln!("review: visual shown"),
+                Err(message) => eprintln!("review: visual failed: {message}"),
+            }
             continue;
         }
         #[cfg(all(debug_assertions, windows))]
@@ -721,7 +758,15 @@ fn review_steps(points: &[Point<Pixels>], paths: Option<Vec<PathBuf>>) -> Vec<Pl
 /// frame, so each event meets the hitboxes the last frame drew.
 #[cfg(debug_assertions)]
 fn review_key(key: &str, cx: &mut App) {
-    let Some(&(_, handle)) = cx.default_global::<Entries>().editors.first() else {
+    // The window holding the keyboard (a sign-in or What's New card takes
+    // it from the editor); else the first editor.
+    let target = cx.windows().into_iter().find(|handle| {
+        handle
+            .update(cx, |_, window, _| window.is_window_active())
+            .unwrap_or(false)
+    });
+    let fallback = || cx.default_global::<Entries>().editors.first().map(|e| e.1);
+    let Some(handle) = target.or_else(fallback) else {
         return;
     };
     let Ok(keystroke) = gpui::Keystroke::parse(key) else {

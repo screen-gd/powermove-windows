@@ -689,7 +689,16 @@ impl TextField {
                         window.blur(cx);
                     }
                 }
-                done(self, cx);
+                // A sheet's Return reaches its default button through the
+                // window's `sheet::key`, so the field only ends editing and
+                // lets the key continue (as AppKit's field editor does).
+                if crate::any_host()
+                    .is_some_and(|h| h.borrow().sheet.borrow().is_some())
+                {
+                    cx.notify();
+                } else {
+                    done(self, cx);
+                }
             }
             "tab" | "backtab" => match self.kind {
                 _ if self.tab_inserts => {
@@ -1020,11 +1029,27 @@ impl Render for TextField {
             }
         }
         // A `type:` review action's text goes to the field with the keyboard.
-        if self.editing && focused {
-            for ch in crate::typing::take_typed().chars() {
-                self.model.insert(&ch.to_string());
-                self.changed(cx);
-            }
+        // Inserted after this render: firing `Changed` here would re-enter a
+        // view that is mid-render (`field:` actions update their host).
+        let canvas_late = cx.entity();
+        let typed = if self.editing && focused {
+            crate::typing::take_typed()
+        } else {
+            String::new()
+        };
+        if !typed.is_empty() {
+            // Spawned, not deferred: `defer` still runs inside the window
+            // update that holds this view's lease, and `Changed` actions
+            // update their host view.
+            cx.spawn(async move |_, cx| {
+                let _ = canvas_late.update(cx, |f, cx| {
+                    for ch in typed.chars() {
+                        f.model.insert(&ch.to_string());
+                    }
+                    f.changed(cx);
+                });
+            })
+            .detach();
         }
         // Focus left while editing: the edit commits, as AppKit's endEditing.
         if self.editing && self.had_keyboard && !focused {

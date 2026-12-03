@@ -312,10 +312,15 @@ impl crate::win::host::Host {
         self.repaint();
     }
     /// The overlay is host state, not an entity: paint it without waiting
-    /// for a `cx.notify` nobody sends.
+    /// for a `cx.notify` nobody sends. A bare `InvalidateRect` only presents;
+    /// the platform's own force-render message rebuilds the element tree too
+    /// (gpui_windows' `WM_GPUI_FORCE_UPDATE_WINDOW`, WM_USER+5).
     pub(crate) fn repaint(&self) {
-        use windows::Win32::Graphics::Gdi::InvalidateRect;
-        unsafe { let _ = InvalidateRect(Some(self.window.0), None, false); }
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_USER};
+        unsafe {
+            let _ = PostMessageW(Some(self.window.0), WM_USER + 5, WPARAM(0), LPARAM(0));
+        }
     }
     /// A sheet is attached to this window.
     pub fn sheet_attached(&self) -> bool {

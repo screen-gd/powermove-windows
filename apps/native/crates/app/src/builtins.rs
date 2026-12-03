@@ -4027,8 +4027,19 @@ impl Controller {
                     }
                     #[cfg(windows)]
                     {
-                        let _ = (&parent, &document);
-                        pm_shell::pending("agent visual");
+                        // The reply's viewer window, owned by the editor's;
+                        // the WebView2 runtime missing is the same kind of
+                        // agent failure as an unopenable address.
+                        if let Err(message) = pm_compat_host::visual_win::show(
+                            Some(parent.0),
+                            input["id"].as_str().unwrap_or_default(),
+                            input["title"].as_str().unwrap_or("Visualization"),
+                            &document,
+                            input["height"].as_f64().unwrap_or(360.),
+                        ) {
+                            self.errors.borrow_mut().tell("Agent", &message);
+                            cx.notify();
+                        }
                     }
                     Ok(Value::Null)
                 }

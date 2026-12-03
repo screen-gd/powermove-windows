@@ -228,8 +228,11 @@ mod updates;
 #[cfg(windows)]
 #[path = "updates_win.rs"]
 mod updates;
+mod whats_new;
 #[cfg(target_os = "macos")]
 mod whats_new_sheet;
+#[cfg(windows)]
+mod whats_new_win;
 mod v4_compile;
 mod v4_control;
 #[cfg(target_os = "macos")]
