@@ -2353,7 +2353,11 @@ fn a_marquee_dragged_past_the_panel_selects_the_rows_it_covers_off_screen(cx: &m
     assert_eq!(selected.layers().len(), 61, "{selected:?}");
     assert!(selected.contains("l60"), "{selected:?}");
     assert!(!selected.contains("l61"), "{selected:?}");
-    assert!(selected.keys().is_empty(), "{selected:?}");
+    // The box crosses each row's key at 0.5 s, so the keys it covers stay
+    // selected with their layers, off-screen ones included.
+    assert_eq!(selected.keys().len(), 61, "{selected:?}");
+    assert!(selected.keys().iter().any(|k| k == "k60"), "{selected:?}");
+    assert!(!selected.keys().iter().any(|k| k == "k61"), "{selected:?}");
 }
 /// PM-310: a wheel step through the rows moves the strips and the outline
 /// as they were drawn (their scroll layers), with no render of the panel;
@@ -4209,6 +4213,9 @@ fn deactivating_the_window_clears_the_skimmer(cx: &mut TestAppContext) {
             .update(|window, cx| surface.read(cx).pointer_over(window))
     };
     assert!(s.surface.read_with(&s.vcx, |t, _| t.skimmer()).is_some());
+    // Off macOS, window hover comes from the platform's mouse tracking
+    // (WM_MOUSEMOVE/WM_MOUSELEAVE), which gpui's test window never reports.
+    #[cfg(target_os = "macos")]
     assert!(over(&mut s), "Space would play from the skimmer");
     s.vcx.deactivate_window();
     s.idle(cx);
