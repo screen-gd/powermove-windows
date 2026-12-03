@@ -150,14 +150,23 @@ fn release_source(profile: &Path) -> Result<Vec<Release>, CheckError> {
 /// Releases newer than `current`, newest first, using maintenance's version,
 /// draft and prerelease rules. The artificial upper bound leaves inclusion of
 /// prereleases to the same rule What's New uses: beta builds see them, stable
-/// builds do not.
+/// builds do not. A beta build does not re-offer the stable release of the
+/// version it is already testing.
 fn newer_releases(releases: &[Release], current: &str) -> Vec<Release> {
     let ceiling = if current.trim_start_matches('v').contains("-beta.") {
         "9999.9999.9999-beta.999999"
     } else {
         "9999.9999.9999"
     };
-    releases_between(releases, current, ceiling).unwrap_or_default()
+    let current_base = current.trim_start_matches('v').split('-').next();
+    releases_between(releases, current, ceiling)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|release| {
+            release.prerelease
+                || Some(release.version.trim_start_matches('v')) != current_base
+        })
+        .collect()
 }
 /// The Windows installer download when the release carries one, else its page.
 fn installer_url(release: &Release) -> String {
@@ -467,6 +476,7 @@ impl ReleaseHost for Prefetched {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::core::prelude::v1::test;
     use serde_json::json;
     fn release(version: &str, prerelease: bool) -> Release {
         Release {
