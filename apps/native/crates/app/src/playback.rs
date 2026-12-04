@@ -880,12 +880,55 @@ mod extension_notice_tests {
     }
 }
 
-/// See the macOS variant. No NSFont measure exists yet, so the slot follows
-/// the digit width a tabular timecode needs (12 glyphs at 0.62 em).
+/// See the macOS variant. DirectWrite measures the sample in the family
+/// GPUI uses for `.SystemUIFont` on Windows, at the timeline's weight and
+/// with the same tabular figures, so the slot follows the painted readout.
 #[cfg(windows)]
 pub fn timecode_slot(t: &pm_design::Tokens) -> Slot {
+    use windows::Win32::Graphics::DirectWrite::*;
+    use windows::core::w;
+
+    let width = unsafe {
+        (|| -> Option<f32> {
+            let factory = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+            let format = factory
+                .CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT(t.typography.medium_weight as i32),
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    t.typography.timecode,
+                    w!("en-us"),
+                )
+                .ok()?;
+            let sample: Vec<u16> = "00:00:00:00".encode_utf16().collect();
+            let layout = factory
+                .CreateTextLayout(&sample, &format, f32::MAX, f32::MAX)
+                .ok()?;
+            let typography = factory.CreateTypography().ok()?;
+            typography
+                .AddFontFeature(DWRITE_FONT_FEATURE {
+                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                    parameter: 1,
+                })
+                .ok()?;
+            layout
+                .SetTypography(
+                    &typography,
+                    DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: sample.len() as u32,
+                    },
+                )
+                .ok()?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics).ok()?;
+            Some(metrics.width)
+        })()
+    };
     Slot {
-        w: (t.typography.timecode * 0.62 * 12.).ceil() + t.metrics.border,
+        w: width.unwrap_or(t.typography.timecode * 0.62 * 12.).ceil() + t.metrics.border,
         h: (t.typography.timecode * t.typography.dense_leading).ceil(),
     }
 }
