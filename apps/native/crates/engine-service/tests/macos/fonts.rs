@@ -48,7 +48,7 @@ fn main() {
 /// One line of text in a family this Mac lacks, so it falls back.
 fn snapshot() -> Snapshot {
     let mut project: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/shapes.json")).unwrap();
+        serde_json::from_str(include_str!("../fixtures/shapes.json")).unwrap();
     project["layers"] = serde_json::json!([{
         "id":"title","type":"text","name":"Title","from":0,"dur":3,"on":true,
         "d":{"text":"ABBA","font":FAMILY,"size":120,"color":"#FFFFFF"},

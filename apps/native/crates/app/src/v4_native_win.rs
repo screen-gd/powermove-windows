@@ -1,5 +1,6 @@
 //! Windows: native `NSMenu`s and VoiceOver announcements are macOS-only.
-//! The portable option plumbing is verbatim; presentation logs `pending`.
+//! Menus present on the GPUI pop-up surface; announcements use the host's
+//! UIA status node.
 use crate::platform::Native;
 use gpui::{App, Window};
 use serde_json::Value;

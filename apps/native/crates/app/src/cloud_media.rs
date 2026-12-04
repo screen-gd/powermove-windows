@@ -238,23 +238,29 @@ impl Controller {
             ],
         );
         #[cfg(target_os = "macos")]
-        let answer = {
-            let checkbox: std::rc::Rc<
-                std::cell::RefCell<Option<objc2::rc::Retained<objc2_app_kit::NSButton>>>,
-            > = Default::default();
-            *CHECKBOX.lock().unwrap() = Some(checkbox);
-            alert.sheet_with(&self.host.borrow().window.clone(), move |a| {
-                a.setShowsSuppressionButton(true);
-                if let Some(b) = a.suppressionButton() {
-                    b.setTitle(&objc2_foundation::NSString::from_str(PREFERENCE));
-                    *CHECKBOX.lock().unwrap().as_ref().unwrap().borrow_mut() = Some(b);
-                }
-            })
-        };
+        let checkbox: std::rc::Rc<
+            std::cell::RefCell<Option<objc2::rc::Retained<objc2_app_kit::NSButton>>>,
+        > = Default::default();
+        #[cfg(target_os = "macos")]
+        let keep = checkbox.clone();
+        #[cfg(target_os = "macos")]
+        let answer = alert.sheet_with(&self.host.borrow().window.clone(), move |a| {
+            a.setShowsSuppressionButton(true);
+            if let Some(b) = a.suppressionButton() {
+                b.setTitle(&objc2_foundation::NSString::from_str(PREFERENCE));
+                *keep.borrow_mut() = Some(b);
+            }
+        });
         #[cfg(windows)]
         let answer = alert.sheet(&self.host.borrow().window.clone());
         cx.spawn(async move |this, cx| {
             let download = answer.recv().await == Ok(Some(true));
+            #[cfg(target_os = "macos")]
+            let always = checkbox
+                .borrow()
+                .as_ref()
+                .is_some_and(|b| b.state() == objc2_app_kit::NSControlStateValueOn);
+            #[cfg(windows)]
             let always = checkbox_flag();
             let _ = this.update(cx, |v, cx| {
                 // Checking the box opts into later openings even when this
@@ -418,25 +424,8 @@ mod tests {
     }
 }
 
-/// The "open later too" checkbox's state (the alert's suppression button).
-#[cfg(target_os = "macos")]
-fn checkbox_flag() -> bool {
-    CHECKBOX
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|c| {
-            c.borrow()
-                .as_ref()
-                .is_some_and(|b| b.state() == objc2_app_kit::NSControlStateValueOn)
-        })
-}
+/// Windows alerts do not expose a suppression checkbox yet.
 #[cfg(windows)]
 fn checkbox_flag() -> bool {
     false
 }
-/// The checkbox alert.sheet_with hands back (Windows never sets it).
-#[cfg(target_os = "macos")]
-static CHECKBOX: std::sync::Mutex<
-    Option<std::rc::Rc<std::cell::RefCell<Option<objc2::rc::Retained<objc2_app_kit::NSButton>>>>>,
-> = std::sync::Mutex::new(None);

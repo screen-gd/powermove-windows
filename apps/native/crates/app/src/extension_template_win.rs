@@ -1,5 +1,5 @@
-//! Windows: the "New Extension" starter is fully portable; only its native
-//! sheet (`native_sheet`, `open`) is pending — creation itself is real.
+//! Windows: the "New Extension" starter is portable. Its sheet is the
+//! platform's GPUI overlay; creation writes the starter and rescans extensions.
 use crate::dialogs::{DialogId, Field, NativePiece, Surface, WindowId};
 use crate::platform::Native;
 use crate::sheets::{OpenSheet, SheetParts};

@@ -1,6 +1,7 @@
 //! Main-thread services for windowless MCP extension realms. The production
 //! applier lays out hidden measurement elements; no editor or window is shown.
 
+use objc2::MainThreadMarker;
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop};
 use pm_compat_host::{
     DomPanelHost, HostEvent, MacDomHost, PanelSlot, PanelSpec, Rect, StoreDataStores, SyncHandler,

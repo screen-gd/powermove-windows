@@ -3,10 +3,14 @@
 // window contents are written to that PNG after a few painted frames and the
 // app quits — the same PrintWindow approach as gpui_windows' pm_window
 // example.
+#[cfg(windows)]
 use std::time::Duration;
 
+#[cfg(windows)]
 use gpui::{App, Application};
+#[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::HWND,
     Graphics::Gdi::{
@@ -19,8 +23,10 @@ use windows::Win32::{
 
 /// PW_RENDERFULLCONTENT: reach DirectComposition-hosted content. The flag is
 /// not yet exposed as a named constant in windows-rs 0.62.
+#[cfg(windows)]
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(0x2);
 
+#[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     let capture_path = std::env::args()
         .nth(1)
@@ -73,8 +79,12 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn main() {}
+
 /// Copies the window's painted pixels into `path` using PrintWindow with
 /// PW_RENDERFULLCONTENT, which reaches DirectComposition-hosted content.
+#[cfg(windows)]
 fn capture_window(hwnd: HWND, path: &std::path::Path) -> anyhow::Result<()> {
     use anyhow::Context as _;
     unsafe {

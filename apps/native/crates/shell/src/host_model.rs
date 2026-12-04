@@ -552,7 +552,7 @@ impl Spec {
         };
         harness(self).is_some() && harness(self) == harness(next)
     }
-    fn of(&self, part: Part) -> impl Iterator<Item = (usize, &Row)> {
+    pub(crate) fn of(&self, part: Part) -> impl Iterator<Item = (usize, &Row)> {
         self.rows
             .iter()
             .enumerate()

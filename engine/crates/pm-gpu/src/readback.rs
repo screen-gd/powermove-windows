@@ -900,6 +900,7 @@ mod tests {
     // costs at 1920x1080 in the viewer's format (RGBA16F, ~16.6 MB/frame).
     // Not a regression test -- it reports timings.
     #[test]
+    #[ignore = "timing benchmark"]
     fn readback_1080p_cost() {
         let gpu = crate::Gpu::new("readback 1080p cost").unwrap();
         eprintln!("adapter: {:?} {:?}", gpu.info.name, gpu.info.backend);

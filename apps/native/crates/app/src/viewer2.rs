@@ -2240,6 +2240,9 @@ impl Controller {
             cx.notify();
             return;
         }
+        #[cfg(target_os = "macos")]
+        let title = format!("{} — Viewer", self.host.borrow().window.title());
+        #[cfg(windows)]
         let title = format!("{} — Viewer", self.host.borrow().title());
         #[cfg(target_os = "macos")]
         let opened = Popout::open(&self.engine.metal_device(), &title);
