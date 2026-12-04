@@ -5,8 +5,8 @@
 //! the one long poll, `canvas`/`font` bytes from the host's maps.
 //!
 //! The lockdown mirrors the Mac Guard: the shell document loads once and
-//! nothing navigates, no pop-ups (a `ui.modal` sheet is the one Mac affordance
-//! not yet ported), no script dialogs, no devtools, every permission denied.
+//! nothing navigates, pop-ups are denied except a `ui.modal` sheet, there are
+//! no script dialogs or devtools, and every permission is denied.
 //!
 //! Panel pixels follow the Mac's renderer path (`enable_panel_renderers`):
 //! the realm's document stays the one hidden stage page, and each visible
@@ -32,20 +32,23 @@ use webview2_com::{
     CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
     PermissionRequestedEventHandler, ProcessFailedEventHandler, WebResourceRequestedEventHandler,
+    WindowCloseRequestedEventHandler,
 };
 use windows::Win32::Foundation::{HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
+    COLOR_WINDOW, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetSysColorBrush,
+    RGN_OR, SetWindowRgn,
 };
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IStream,
     STREAM_SEEK_END, STREAM_SEEK_SET,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -63,6 +66,17 @@ struct PendingPoll {
 struct Panel {
     spec: PanelSpec,
     slot: Option<PanelSlot>,
+}
+
+/// One asynchronous panel-build capture. Its PNG allocation stays boxed so
+/// the opaque handle handed to the shell remains stable.
+struct BuildSnapshot {
+    revision: u64,
+    live_alpha: u32,
+    rect: Rect,
+    png: Option<Box<Vec<u8>>>,
+    capturing: bool,
+    complete: bool,
 }
 
 /// Everything the page and the bridge share; `Rc`d so the COM handlers and
@@ -103,6 +117,25 @@ struct Shared {
     /// page, applied again when the controller lands (creation is async).
     view_size: Cell<(i32, i32)>,
     background: Cell<Option<[f64; 4]>>,
+    /// Panel-build captures by panel id, filled asynchronously by
+    /// `CapturePreview`; retired allocations stay live so their handle
+    /// values are never reused as a newer capture's cache key.
+    build_snapshots: RefCell<BTreeMap<String, BuildSnapshot>>,
+    retired_snapshots: RefCell<Vec<Box<Vec<u8>>>>,
+    /// Open ui.modal sheets (their native windows own the strong reference
+    /// in `GWLP_USERDATA`; this list is the host's lookup and cap).
+    sheets: RefCell<Vec<Rc<ModalSheet>>>,
+}
+
+/// Removes a panel-build capture while keeping its small vector allocation
+/// live, so a later allocation never reuses the shell's pointer cache key.
+fn retire_build_snapshot(shared: &Shared, id: &str) {
+    if let Some(old) = shared.build_snapshots.borrow_mut().remove(id)
+        && let Some(mut png) = old.png
+    {
+        *png = Vec::new();
+        shared.retired_snapshots.borrow_mut().push(png);
+    }
 }
 
 struct Overscan {
@@ -559,6 +592,478 @@ fn hidden_hwnd() -> Result<HWND> {
     .map_err(|_| Error::Unsupported("compat_dom_window"))
 }
 
+/// A ui.modal sheet: a small owned Win32 window whose title and buttons are
+/// native, with the child WebView2 filling its body.
+struct ModalSheet {
+    hwnd: HWND,
+    owner: HWND,
+    actions: Vec<(isize, HWND)>,
+    web: RefCell<Option<ICoreWebView2>>,
+    controller: RefCell<Option<ICoreWebView2Controller>>,
+    scale: f64,
+    closing: Cell<bool>,
+    shared: std::rc::Weak<Shared>,
+}
+
+/// The sheet's control layout in physical pixels. The native caption carries
+/// the title; the page body keeps the Mac sheet's padding above native buttons.
+fn layout_modal(sheet: &ModalSheet, width: i32, height: i32) {
+    let px = |v: f64| (v * sheet.scale).round() as i32;
+    let (pad, buttons_h, gap) = (px(20.), px(28.), px(12.));
+    unsafe {
+        let count = sheet.actions.len().max(1) as i32;
+        let available = width - 2 * pad - gap * (count - 1);
+        let button_w = (available / count).min(px(80.)).max(px(48.));
+        let y = height - pad - buttons_h;
+        for (index, (_, button)) in sheet.actions.iter().enumerate() {
+            let x = width - pad - button_w * (index as i32 + 1) - gap * index as i32;
+            let _ = MoveWindow(*button, x, y, button_w, buttons_h, true);
+        }
+        if let Some(controller) = sheet.controller.borrow().as_ref() {
+            let top = pad;
+            let bottom = y - px(16.);
+            let _ = controller.SetBounds(RECT {
+                left: pad,
+                top,
+                right: (width - pad).max(pad + 1),
+                bottom: bottom.max(top + 1),
+            });
+        }
+    }
+}
+
+/// The modal sheet state behind a window handle.
+fn modal_sheet(hwnd: HWND) -> Option<&'static ModalSheet> {
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ModalSheet;
+    (!raw.is_null()).then(|| unsafe { &*raw })
+}
+
+/// Clicks the action's twin in the sheet DOM, as the Mac's `modalAction:`.
+fn modal_click(sheet: &ModalSheet, tag: isize) {
+    let Some(web) = sheet.web.borrow().clone() else {
+        return;
+    };
+    let script = if tag >= 0 {
+        format!("document.querySelector('[data-pm-modal-action=\"{tag}\"]')?.click()")
+    } else {
+        "document.querySelector('[data-pm-modal-dismiss]')?.click()".to_owned()
+    };
+    unsafe {
+        let _ = web.ExecuteScript(PCWSTR(HSTRING::from(script).as_ptr()), None);
+    }
+}
+
+/// Dismisses the sheet in its page first, then destroys the native window
+/// once that cancel click has run. Closing the WebView2 first would drop the
+/// very script that reports the cancellation.
+fn modal_dismiss_then_destroy(sheet: &ModalSheet) {
+    let destroy = |hwnd| unsafe {
+        let _ = DestroyWindow(hwnd);
+    };
+    let Some(web) = sheet.web.borrow().clone() else {
+        destroy(sheet.hwnd);
+        return;
+    };
+    let hwnd = sheet.hwnd;
+    let done = ExecuteScriptCompletedHandler::create(Box::new(move |_result, _json| {
+        destroy(hwnd);
+        Ok(())
+    }));
+    let script = "document.querySelector('[data-pm-modal-dismiss]')?.click()";
+    unsafe {
+        if web
+            .ExecuteScript(PCWSTR(HSTRING::from(script).as_ptr()), &done)
+            .is_err()
+        {
+            destroy(hwnd);
+        }
+    }
+}
+
+unsafe extern "system" fn modal_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_SIZE => {
+            if let Some(sheet) = modal_sheet(hwnd) {
+                layout_modal(
+                    sheet,
+                    (lparam.0 & 0xffff) as i32,
+                    ((lparam.0 >> 16) & 0xffff) as i32,
+                );
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xffff) as isize;
+            if let Some(sheet) = modal_sheet(hwnd)
+                && (1000..1100).contains(&id)
+                && let Some((tag, _)) = sheet.actions.get((id - 1000) as usize)
+            {
+                modal_click(sheet, *tag);
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CLOSE => {
+            if let Some(sheet) = modal_sheet(hwnd) {
+                if !sheet.closing.replace(true) {
+                    modal_dismiss_then_destroy(sheet);
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_NCDESTROY => {
+            let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ModalSheet;
+            if !raw.is_null() {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+                let sheet = unsafe { Rc::from_raw(raw) };
+                if let Some(controller) = sheet.controller.borrow_mut().take() {
+                    unsafe {
+                        let _ = controller.Close();
+                    }
+                }
+                if let Some(shared) = sheet.shared.upgrade() {
+                    let mut sheets = shared.sheets.borrow_mut();
+                    sheets.retain(|open| open.hwnd != sheet.hwnd);
+                    let owner_covered = sheets.iter().any(|open| open.owner == sheet.owner);
+                    drop(sheets);
+                    if !sheet.owner.is_invalid() && !owner_covered {
+                        unsafe {
+                            let _ = EnableWindow(sheet.owner, true);
+                        }
+                    }
+                }
+                drop(sheet);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+thread_local! {
+    static REGISTER_MODAL_CLASS: Cell<bool> = const { Cell::new(false) };
+}
+
+
+/// Decodes the percent escapes encodeURIComponent writes into a modal
+/// frame URI (+ is literal there, not a space).
+fn percent_decode_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| (b as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The width, title and native actions encoded in a ui.modal frame URI.
+/// Malformed or partial frames fall back to the Mac sheet's defaults.
+fn parse_modal_frame(frame: &str) -> (f64, String, Vec<(String, bool, isize)>) {
+    let decoded = percent_decode_text(frame);
+    let frame: Value = serde_json::from_str(&decoded).unwrap_or_default();
+    let width = frame["width"].as_f64().unwrap_or(420.).clamp(240., 1200.);
+    let title = frame["title"].as_str().unwrap_or_default().to_owned();
+    let mut actions: Vec<(String, bool, isize)> = frame["actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(i, a)| {
+            (
+                a["label"].as_str().unwrap_or("OK").to_owned(),
+                a["pri"] == true,
+                i as isize,
+            )
+        })
+        .collect();
+    if actions.is_empty() {
+        actions.push(("Close".into(), true, -1));
+    }
+    (width, title, actions)
+}
+
+/// Creates the native half of a ui.modal sheet and attaches the new
+/// WebView2 WebView2 will navigate into it. The request stays deferred while
+/// controller creation is asynchronous.
+fn open_modal_sheet(
+    shared: &Rc<Shared>,
+    owner: HWND,
+    args: ICoreWebView2NewWindowRequestedEventArgs,
+    frame: &str,
+) -> windows::core::Result<()> {
+    if shared.trust.is_store() || shared.sheets.borrow().len() >= 8 {
+        unsafe {
+            args.SetHandled(true)?;
+        }
+        return Ok(());
+    }
+    let scale = dpi_scale(owner);
+    let (width_points, title, mut actions) = parse_modal_frame(frame);
+    // Buttons are right aligned in reverse DOM order, so the primary action
+    // (last in the page) is the rightmost Return button, as on macOS.
+    actions.reverse();
+    let px = |v: f64| (v * scale).round() as i32;
+    let (pad, body_h, buttons_h) = (px(20.), px(280.), px(28.));
+    let width = px(width_points);
+    let height = pad + body_h + px(16.) + buttons_h + pad;
+    let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }?.into();
+    REGISTER_MODAL_CLASS.with(|once| {
+        if !once.replace(true) {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(modal_wnd_proc),
+                hInstance: hinstance,
+                lpszClassName: w!("PMCompatModal"),
+                hbrBackground: unsafe { GetSysColorBrush(COLOR_WINDOW) },
+                ..Default::default()
+            };
+            unsafe {
+                RegisterClassW(&wc);
+            }
+        }
+    });
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_VISIBLE;
+    let mut outer = RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    unsafe {
+        let _ = AdjustWindowRectExForDpi(
+            &mut outer,
+            style,
+            false,
+            WS_EX_TOOLWINDOW,
+            (scale * 96.).round() as u32,
+        );
+    }
+    let outer_width = outer.right - outer.left;
+    let outer_height = outer.bottom - outer.top;
+    let mut owner_rect = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(owner, &mut owner_rect);
+    }
+    let x = owner_rect.left + ((owner_rect.right - owner_rect.left) - outer_width) / 2;
+    let y = owner_rect.top + ((owner_rect.bottom - owner_rect.top) - outer_height) / 3;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("PMCompatModal"),
+            &HSTRING::from(title.as_str()),
+            style,
+            x,
+            y,
+            outer_width,
+            outer_height,
+            Some(owner),
+            None,
+            Some(hinstance),
+            None,
+        )?
+    };
+    let controls = (|| -> windows::core::Result<Vec<(isize, HWND)>> {
+        let mut button_hwnds = Vec::new();
+        for (index, (label, primary, tag)) in actions.iter().enumerate() {
+            let style = if *primary { BS_DEFPUSHBUTTON } else { BS_PUSHBUTTON };
+            let button = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("BUTTON"),
+                    &HSTRING::from(label.as_str()),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(style as u32),
+                    0,
+                    0,
+                    px(80.),
+                    buttons_h,
+                    Some(hwnd),
+                    Some(HMENU((1000 + index) as *mut std::ffi::c_void)),
+                    Some(hinstance),
+                    None,
+                )?
+            };
+            button_hwnds.push((*tag, button));
+        }
+        Ok(button_hwnds)
+    })();
+    let button_hwnds = match controls {
+        Ok(controls) => controls,
+        Err(error) => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(error);
+        }
+    };
+    let sheet = Rc::new(ModalSheet {
+        hwnd,
+        owner,
+        actions: button_hwnds,
+        web: RefCell::new(None),
+        controller: RefCell::new(None),
+        scale,
+        closing: Cell::new(false),
+        shared: Rc::downgrade(shared),
+    });
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(sheet.clone()) as isize);
+    }
+    shared.sheets.borrow_mut().push(sheet.clone());
+    if !owner.is_invalid() {
+        unsafe {
+            let _ = EnableWindow(owner, false);
+        }
+    }
+    layout_modal(&sheet, width, height);
+
+    let Some(environment) = shared.environment.borrow().clone() else {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return Ok(());
+    };
+    let started = (move || -> windows::core::Result<()> {
+        let environment10: ICoreWebView2Environment10 = environment.cast()?;
+        let options = unsafe { environment10.CreateCoreWebView2ControllerOptions()? };
+        unsafe {
+            options.SetIsInPrivateModeEnabled(true)?;
+        }
+        unsafe {
+            args.SetHandled(true)?;
+        }
+        let deferral = unsafe { args.GetDeferral()? };
+        let create_failed_deferral = deferral.clone();
+        let done = {
+            let sheet = sheet.clone();
+            CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
+                let finish = |args: &ICoreWebView2NewWindowRequestedEventArgs| {
+                    unsafe {
+                        let _ = args.SetHandled(true);
+                        let _ = deferral.Complete();
+                    }
+                };
+                if result.is_err() || sheet.closing.get() {
+                    unsafe {
+                        let _ = DestroyWindow(sheet.hwnd);
+                    }
+                    finish(&args);
+                    return Ok(());
+                }
+                let Some(controller) = controller else {
+                    unsafe {
+                        let _ = DestroyWindow(sheet.hwnd);
+                    }
+                    finish(&args);
+                    return Ok(());
+                };
+                let web = match unsafe { controller.CoreWebView2() } {
+                    Ok(web) => web,
+                    Err(_) => {
+                        unsafe {
+                            let _ = DestroyWindow(sheet.hwnd);
+                        }
+                        finish(&args);
+                        return Ok(());
+                    }
+                };
+                if let Ok(settings) = unsafe { web.Settings() } {
+                    unsafe {
+                        let _ = settings.SetAreDefaultScriptDialogsEnabled(false);
+                        let _ = settings.SetAreDevToolsEnabled(false);
+                        let _ = settings.SetIsStatusBarEnabled(false);
+                    }
+                }
+                *sheet.web.borrow_mut() = Some(web.clone());
+                *sheet.controller.borrow_mut() = Some(controller);
+                let mut rect = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(sheet.hwnd, &mut rect);
+                }
+                layout_modal(&sheet, rect.right - rect.left, rect.bottom - rect.top);
+                if unsafe { args.SetNewWindow(&web) }.is_err() {
+                    unsafe {
+                        let _ = DestroyWindow(sheet.hwnd);
+                    }
+                    finish(&args);
+                    return Ok(());
+                }
+                // WebView2 replaces the child web contents for the popup when
+                // NewWindow is set, so its event handlers and resource filter go
+                // on after that call and before the deferred navigation begins.
+                // The child shares the page's scheme resources and navigation
+                // lockdown, exactly as the Mac child uses the same configuration
+                // and delegate. It never loads the parent document itself.
+                let guarded = sheet
+                    .shared
+                    .upgrade()
+                    .map(|shared| install_web_handlers(&shared, &web, String::new()));
+                if !matches!(guarded, Some(Ok(()))) {
+                    unsafe {
+                        let _ = DestroyWindow(sheet.hwnd);
+                    }
+                    finish(&args);
+                    return Ok(());
+                }
+                let weak = Rc::downgrade(&sheet);
+                let closed = WindowCloseRequestedEventHandler::create(Box::new(move |_sender, _args| {
+                    if let Some(sheet) = weak.upgrade() {
+                        sheet.closing.set(true);
+                        unsafe {
+                            let _ = DestroyWindow(sheet.hwnd);
+                        }
+                    }
+                    Ok(())
+                }));
+                let mut token = 0;
+                let close_registered = unsafe { web.add_WindowCloseRequested(&closed, &mut token) };
+                if close_registered.is_err() {
+                    unsafe {
+                        let _ = DestroyWindow(sheet.hwnd);
+                    }
+                    finish(&args);
+                    return Ok(());
+                }
+                unsafe {
+                    deferral.Complete()?;
+                }
+                Ok(())
+            }))
+        };
+        let created = unsafe {
+            environment10.CreateCoreWebView2ControllerWithOptions(hwnd, &options, &done)
+        };
+        if created.is_err() {
+            unsafe {
+                let _ = create_failed_deferral.Complete();
+            }
+        }
+        created
+    })();
+    if started.is_err() {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    started
+}
+
 /// The channel token, from OS entropy (the Mac reads /dev/urandom).
 fn random_token() -> Result<String> {
     let mut bytes = [0u8; 32];
@@ -932,6 +1437,9 @@ impl MacDomHost {
             slot_painted: Cell::default(),
             view_size: Cell::new((1, 1)),
             background: Cell::default(),
+            build_snapshots: RefCell::default(),
+            retired_snapshots: RefCell::default(),
+            sheets: RefCell::default(),
         });
         let hwnd = hidden_hwnd()?;
 
@@ -1795,19 +2303,149 @@ impl MacDomHost {
             self.shared.sync_controller();
         }
     }
-    /// A closed panel's warm renderer goes with it.
+    /// A closed panel's warm renderer and build capture go with it. The
+    /// capture's allocation is retired rather than freed so its handle value
+    /// cannot become another capture's cache key.
     pub fn forget_panel_snapshot(&mut self, id: &str) {
         if let Some(renderers) = &mut self.renderers {
             renderers.warm.remove(id);
         }
+        retire_build_snapshot(&self.shared, id);
     }
-    pub fn finish_panel_build(&mut self, _id: &str) {}
+    pub fn finish_panel_build(&mut self, id: &str) {
+        retire_build_snapshot(&self.shared, id);
+    }
+    /// WebView2's asynchronous panel-build capture, cached by commit and
+    /// reveal alpha as the Mac's WK snapshot cache is. The image handle is a
+    /// boxed PNG byte vector owned here; the shell only reads it.
     pub fn panel_build_snapshot(
         &mut self,
-        _id: &str,
-        _revision: u64,
-        _live_alpha: f32,
+        id: &str,
+        revision: u64,
+        live_alpha: f32,
     ) -> (bool, Option<(Rect, *mut std::ffi::c_void)>) {
+        let alpha = live_alpha.to_bits();
+        let current = self
+            .shared
+            .build_snapshots
+            .borrow()
+            .get(id)
+            .is_some_and(|s| s.revision == revision && s.live_alpha == alpha);
+        if !current {
+            retire_build_snapshot(&self.shared, id);
+            self.shared.build_snapshots.borrow_mut().insert(
+                id.to_owned(),
+                BuildSnapshot {
+                    revision,
+                    live_alpha: alpha,
+                    rect: Rect::default(),
+                    png: None,
+                    capturing: false,
+                    complete: false,
+                },
+            );
+        }
+        if let Some((rect, ptr)) = self.shared.build_snapshots.borrow().get(id).and_then(|s| {
+            s.complete.then(|| {
+                (
+                    s.rect,
+                    s.png
+                        .as_deref()
+                        .map(|png| png as *const Vec<u8> as *mut std::ffi::c_void),
+                )
+            })
+        }) {
+            return (true, ptr.map(|ptr| (rect, ptr)));
+        }
+        if self
+            .shared
+            .build_snapshots
+            .borrow()
+            .get(id)
+            .is_some_and(|s| s.capturing)
+        {
+            return (false, None);
+        }
+
+        let source = if let Some(renderers) = self.renderers.as_ref() {
+            // In renderer mode the hidden stage is never a fallback: only the
+            // panel's own mirror holds the pixels the person sees.
+            let Some(mirror) = renderers.views.get(id) else {
+                return (false, None);
+            };
+            let web = mirror.page.shared.web.borrow().clone();
+            let controller = mirror.page.shared.controller.borrow().clone();
+            let (Some(web), Some(controller)) = (web, controller) else {
+                return (false, None);
+            };
+            let rect = mirror
+                .page
+                .panel_frame
+                .map(|(body, _)| body)
+                .unwrap_or_default();
+            Some((web, controller, rect, None))
+        } else {
+            let rect = self
+                .shared
+                .layouts
+                .borrow()
+                .get(id)
+                .map(|(_, rect, _)| *rect)
+                .unwrap_or_default();
+            match (
+                self.shared.web.borrow().clone(),
+                self.shared.controller.borrow().clone(),
+            ) {
+                (Some(web), Some(controller)) => Some((web, controller, rect, Some(rect))),
+                _ => None,
+            }
+        };
+        let Some((web, controller, rect, crop)) = source else {
+            return (false, None);
+        };
+        let scale = controller
+            .cast::<ICoreWebView2Controller3>()
+            .ok()
+            .and_then(|controller| {
+                let mut scale = 0.;
+                unsafe { controller.RasterizationScale(&mut scale) }.ok()?;
+                Some(scale)
+            })
+            .filter(|scale| *scale > 0.)
+            .unwrap_or(1.);
+        if let Some(entry) = self.shared.build_snapshots.borrow_mut().get_mut(id) {
+            entry.rect = rect;
+            entry.capturing = true;
+        }
+        let shared = self.shared.clone();
+        let id_owned = id.to_owned();
+        let result = capture_preview(&web, move |png| {
+            let png = png.and_then(|png| match crop {
+                Some(rect) => crop_png(&png, rect, scale),
+                None => Some(png),
+            });
+            let mut snapshots = shared.build_snapshots.borrow_mut();
+            let Some(entry) = snapshots.get_mut(&id_owned) else {
+                return;
+            };
+            if entry.revision != revision || entry.live_alpha != alpha {
+                return;
+            }
+            entry.capturing = false;
+            entry.complete = true;
+            if let Some(png) = png {
+                entry.png = Some(Box::new(png));
+            }
+            drop(snapshots);
+            shared.geometry_dirty.set(true);
+            shared.handler.event(HostEvent::GeometryChanged);
+        });
+        if result.is_err()
+            && let Some(entry) = self.shared.build_snapshots.borrow_mut().get_mut(id)
+        {
+            entry.capturing = false;
+            entry.complete = true;
+        }
         (false, None)
     }
     /// Whether panel `id` shows in its renderer at `rect`'s size.
@@ -1899,10 +2537,9 @@ fn start_controller(
 /// The handlers the page sees once the controller exists, as the Mac's
 /// Bridge impls: scheme requests, the navigation lockdown, permission
 /// denials and process termination.
-fn install(
+fn install_web_handlers(
     shared: &Rc<Shared>,
     web: &ICoreWebView2,
-    controller: ICoreWebView2Controller,
     html: String,
 ) -> windows::core::Result<()> {
     unsafe {
@@ -2023,12 +2660,23 @@ fn install(
     // and nothing navigates afterwards — the Mac's Guard.
     let nav = {
         let shared = shared.clone();
-        NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
+        NavigationStartingEventHandler::create(Box::new(move |sender, args| {
             let Some(args) = args else { return Ok(()) };
             let mut uri = windows::core::PWSTR::null();
             unsafe { args.Uri(&mut uri)? };
             let uri = unsafe { uri.to_string().unwrap_or_default() };
-            let allow = uri == shared.channel.borrow().base();
+            let child = sender.as_ref().is_some_and(|sender| {
+                let raw = sender.as_raw();
+                shared.sheets.borrow().iter().any(|sheet| {
+                    sheet
+                        .web
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|web| web.as_raw() == raw)
+                })
+            });
+            let allow = uri == shared.channel.borrow().base()
+                || (child && (uri == "about:blank" || uri.starts_with("about:blank#pm-modal=")));
             unsafe {
                 args.SetCancel(!allow)?;
             }
@@ -2038,16 +2686,38 @@ fn install(
     unsafe {
         web.add_NavigationStarting(&nav, &mut token)?;
     }
-    // window.open / target=_blank: denied, as the Mac's createWebView guard.
-    // The ui.modal sheet it opens on macOS is not yet ported.
-    let popout = NewWindowRequestedEventHandler::create(Box::new(|_sender, args| {
-        if let Some(args) = args {
+    // window.open / target=_blank: ui.modal becomes a native sheet; every
+    // other pop-up is denied, as the Mac's createWebView guard.
+    let popout = {
+        let shared = shared.clone();
+        NewWindowRequestedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut uri = windows::core::PWSTR::null();
             unsafe {
-                args.SetHandled(true)?;
+                args.Uri(&mut uri)?;
             }
-        }
-        Ok(())
-    }));
+            let uri = unsafe { uri.to_string().unwrap_or_default() };
+            if let Some(frame) = uri.strip_prefix("about:blank#pm-modal=") {
+                let mut owner = HWND::default();
+                if let Some(controller) = shared.controller.borrow().as_ref() {
+                    unsafe {
+                        let _ = controller.ParentWindow(&mut owner);
+                    }
+                }
+                if !owner.is_invalid() {
+                    owner = unsafe { GetAncestor(owner, GA_ROOT) };
+                }
+                if let Err(e) = open_modal_sheet(&shared, owner, args, frame) {
+                    eprintln!("compat dom: ui.modal failed: {e}");
+                }
+            } else {
+                unsafe {
+                    args.SetHandled(true)?;
+                }
+            }
+            Ok(())
+        }))
+    };
     unsafe {
         web.add_NewWindowRequested(&popout, &mut token)?;
     }
@@ -2075,6 +2745,18 @@ fn install(
     unsafe {
         web.add_ProcessFailed(&failed, &mut token)?;
     }
+    Ok(())
+}
+
+/// Installs the document handlers, then adopts the controller as the page's
+/// primary WebView2. Modal children use the same handlers without replacing it.
+fn install(
+    shared: &Rc<Shared>,
+    web: &ICoreWebView2,
+    controller: ICoreWebView2Controller,
+    html: String,
+) -> windows::core::Result<()> {
+    install_web_handlers(shared, web, html)?;
     *shared.web.borrow_mut() = Some(web.clone());
     *shared.controller.borrow_mut() = Some(controller);
     Ok(())
@@ -2201,6 +2883,26 @@ impl Drop for MacDomHost {
         if let Some(poll) = self.shared.pending.borrow_mut().take() {
             respond(&poll.args, &poll.deferral, &self.shared, 400, &json!({}), "application/json");
         }
+        // A page must not leave a modal behind it: its owner would otherwise
+        // stay disabled after the page and its WebView2 had gone.
+        loop {
+            let sheet = self.shared.sheets.borrow().first().cloned();
+            let Some(sheet) = sheet else {
+                break;
+            };
+            unsafe {
+                let _ = DestroyWindow(sheet.hwnd);
+            }
+            if self
+                .shared
+                .sheets
+                .borrow()
+                .first()
+                .is_some_and(|open| open.hwnd == sheet.hwnd)
+            {
+                break;
+            }
+        }
         if let Some(controller) = self.shared.controller.borrow_mut().take() {
             unsafe {
                 let _ = controller.Close();
@@ -2209,5 +2911,35 @@ impl Drop for MacDomHost {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A ui.modal frame survives the same percent encoding remote-dom writes.
+    #[test]
+    fn modal_frame_decodes_title_width_and_actions() {
+        let encoded = "%7B%22width%22%3A360%2C%22title%22%3A%22Pick%20one%22%2C%22actions%22%3A%5B%7B%22label%22%3A%22Cancel%22%7D%2C%7B%22label%22%3A%22Use%22%2C%22pri%22%3Atrue%7D%5D%7D";
+        let (width, title, actions) = parse_modal_frame(encoded);
+        assert_eq!(width, 360.);
+        assert_eq!(title, "Pick one");
+        assert_eq!(
+            actions,
+            vec![
+                ("Cancel".to_owned(), false, 0),
+                ("Use".to_owned(), true, 1)
+            ]
+        );
+    }
+
+    /// A malformed frame still offers the sheet's safe Close action.
+    #[test]
+    fn malformed_modal_frame_uses_close_default() {
+        let (width, title, actions) = parse_modal_frame("%7Bbad");
+        assert_eq!(width, 420.);
+        assert_eq!(title, "");
+        assert_eq!(actions, vec![("Close".to_owned(), true, -1)]);
     }
 }
