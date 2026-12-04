@@ -1,7 +1,7 @@
 //! Windows stand-in for the `gpui_macos` paths shared code reaches:
 //! `use crate::gpui_macos_win as gpui_macos;` keeps those call sites working.
-//! Tracing (`feel`, `launch`) is inert; child windows, drops and cursors are
-//! `pending` until the Win32 counterparts land.
+//! Tracing (`feel`, `launch`) is inert; child-window and drop hooks map to
+//! Windows behavior, and native text exposes the shared event vocabulary.
 pub mod feel {
     /// The feel/trace feed is macOS-side for now.
     pub fn enabled() -> bool {
@@ -77,8 +77,8 @@ pub fn clear_incoming_drops(_dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The native text slot's event stream (verbatim variants from macOS);
-/// `NativeTextSlot` itself is pending.
+/// The native text event stream (verbatim variants from macOS). Windows
+/// editing uses `pm_shell::CanvasTextInput`, so there is no `NativeTextSlot`.
 pub mod native_text {
     #[derive(Clone, Debug, PartialEq)]
     pub enum TextEvent {

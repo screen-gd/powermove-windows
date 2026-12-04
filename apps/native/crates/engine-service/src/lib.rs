@@ -87,7 +87,7 @@ use std::{
 /// deterministically.
 #[cfg(target_os = "macos")]
 pub fn autoreleasepool<T>(f: impl FnOnce(()) -> T) -> T {
-    crate::autoreleasepool(|_| f(()))
+    objc2::rc::autoreleasepool(|_| f(()))
 }
 /// See the macOS variant.
 #[cfg(not(target_os = "macos"))]
