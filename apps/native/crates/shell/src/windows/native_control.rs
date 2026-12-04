@@ -99,14 +99,35 @@ impl BuildPixels {
     }
 }
 
-/// A WK build snapshot composited onto a panel ground. The snapshot source is
-/// AppKit-side; Windows captures nothing yet.
+/// A WebView2 build snapshot composited onto a panel ground. On Windows the
+/// opaque image handle is a `Box<Vec<u8>>` of PNG bytes owned by the compat
+/// host; decoding normalizes its layout, then GPUI sprites use straight BGRA.
 pub fn snapshot_image_on_ground(
-    _image: *mut std::ffi::c_void,
-    _ground: u32,
+    image: *mut std::ffi::c_void,
+    ground: u32,
 ) -> Option<std::sync::Arc<gpui::RenderImage>> {
-    super::host::pending("snapshot_image_on_ground");
-    None
+    if image.is_null() {
+        return None;
+    }
+    let png = unsafe { &*(image as *const Vec<u8>) };
+    let mut pixels = image::load_from_memory(png).ok()?.to_rgba8();
+    for pixel in pixels.pixels_mut() {
+        let matches = [(ground >> 16) as u8, (ground >> 8) as u8, ground as u8];
+        if pixel.0[..3]
+            .iter()
+            .zip(matches)
+            .all(|(a, b)| a.abs_diff(b) <= 2)
+        {
+            pixel.0[3] = 0;
+        }
+        pixel.0.swap(0, 2);
+    }
+    if pixels.pixels().all(|p| p.0[3] == 0) {
+        return None;
+    }
+    Some(std::sync::Arc::new(gpui::RenderImage::new([
+        image::Frame::new(pixels),
+    ])))
 }
 
 pub struct ControlSpec<'a> {
@@ -675,4 +696,50 @@ pub fn occlude_native_overlay(_bounds: Bounds<Pixels>, _window: &Window) {}
 /// the GPUI element's own `elevated`/`bg` styling carries it instead.
 pub fn native_occlusion_backdrop() -> AnyElement {
     div().into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PNG bytes for one tiny RGBA image, in the handle's boxed-vector shape.
+    fn png(pixels: &[[u8; 4]], width: u32) -> Box<Vec<u8>> {
+        let mut rgba = image::RgbaImage::new(width, pixels.len() as u32 / width);
+        for (index, pixel) in pixels.iter().enumerate() {
+            rgba.put_pixel(
+                index as u32 % width,
+                index as u32 / width,
+                image::Rgba(*pixel),
+            );
+        }
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .expect("test png encodes");
+        Box::new(bytes)
+    }
+
+    /// The compat host's opaque handle points at its boxed PNG byte vector.
+    fn handle(png: &Box<Vec<u8>>) -> *mut std::ffi::c_void {
+        Box::as_ref(png) as *const Vec<u8> as *mut std::ffi::c_void
+    }
+
+    /// Ground-colored pixels become transparent and the rest decode as BGRA.
+    #[test]
+    fn snapshot_keys_ground_and_swaps_to_bgra() {
+        let png = png(&[[0x11, 0x22, 0x33, 255], [10, 20, 30, 255]], 2);
+        let image = snapshot_image_on_ground(handle(&png), 0x112233).expect("snapshot decodes");
+        assert_eq!(image.frame_count(), 1);
+        assert_eq!(image.size(0).width.0, 2);
+        assert_eq!(image.size(0).height.0, 1);
+        assert_eq!(&image.as_bytes(0).unwrap()[..8], &[0x33, 0x22, 0x11, 0, 30, 20, 10, 255]);
+    }
+
+    /// A capture whose pixels are all ground color produces no sprite.
+    #[test]
+    fn snapshot_drops_a_fully_ground_capture() {
+        let png = png(&[[0x11, 0x22, 0x33, 255]], 1);
+        assert!(snapshot_image_on_ground(handle(&png), 0x112233).is_none());
+        assert!(snapshot_image_on_ground(std::ptr::null_mut(), 0x112233).is_none());
+    }
 }
