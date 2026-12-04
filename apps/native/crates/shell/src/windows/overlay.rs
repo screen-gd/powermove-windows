@@ -8,11 +8,13 @@
 //! alpha byte in a stored colour is honoured).
 use gpui::{
     canvas, linear_color_stop, linear_gradient, point, px, rgb, size, Bounds, ColorExt, Corners,
-    Edges, PaintQuad, ParentElement, PathBuilder, Pixels, Rgba, Styled, TextAlign, TextRun,
+    Edges, Font, FontFeatures, FontWeight, PaintQuad, ParentElement, PathBuilder, Pixels, Rgba,
+    Styled, TextAlign, TextRun,
 };
 use pm_design::Tokens;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::Host;
 
@@ -28,6 +30,8 @@ pub struct Overlay {
     pub marks: Vec<(f32, f32, u32, Option<(f32, String)>)>,
     /// The skimmer hairline and timecode chip while hovering the ruler.
     pub skimmer: Option<Skimmer>,
+    /// The timeline's live time in the slot its header keeps for it.
+    pub timecode: Option<Timecode>,
     /// Gizmo look/draw-list pairs in viewer-view points (y down).
     pub gizmo: Option<Vec<(Look, Vec<Draw>)>>,
     /// The frame outline: (color, width) drawn just outside the picture.
@@ -69,6 +73,19 @@ pub struct Skimmer {
     pub border: f32,
     pub gap: f32,
     pub text_size: f32,
+    pub ink: u32,
+}
+
+/// The timeline header's time, as the macOS feed's timecode layer: tabular
+/// figures in the timecode font, left-aligned in a box the width of
+/// `00:00:00:00`, on a clear ground. The playback feed places it every tick.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Timecode {
+    /// The box (x, top, w, h), window points; the text sits centred in its height.
+    pub rect: [f32; 4],
+    pub code: String,
+    pub text_size: f32,
+    pub weight: f32,
     pub ink: u32,
 }
 
@@ -310,6 +327,42 @@ fn paint(
                 cx,
             );
         }
+    }
+
+    // The timeline's time, under the skimmer's chip.
+    if let Some(t) = &o.timecode {
+        let [x, top, w, h] = t.rect;
+        let line = window.text_system().shape_line(
+            t.code.clone().into(),
+            px(t.text_size),
+            &[TextRun {
+                len: t.code.len(),
+                font: Font {
+                    family: pm_design::TEXT_FONT.into(),
+                    weight: FontWeight(t.weight),
+                    features: FontFeatures(Arc::new(vec![("tnum".into(), 1)])),
+                    ..window.text_style().font()
+                },
+                color: gpui::rgb_to_hsla(color(t.ink)),
+                ..Default::default()
+            }],
+        );
+        window.with_content_mask(
+            Some(gpui::ContentMask {
+                bounds: bounds(x, top, w, h),
+                ..Default::default()
+            }),
+            |window| {
+                let _ = line.paint(
+                    point(px(x), px(top)),
+                    px(h),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            },
+        );
     }
 
     // The skimmer hairline and timecode chip.
