@@ -637,9 +637,12 @@ fn main() -> Result<()> {
     );
     // Windows: one running app per profile opens the documents a later
     // launch was started with (Explorer's .pmv association, a
-    // powermove:// link); that launch forwards and exits.
+    // powermove:// link); that launch forwards and exits. An MCP launch
+    // carries no documents and has its own running-host protocol below
+    // (proxy to the app's host, or headless with library handoff); the
+    // forwarding gate would only eat its stdio and leave the client mute.
     #[cfg(windows)]
-    let _instance_gate = {
+    if !mcp_mode {
         let key = pm_shell::instance_key(&profile);
         let mut urls: Vec<String> = launch_link.iter().cloned().collect();
         if let Some(file) = &launch
@@ -653,7 +656,7 @@ fn main() -> Result<()> {
         // No running app: this one listens from here on, before the engine
         // start costs the seconds a racing launch would wait through.
         pm_shell::listen_for_instances(key);
-    };
+    }
     if mcp_mode {
         if pm_mcp::transport::has_running_host(&profile)? {
             anyhow::ensure!(
