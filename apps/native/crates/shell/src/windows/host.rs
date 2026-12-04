@@ -5,24 +5,495 @@
 use crate::host_model::{
     Command, ExportActivity, MenuEntry, MenuState, NativePanelGeometry, TaskStatus,
 };
+use crate::keyboard::{Binding, Class, Effect, Key, Resolver};
 use gpui::AppContext;
 use pm_design::Tokens;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, GetKeyboardState, MAPVK_VK_TO_CHAR, MapVirtualKeyW, SetKeyboardState, ToUnicode,
+    VIRTUAL_KEY,
+    VK_0, VK_1, VK_2, VK_3, VK_4, VK_5, VK_6, VK_7, VK_8, VK_9, VK_ABNT_C1, VK_APPS,
+    VK_BACK, VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_CONTROL, VK_DELETE,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8,
+    VK_F9, VK_F10, VK_F11, VK_F12, VK_F13, VK_F14, VK_F15, VK_F16, VK_F17, VK_F18, VK_F19,
+    VK_F20, VK_F21, VK_F22, VK_F23, VK_F24, VK_HOME, VK_INSERT, VK_LEFT, VK_LMENU,
+    VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_1, VK_OEM_102, VK_OEM_2, VK_OEM_3, VK_OEM_4,
+    VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_8, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
+    VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_SPACE,
+    VK_TAB, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, IsZoomed, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
+    CallWindowProcW, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsZoomed, PostMessageW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    WNDPROC, WM_CHAR, WM_KEYUP, WM_NCDESTROY, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
 };
 
 thread_local! {
     static HOSTS: RefCell<HashMap<isize, std::rc::Weak<RefCell<Host>>>> = RefCell::new(HashMap::new());
+    /// The GPUI window procedure each subclassed editor window forwards to.
+    static WINDOW_PROCS: RefCell<HashMap<isize, isize>> = RefCell::new(HashMap::new());
+}
+
+/// GPUI's internal key-down message (`gpui_windows` sends it while translating
+/// the queue's `WM_KEYDOWN`; returning 0 consumes the original key).
+const WM_GPUI_KEYDOWN: u32 = WM_USER + 8;
+/// The shell's own replay message. Posting the original key-down's parameters
+/// would let a later press of the same key masquerade as the replay.
+const WM_SHELL_KEY_REPLAY: u32 = WM_USER + 0x40;
+
+/// One intercepted key press kept until its shortcut resolution completes.
+#[derive(Clone)]
+struct PendingKey {
+    wparam: WPARAM,
+    lparam: LPARAM,
+    chars: Option<String>,
+    keyboard_state: [u8; 256],
+    up: bool,
+    sys: bool,
+}
+
+/// Whether `vk` is down now.
+fn pressed(vk: VIRTUAL_KEY) -> bool {
+    (unsafe { GetKeyState(vk.0 as i32) }) < 0
+}
+
+/// The layout-independent names GPUI gives keys that are not characters.
+fn immutable_key(vkey: VIRTUAL_KEY) -> Option<&'static str> {
+    Some(match vkey {
+        VK_SPACE => "space",
+        VK_BACK => "backspace",
+        VK_RETURN => "enter",
+        VK_TAB => "tab",
+        VK_UP => "up",
+        VK_DOWN => "down",
+        VK_RIGHT => "right",
+        VK_LEFT => "left",
+        VK_HOME => "home",
+        VK_END => "end",
+        VK_PRIOR => "pageup",
+        VK_NEXT => "pagedown",
+        VK_BROWSER_BACK => "back",
+        VK_BROWSER_FORWARD => "forward",
+        VK_ESCAPE => "escape",
+        VK_INSERT => "insert",
+        VK_DELETE => "delete",
+        VK_APPS => "menu",
+        VK_F1 => "f1",
+        VK_F2 => "f2",
+        VK_F3 => "f3",
+        VK_F4 => "f4",
+        VK_F5 => "f5",
+        VK_F6 => "f6",
+        VK_F7 => "f7",
+        VK_F8 => "f8",
+        VK_F9 => "f9",
+        VK_F10 => "f10",
+        VK_F11 => "f11",
+        VK_F12 => "f12",
+        VK_F13 => "f13",
+        VK_F14 => "f14",
+        VK_F15 => "f15",
+        VK_F16 => "f16",
+        VK_F17 => "f17",
+        VK_F18 => "f18",
+        VK_F19 => "f19",
+        VK_F20 => "f20",
+        VK_F21 => "f21",
+        VK_F22 => "f22",
+        VK_F23 => "f23",
+        VK_F24 => "f24",
+        _ => return None,
+    })
+}
+
+/// The unshifted character key for a virtual key, as GPUI maps it.
+fn key_from_vkey(vkey: VIRTUAL_KEY) -> Option<String> {
+    let data = unsafe { MapVirtualKeyW(vkey.0 as u32, MAPVK_VK_TO_CHAR) };
+    if data == 0 {
+        return None;
+    }
+    char::from_u32(data & 0xffff).map(|c| c.to_ascii_lowercase().to_string())
+}
+
+/// What `vkey` types under exactly the modifiers named.
+fn generated_key_char(
+    vkey: VIRTUAL_KEY,
+    scan_code: u32,
+    control: bool,
+    shift: bool,
+    alt: bool,
+) -> Option<String> {
+    let mut state = [0u8; 256];
+    if control {
+        state[VK_CONTROL.0 as usize] = 0x80;
+    }
+    if shift {
+        state[VK_SHIFT.0 as usize] = 0x80;
+    }
+    if alt {
+        state[VK_MENU.0 as usize] = 0x80;
+    }
+    let mut buffer = [0u16; 8];
+    let len = unsafe { ToUnicode(vkey.0 as u32, scan_code, Some(&state), &mut buffer, 0x5) };
+    if len <= 0 {
+        return None;
+    }
+    String::from_utf16(&buffer[..len as usize])
+        .ok()
+        .filter(|s| !s.is_empty() && !s.chars().next().is_some_and(char::is_control))
+}
+
+/// Whether Shift changes the key name rather than staying a modifier.
+fn shifted_key_name(vkey: VIRTUAL_KEY) -> bool {
+    matches!(
+        vkey,
+        VK_OEM_3
+            | VK_OEM_MINUS
+            | VK_OEM_PLUS
+            | VK_OEM_4
+            | VK_OEM_5
+            | VK_OEM_6
+            | VK_OEM_1
+            | VK_OEM_7
+            | VK_OEM_COMMA
+            | VK_OEM_PERIOD
+            | VK_OEM_2
+            | VK_OEM_102
+            | VK_OEM_8
+            | VK_ABNT_C1
+            | VK_0
+            | VK_1
+            | VK_2
+            | VK_3
+            | VK_4
+            | VK_5
+            | VK_6
+            | VK_7
+            | VK_8
+            | VK_9
+    )
+}
+
+/// The text this key press types, matching GPUI's `process_key` closely
+/// enough that a declined shortcut can be replayed as the original typing.
+fn typed_text(vkey: VIRTUAL_KEY, scan_code: u32, keyboard_state: &[u8; 256]) -> Option<String> {
+    let mut buffer = [0u16; 8];
+    let len = unsafe {
+        ToUnicode(
+            vkey.0 as u32,
+            scan_code,
+            Some(keyboard_state),
+            &mut buffer,
+            0x4,
+        )
+    };
+    if len == 0 {
+        return None;
+    }
+    let chars = &buffer[..len.unsigned_abs() as usize];
+    String::from_utf16(chars)
+        .ok()
+        .filter(|s| !s.is_empty() && !s.chars().next().is_some_and(char::is_control))
+}
+
+/// The shifted-key fallback the Mac resolver applies by key code, written
+/// for Windows set-1 scan codes. It keeps shortcuts such as Shift-8 and
+/// Shift-/ physical while Shift-= remains the literal `+` key.
+fn shifted_scan_key(key: String, scan_code: u32, shift: bool) -> String {
+    if !shift {
+        return key;
+    }
+    match scan_code {
+        0x02 => "1".into(),
+        0x03 => "2".into(),
+        0x04 => "3".into(),
+        0x05 => "4".into(),
+        0x06 => "5".into(),
+        0x07 => "6".into(),
+        0x08 => "7".into(),
+        0x09 => "8".into(),
+        0x0a => "9".into(),
+        0x0b => "0".into(),
+        0x1a => "[".into(),
+        0x1b => "]".into(),
+        0x27 => ";".into(),
+        0x28 => "'".into(),
+        0x29 => "`".into(),
+        0x2b => "\\".into(),
+        0x33 => ",".into(),
+        0x34 => ".".into(),
+        0x35 => "/".into(),
+        _ => key,
+    }
+}
+
+/// Whether an accelerator is Settings' own primary-comma chord, which an
+/// extension binding must not take over. Ctrl is Windows' primary modifier.
+fn settings_accelerator((key, flags): &(String, u64)) -> bool {
+    key == "," && (*flags == 1 << 20 || *flags == 1 << 18)
+}
+
+/// The resolver chord, repeat flag and typed text for one `WM_GPUI_KEYDOWN`.
+fn key_details(wparam: WPARAM, lparam: LPARAM) -> Option<(String, bool, Option<String>, [u8; 256])> {
+    let vkey = VIRTUAL_KEY((wparam.0 & 0xffff) as u16);
+    if matches!(
+        vkey,
+        VK_SHIFT | VK_CONTROL | VK_MENU | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN
+    ) {
+        return None;
+    }
+    let scan_code = ((lparam.0 >> 16) & 0xff) as u32;
+    let shift = pressed(VK_SHIFT);
+    let key = immutable_key(vkey).map(str::to_owned).or_else(|| {
+        let key = if shift && shifted_key_name(vkey) {
+            generated_key_char(vkey, scan_code, false, true, false)
+        } else {
+            key_from_vkey(vkey)
+        }?;
+        Some(shifted_scan_key(key, scan_code, shift))
+    })?;
+    let mut chord = String::new();
+    if pressed(VK_LWIN) || pressed(VK_RWIN) {
+        chord.push_str("cmd+");
+    }
+    if pressed(VK_CONTROL) {
+        chord.push_str("ctrl+");
+    }
+    if pressed(VK_MENU) {
+        chord.push_str("alt+");
+    }
+    if shift {
+        chord.push_str("shift+");
+    }
+    chord.push_str(&key);
+    let mut keyboard_state = [0u8; 256];
+    if unsafe { GetKeyboardState(&mut keyboard_state) }.is_err() {
+        return None;
+    }
+    let chars = typed_text(vkey, scan_code, &keyboard_state);
+    Some((chord, lparam.0 & (1 << 30) != 0, chars, keyboard_state))
+}
+
+/// Calls the GPUI procedure a subclassed editor window replaced.
+fn call_original_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let proc = WINDOW_PROCS.with(|procs| procs.borrow().get(&(hwnd.0 as isize)).copied());
+    let Some(proc) = proc else {
+        return LRESULT(0);
+    };
+    let proc: WNDPROC = unsafe { std::mem::transmute(proc) };
+    unsafe { CallWindowProcW(proc, hwnd, msg, wparam, lparam) }
+}
+
+/// Sends a declined key to GPUI as the key-down it originally was, then lets
+/// the resolver look at the keys queued behind it.
+fn key_replay_message(hwnd: HWND, token: u64) -> LRESULT {
+    let Some(host) = for_hwnd(hwnd) else {
+        return LRESULT(0);
+    };
+    let (event, typed) = {
+        let mut h = host.borrow_mut();
+        (h.in_flight.remove(&token), h.typed.remove(&token))
+    };
+    let Some(event) = event else {
+        return LRESULT(0);
+    };
+    let stale = typed && !host.borrow().keyboard_control_focus.get();
+    if stale {
+        host.borrow_mut().replayed(token);
+        return LRESULT(0);
+    }
+    let message = if event.up {
+        if event.sys { WM_SYSKEYUP } else { WM_KEYUP }
+    } else {
+        WM_GPUI_KEYDOWN
+    };
+    // GPUI reads modifiers and typed text from the thread's present keyboard
+    // state. Give the replay the state of the press it is standing in for,
+    // then put the present state back (a quick Ctrl tap may have ended while
+    // its command was being answered).
+    let mut current_state = [0u8; 256];
+    let state_read = unsafe { GetKeyboardState(&mut current_state) }.is_ok();
+    if state_read {
+        unsafe {
+            let _ = SetKeyboardState(&event.keyboard_state);
+        }
+    }
+    let result = call_original_proc(hwnd, message, event.wparam, event.lparam);
+    if !event.up && result.0 != 0 {
+        if let Some(chars) = &event.chars {
+            for unit in chars.encode_utf16() {
+                call_original_proc(hwnd, WM_CHAR, WPARAM(unit as usize), event.lparam);
+            }
+        }
+        if event.sys {
+            // Dispatching the original system key is what lets a declined
+            // Alt shortcut (above all Alt-F4) reach DefWindowProc.
+            call_original_proc(hwnd, WM_SYSKEYDOWN, event.wparam, event.lparam);
+        }
+    }
+    if state_read {
+        unsafe {
+            let _ = SetKeyboardState(&current_state);
+        }
+    }
+    host.borrow_mut().replayed(token);
+    result
+}
+
+/// Handles one GPUI key-down before GPUI sees it. `Some` means the key was
+/// consumed or held by the resolver; `None` forwards it unchanged.
+fn key_down_message(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    let host = for_hwnd(hwnd)?;
+    if host.borrow().recording.get() {
+        return None;
+    }
+    let (chord, repeat, chars, keyboard_state) = key_details(wparam, lparam)?;
+    let (effects, token) = {
+        let mut h = host.borrow_mut();
+        h.next_token += 1;
+        let token = h.next_token;
+        h.keys.insert(
+            token,
+            PendingKey {
+                wparam,
+                lparam,
+                chars,
+                keyboard_state,
+                up: false,
+                sys: lparam.0 & (1 << 29) != 0,
+            },
+        );
+        let field = h.keyboard_control_focus.get();
+        if field {
+            h.typed.insert(token);
+        }
+        let effects = h.resolver.submit(Key {
+            token,
+            chord,
+            field,
+            repeat,
+            up: false,
+            compat: false,
+        });
+        (effects, token)
+    };
+    if matches!(effects.as_slice(), [Effect::Replay(t)] if *t == token) {
+        // No binding even wanted this key: it keeps its original message, so
+        // dead keys and IME input never make the replay round trip.
+        let mut h = host.borrow_mut();
+        h.keys.remove(&token);
+        h.typed.remove(&token);
+        let _ = h.resolver.replayed(token);
+        return None;
+    }
+    host.borrow_mut().effects(effects);
+    Some(LRESULT(0))
+}
+
+/// Holds a key release behind the press whose shortcut is still resolving.
+/// With nothing ahead it passes through directly, so ordinary keyups cost no
+/// replay round trip.
+fn key_up_message(hwnd: HWND, wparam: WPARAM, lparam: LPARAM, msg_sys: bool) -> Option<LRESULT> {
+    let host = for_hwnd(hwnd)?;
+    if host.borrow().recording.get() || !host.borrow().resolver.busy() {
+        return None;
+    }
+    let (chord, _, _, keyboard_state) = key_details(wparam, lparam)?;
+    let (effects, token) = {
+        let mut h = host.borrow_mut();
+        h.next_token += 1;
+        let token = h.next_token;
+        h.keys.insert(
+            token,
+            PendingKey {
+                wparam,
+                lparam,
+                chars: None,
+                keyboard_state,
+                up: true,
+                sys: msg_sys,
+            },
+        );
+        let field = h.keyboard_control_focus.get();
+        let effects = h.resolver.submit(Key {
+            token,
+            chord,
+            field,
+            repeat: false,
+            up: true,
+            compat: false,
+        });
+        (effects, token)
+    };
+    if matches!(effects.as_slice(), [Effect::Replay(t)] if *t == token) {
+        let mut h = host.borrow_mut();
+        h.keys.remove(&token);
+        let _ = h.resolver.replayed(token);
+        return None;
+    }
+    host.borrow_mut().effects(effects);
+    Some(LRESULT(0))
+}
+
+/// The editor window procedure: shortcut resolution first, GPUI after it.
+unsafe extern "system" fn host_window_procedure(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        let result = call_original_proc(hwnd, msg, wparam, lparam);
+        WINDOW_PROCS.with(|procs| {
+            procs.borrow_mut().remove(&(hwnd.0 as isize));
+        });
+        HOSTS.with(|hosts| {
+            hosts.borrow_mut().remove(&(hwnd.0 as isize));
+        });
+        return result;
+    }
+    if msg == WM_SHELL_KEY_REPLAY {
+        return key_replay_message(hwnd, wparam.0 as u64);
+    }
+    if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
+        && let Some(result) = key_up_message(hwnd, wparam, lparam, msg == WM_SYSKEYUP)
+    {
+        return result;
+    }
+    if msg == WM_GPUI_KEYDOWN
+        && let Some(result) = key_down_message(hwnd, wparam, lparam)
+    {
+        return result;
+    }
+    call_original_proc(hwnd, msg, wparam, lparam)
+}
+
+/// Installs the resolver's key hook on one GPUI window.
+fn install_key_hook(hwnd: HWND) {
+    WINDOW_PROCS.with(|procs| {
+        if procs.borrow().contains_key(&(hwnd.0 as isize)) {
+            return;
+        }
+        let previous = unsafe {
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_WNDPROC,
+                host_window_procedure as *const () as usize as isize,
+            )
+        };
+        if previous != 0 {
+            procs.borrow_mut().insert(hwnd.0 as isize, previous);
+        }
+    });
 }
 
 /// The HWNDs of installed editor windows, for off-thread helpers
@@ -285,27 +756,87 @@ pub struct Host {
     /// (`v4_native::announce`; VoiceOver on macOS, a UIA Status node's
     /// changing name here).
     pub announce: RefCell<String>,
+    /// Ordered asynchronous shortcut resolution (the macOS `Host`'s queue).
+    resolver: Resolver,
+    /// Extension-contributed key bindings merged over the current keymap.
+    contributed: Vec<Binding>,
+    /// The next intercepted key's resolver token.
+    next_token: u64,
+    /// Keys held while their command answers.
+    keys: HashMap<u64, PendingKey>,
+    /// A declined key posted back to the window, waiting to complete.
+    in_flight: HashMap<u64, PendingKey>,
+    /// Key-down tokens pressed while a text control had the keyboard.
+    typed: HashSet<u64>,
 }
 
 impl Host {
-    pub fn install(
-        w: &gpui::Window,
+    /// Applies the resolver's decisions: commands enter the editor's queue,
+    /// declined keys return to the window, handled keys are forgotten.
+    fn effects(&mut self, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Dispatch {
+                    token,
+                    command,
+                    args,
+                    class,
+                } => {
+                    crate::telemetry::command(&command, pm_telemetry::Via::Shortcut);
+                    let _ = self.sender.try_send(Command {
+                        name: command,
+                        args,
+                        token: Some(token),
+                    });
+                    if class == Class::NeverDeclines {
+                        self.keys.remove(&token);
+                        self.typed.remove(&token);
+                    }
+                }
+                Effect::Replay(token) => {
+                    if let Some(event) = self.keys.remove(&token) {
+                        self.in_flight.insert(token, event);
+                        let posted = unsafe {
+                            PostMessageW(
+                                Some(self.hwnd),
+                                WM_SHELL_KEY_REPLAY,
+                                WPARAM(token as usize),
+                                LPARAM(0),
+                            )
+                        };
+                        if posted.is_err() {
+                            // A full or dying queue must not freeze every key
+                            // behind this one; the key is lost, its turn ends.
+                            self.in_flight.remove(&token);
+                            self.typed.remove(&token);
+                            let effects = self.resolver.replayed(token);
+                            self.effects(effects);
+                        }
+                    }
+                }
+                Effect::Consumed(token) => {
+                    self.keys.remove(&token);
+                    self.in_flight.remove(&token);
+                    self.typed.remove(&token);
+                }
+            }
+        }
+    }
+
+    /// One window's shell state; `install` registers and hooks it, while
+    /// tests can keep the state unregistered.
+    fn new(
+        hwnd: HWND,
+        scale: f64,
+        gpui_window: Option<gpui::AnyWindowHandle>,
         t: Tokens,
-    ) -> (Rc<RefCell<Self>>, async_channel::Receiver<Command>) {
-        let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(w)
-            .expect("gpui window handle")
-            .as_raw()
-        else {
-            panic!("Windows required")
-        };
-        let hwnd = HWND(handle.hwnd.get() as *mut _);
-        let scale = unsafe { GetDpiForWindow(hwnd) } as f64 / 96.;
-        let (sender, rx) = async_channel::unbounded();
-        let host = Rc::new(RefCell::new(Self {
+        sender: async_channel::Sender<Command>,
+    ) -> Self {
+        Self {
             hwnd,
             window: NativeWindow(hwnd),
             scale,
-            gpui_window: Cell::new(Some(w.window_handle())),
+            gpui_window: Cell::new(gpui_window),
             sender,
             window_id: Cell::new(0),
             document: RefCell::new((String::new(), String::new())),
@@ -363,7 +894,35 @@ impl Host {
             receiving_drops: 1,
             menubar_anchors: RefCell::new(vec![]),
             sheet: RefCell::new(None),
-        }));
+            resolver: Resolver::with(crate::keymap::current()),
+            contributed: Vec::new(),
+            next_token: 0,
+            keys: HashMap::new(),
+            in_flight: HashMap::new(),
+            typed: HashSet::new(),
+        }
+    }
+
+    pub fn install(
+        w: &gpui::Window,
+        t: Tokens,
+    ) -> (Rc<RefCell<Self>>, async_channel::Receiver<Command>) {
+        let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(w)
+            .expect("gpui window handle")
+            .as_raw()
+        else {
+            panic!("Windows required")
+        };
+        let hwnd = HWND(handle.hwnd.get() as *mut _);
+        let scale = unsafe { GetDpiForWindow(hwnd) } as f64 / 96.;
+        let (sender, rx) = async_channel::unbounded();
+        let host = Rc::new(RefCell::new(Self::new(
+            hwnd,
+            scale,
+            Some(w.window_handle()),
+            t,
+            sender,
+        )));
         HOSTS.with(|hosts| {
             hosts
                 .borrow_mut()
@@ -374,6 +933,7 @@ impl Host {
         {
             list.push(handle.hwnd.get());
         }
+        install_key_hook(hwnd);
         (host, rx)
     }
 
@@ -714,12 +1274,14 @@ impl Host {
     }
 
     /// Key-action bookkeeping used by review captures.
-    pub fn replayed(&mut self, _token: u64) {
-        pending("replayed");
+    pub fn replayed(&mut self, token: u64) {
+        let effects = self.resolver.replayed(token);
+        self.effects(effects);
     }
 
-    pub fn resolve(&mut self, _token: u64, _handled: bool) {
-        pending("resolve");
+    pub fn resolve(&mut self, token: u64, handled: bool) {
+        let effects = self.resolver.resolve(token, handled);
+        self.effects(effects);
     }
 
     /// The command palette, built as `native::Host::open_palette` builds it:
@@ -1168,9 +1730,15 @@ impl Host {
     /// Extension-contributed key bindings under `owner`.
     pub fn set_contributed_bindings(
         &mut self,
-        _owner: &str,
-        _bindings: impl IntoIterator<Item = crate::keyboard::Binding>,
+        owner: &str,
+        bindings: impl IntoIterator<Item = crate::keyboard::Binding>,
     ) {
+        self.contributed.retain(|b| !b.id.starts_with(owner));
+        self.add_bindings(
+            bindings
+                .into_iter()
+                .filter(|binding| !settings_accelerator(&crate::menu::accelerator(&binding.chord))),
+        );
     }
     /// The command-palette-style floating menu (`open_menu`): a searchable
     /// field-menu card under `anchor` (content points).
@@ -1594,10 +2162,28 @@ impl Host {
     pub fn place_cached_viewer(&mut self) -> bool {
         false
     }
+    /// Merges extension rows into the resolver's keymap, highest priority first.
+    pub fn add_bindings(&mut self, bindings: impl IntoIterator<Item = Binding>) {
+        self.contributed.extend(bindings);
+        self.rebuild_bindings(crate::keymap::current());
+    }
+
+    /// Rebuilds the resolver table from the app keymap plus contributed rows.
+    fn rebuild_bindings(&mut self, base: Vec<Binding>) {
+        self.resolver.bindings = base;
+        self.resolver
+            .bindings
+            .extend(self.contributed.iter().cloned());
+        self.resolver
+            .bindings
+            .sort_by_key(|b| std::cmp::Reverse(b.priority));
+    }
+
     /// A new keymap: keys resolve against `table`, and the menubar's rows
     /// show its chords (menus rebuild from `keymap::current()` on open).
-    pub fn set_keymap(&mut self, table: Vec<crate::keyboard::Binding>) {
-        crate::keymap::set_current(table);
+    pub fn set_keymap(&mut self, table: Vec<Binding>) {
+        crate::keymap::set_current(table.clone());
+        self.rebuild_bindings(table);
     }
     /// The container view native panels install under (`gpui`'s stand-in).
     pub fn native_container(&self) -> isize {
@@ -1709,5 +2295,119 @@ impl Host {
     /// The view hosting the viewer picture (HWND until panels exist).
     pub fn viewer_view(&self) -> isize {
         self.gpui
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_design::{Accessibility, Scheme};
+
+    /// A binding row in the extension-contributed shape.
+    fn binding(id: &str, chord: &str, command: &str, priority: i32) -> Binding {
+        Binding {
+            id: id.into(),
+            chord: chord.into(),
+            command: command.into(),
+            args: vec![],
+            priority,
+            in_fields: false,
+            repeat: false,
+            loose: false,
+        }
+    }
+
+    /// An unregistered host: enough state to exercise the resolver without a window.
+    fn test_host() -> (Host, async_channel::Receiver<Command>) {
+        let (sender, rx) = async_channel::unbounded();
+        (
+            Host::new(
+                HWND::default(),
+                1.,
+                None,
+                Tokens::new(Scheme::Dark, Accessibility::default()),
+                sender,
+            ),
+            rx,
+        )
+    }
+
+    /// Contributed rows join the resolver, replace only their owner, and
+    /// never take Settings' primary-comma chord.
+    #[test]
+    fn contributed_bindings_merge_replace_and_protect_settings() {
+        let (mut host, _) = test_host();
+        let open = binding("acme.open", "ctrl+alt+f24", "acmeOpen", 900);
+        let settings = binding("acme.settings", "cmd+,", "acmeSettings", 1000);
+        let ctrl_settings = binding("acme.ctrlSettings", "ctrl+,", "acmeCtrlSettings", 1000);
+        host.set_contributed_bindings("acme", vec![open.clone(), settings, ctrl_settings]);
+
+        assert_eq!(host.contributed, vec![open.clone()]);
+        assert!(host.resolver.bindings.contains(&open));
+        assert!(
+            !host
+                .resolver
+                .bindings
+                .iter()
+                .any(|b| b.command == "acmeSettings" || b.command == "acmeCtrlSettings")
+        );
+
+        let close = binding("acme.close", "ctrl+alt+f23", "acmeClose", 800);
+        host.set_contributed_bindings("acme", vec![close.clone()]);
+        assert_eq!(host.contributed, vec![close.clone()]);
+        assert!(!host.resolver.bindings.contains(&open));
+        assert!(host.resolver.bindings.contains(&close));
+    }
+
+    /// Shifted number and punctuation rows use the physical key names the
+    /// keymap carries, while Shift-= remains the literal plus shortcut.
+    #[test]
+    fn shifted_scan_keys_match_the_keymap_shape() {
+        assert_eq!(shifted_scan_key("*".into(), 0x09, true), "8");
+        assert_eq!(shifted_scan_key("?".into(), 0x35, true), "/");
+        assert_eq!(shifted_scan_key("+".into(), 0x0d, true), "+");
+        assert_eq!(shifted_scan_key("*".into(), 0x09, false), "*");
+    }
+
+    /// A dispatched extension shortcut stays pending until `Host::resolve`
+    /// consumes the editor's handled answer.
+    #[test]
+    fn resolve_consumes_handled_extension_shortcut() {
+        let (mut host, rx) = test_host();
+        host.set_contributed_bindings(
+            "acme",
+            vec![binding("acme.open", "ctrl+alt+f24", "acmeOpen", 900)],
+        );
+        let token = 1;
+        host.keys.insert(
+            token,
+            PendingKey {
+                wparam: WPARAM(0),
+                lparam: LPARAM(0),
+                chars: None,
+                keyboard_state: [0; 256],
+                up: false,
+                sys: false,
+            },
+        );
+        let effects = host.resolver.submit(Key {
+            token,
+            chord: "ctrl+alt+f24".into(),
+            field: false,
+            repeat: false,
+            up: false,
+            compat: false,
+        });
+        host.effects(effects);
+
+        let command = rx.try_recv().expect("extension command dispatched");
+        assert_eq!(command.name, "acmeOpen");
+        assert_eq!(command.token, Some(token));
+        assert!(host.keys.contains_key(&token));
+        assert!(host.resolver.busy());
+
+        host.resolve(token, true);
+        assert!(!host.keys.contains_key(&token));
+        assert!(!host.resolver.busy());
     }
 }
