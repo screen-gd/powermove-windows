@@ -859,16 +859,30 @@ fn parent_candidates<'a>(
             pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref())
         })
         .is_some_and(|comp| {
+            let mut schema = None;
+            let mut positions = [None; 2];
             pm_kernel::model::layers_of(comp)
                 .enumerate()
                 .all(|(i, node)| {
-                    layers.get(i).is_some_and(|row| row.index == i)
-                        && ["parent", "group"].iter().all(|key| {
-                            node.get(key).is_none_or(|value| {
-                                matches!(value.kind(), pm_model::NodeKind::Null)
-                                    || crate::node_string(value).is_some()
+                    let plain = match node.kind() {
+                        pm_model::NodeKind::Object(map) => {
+                            if schema != Some(map.schema_id()) {
+                                schema = Some(map.schema_id());
+                                positions = ["parent", "group"]
+                                    .map(|field| map.position(field.as_bytes()));
+                            }
+                            positions.into_iter().all(|position| {
+                                position
+                                    .and_then(|position| map.value_at(position))
+                                    .is_none_or(|value| {
+                                        matches!(value.kind(), pm_model::NodeKind::Null)
+                                            || crate::node_string(value).is_some()
+                                    })
                             })
-                        })
+                        }
+                        _ => true,
+                    };
+                    layers.get(i).is_some_and(|row| row.index == i) && plain
                 })
         });
     if by_id.len() != layers.len() || !plain_relations {
@@ -892,19 +906,24 @@ fn parent_candidates<'a>(
     }
 
     let mut groups = vec![None; layers.len()];
-    let mut members = vec![Vec::new(); layers.len()];
-    let mut followers = vec![Vec::new(); layers.len()];
+    let none = usize::MAX;
+    let mut member_head = vec![none; layers.len()];
+    let mut member_next = vec![none; layers.len()];
+    let mut follower_head = vec![none; layers.len()];
+    let mut follower_next = vec![none; layers.len()];
     let lookup = |id: Option<&str>| {
         id.filter(|id| !id.is_empty())
             .and_then(|id| by_id.get(id).copied())
     };
     for (i, layer) in layers.iter().enumerate() {
         if let Some(parent) = lookup(layer.parent.as_deref()) {
-            followers[parent].push(i);
+            follower_next[i] = follower_head[parent];
+            follower_head[parent] = i;
         }
         if let Some(group) = lookup(layer.group.as_deref()).filter(|&g| layers[g].kind == "group") {
             groups[i] = Some(group);
-            members[group].push(i);
+            member_next[i] = member_head[group];
+            member_head[group] = i;
         }
     }
     // wouldCycle rejects the child's enclosing groups outright. It also
@@ -936,7 +955,11 @@ fn parent_candidates<'a>(
         if std::mem::replace(&mut visited[i], true) {
             continue;
         }
-        pending.extend(members[i].iter().copied());
+        let mut member = member_head[i];
+        while member != none {
+            pending.push(member);
+            member = member_next[member];
+        }
         if !std::mem::replace(&mut targets[i], true) {
             queue.push_back((i, 0));
         }
@@ -946,10 +969,12 @@ fn parent_candidates<'a>(
         if depth == 255 {
             continue;
         }
-        for &follower in &followers[i] {
+        let mut follower = follower_head[i];
+        while follower != none {
             if !std::mem::replace(&mut targets[follower], true) {
                 queue.push_back((follower, depth + 1));
             }
+            follower = follower_next[follower];
         }
     }
     layers
