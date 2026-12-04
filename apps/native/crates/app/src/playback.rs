@@ -953,6 +953,14 @@ impl FrameOutline {
 #[cfg(windows)]
 fn tick(v: &mut Controller, cx: &mut Context<Controller>, feed: &mut FeedLoop) -> bool {
     let Some(viewer) = &v.viewer else {
+        // A closed project (Home stays in the window) leaves no playhead.
+        v.host.borrow().overlay.borrow_mut().timecode = None;
+        if let Some(p) = &mut feed.playhead {
+            p.hide();
+        }
+        if let Some(s) = &mut feed.skimmer {
+            s.hide();
+        }
         return false;
     };
     let (status, _) = viewer.tick_and_status(None);
@@ -1046,6 +1054,27 @@ fn tick(v: &mut Controller, cx: &mut Context<Controller>, feed: &mut FeedLoop) -
                 host.tokens.metrics,
             )
         };
+        // The header's time: the slot is measured once per timecode size,
+        // never per tick; no slot on screen (or its field open), no time.
+        if feed
+            .slot
+            .as_ref()
+            .is_none_or(|(size, _)| *size != tokens.typography.timecode)
+        {
+            feed.slot = Some((tokens.typography.timecode, timecode_slot(&tokens)));
+        }
+        let slot = &feed.slot.as_ref().unwrap().1;
+        overlay.borrow_mut().timecode = geometry
+            .and_then(|(r, _)| {
+                v.builtins
+                    .views
+                    .get("timeline")?
+                    .read(cx)
+                    .timeline_timecode_bounds(px(r.x + r.w), px(slot.w))
+            })
+            .map(|b| {
+                timecode_overlay(b, slot, timecode_label(v.rate, head_time.get()), &tokens)
+            });
         let playhead = feed
             .playhead
             .get_or_insert_with(|| crate::playhead::Playhead::new(overlay.clone(), ()));
@@ -1106,6 +1135,7 @@ fn tick(v: &mut Controller, cx: &mut Context<Controller>, feed: &mut FeedLoop) -
     } else if v.builtins.timeline_place.is_none() {
         // No clock yet (or none any more): nothing of a timeline that is
         // not on screen.
+        v.host.borrow().overlay.borrow_mut().timecode = None;
         if let Some(p) = &mut feed.playhead {
             p.hide();
         }
@@ -1130,6 +1160,74 @@ struct FeedLoop {
     /// The playhead and skimmer, placed each tick on the window's overlay.
     playhead: Option<crate::playhead::Playhead>,
     skimmer: Option<crate::playhead::Skimmer>,
+    /// The timecode slot, with the timecode size it was measured at.
+    slot: Option<(f32, Slot)>,
+}
+
+/// The label the timeline's live time shows at `ticks`: the macOS feed's
+/// (`PlaybackLayers::update`), drop-frame at 29.97 and 59.94.
+#[cfg(windows)]
+fn timecode_label(rate: pm_time::Rate, ticks: i64) -> String {
+    pm_time::timecode::TimecodeFormat::for_rate(rate).format(rate.frame_of(ticks))
+}
+
+/// The timeline's time in its header slot `bounds`, placed as the macOS
+/// timecode layer: a `slot`-sized box at the slot's left, centred on it
+/// vertically, in the paused readout's text ink.
+#[cfg(windows)]
+fn timecode_overlay(
+    bounds: Bounds<Pixels>,
+    slot: &Slot,
+    code: String,
+    t: &pm_design::Tokens,
+) -> pm_shell::overlay::Timecode {
+    pm_shell::overlay::Timecode {
+        rect: [
+            f32::from(bounds.left()),
+            f32::from(bounds.center().y) - slot.h / 2.,
+            slot.w,
+            slot.h,
+        ],
+        code,
+        text_size: t.typography.timecode,
+        weight: t.typography.medium_weight,
+        ink: t.colors.text,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod timecode_overlay_tests {
+    use super::{Slot, timecode_label, timecode_overlay};
+    use pm_time::Rate;
+
+    /// The label is the macOS layer's: non-drop at whole rates, drop-frame
+    /// (`;`) at 29.97, where minute one opens on frame 2.
+    #[test]
+    fn the_label_matches_the_macos_layer() {
+        assert_eq!(timecode_label(Rate::FPS_24, 0), "00:00:00:00");
+        let ninety = Rate::FPS_24.frame_start(90 * 24 + 12).unwrap();
+        assert_eq!(timecode_label(Rate::FPS_24, ninety), "00:01:30:12");
+        let minute = Rate::FPS_29_97.frame_start(1800).unwrap();
+        assert_eq!(timecode_label(Rate::FPS_29_97, minute), "00:01:00;02");
+    }
+
+    /// The box sits at the slot's left, centred on it, slot-sized, in the
+    /// timecode size, medium weight and the text ink.
+    #[test]
+    fn the_box_follows_the_header_slot() {
+        let t = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+        let slot = Slot { w: 80., h: 16. };
+        let bounds = gpui::Bounds::new(
+            gpui::point(gpui::px(200.), gpui::px(10.)),
+            gpui::size(gpui::px(90.), gpui::px(24.)),
+        );
+        let tc = timecode_overlay(bounds, &slot, "00:00:01:00".into(), &t);
+        assert_eq!(tc.rect, [200., 14., 80., 16.]);
+        assert_eq!(tc.code, "00:00:01:00");
+        assert_eq!(tc.text_size, t.typography.timecode);
+        assert_eq!(tc.weight, t.typography.medium_weight);
+        assert_eq!(tc.ink, t.colors.text);
+    }
 }
 
 /// The `on_next_frame` link of `install`'s frame chain: one status tick per
@@ -1162,7 +1260,8 @@ fn frame_step(
 /// in the viewer hole, and forwards the same status the mac feed forwards.
 /// Ticking is frame-driven while playing (one tick per drawn frame via
 /// `on_next_frame`); a ~100 ms heartbeat covers pauses and scrubbing. The
-/// overlays (playhead, timecode, skimmer, placeholder) stay pending.
+/// playhead, timecode and skimmer paint from the shell's overlay; the
+/// placeholder stays pending.
 #[cfg(windows)]
 pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let weak = entity.downgrade();
@@ -1173,6 +1272,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
             armed: false,
             playhead: None,
             skimmer: None,
+            slot: None,
         }));
         loop {
             cx.background_executor()
