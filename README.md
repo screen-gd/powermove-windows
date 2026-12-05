@@ -9,11 +9,13 @@
 
 **The video editor that lets you do *anything*.**
 
-Make it yours while you edit. A free, open-source motion and video editor for Apple silicon Macs —<br>
-ask an agent to build any effect, tool, or panel right inside the app.
+> **Unofficial Community Windows Port:** This repository is a community-maintained Windows (x64) port of [iterative-computer/powermove](https://github.com/iterative-computer/powermove), built from the upstream macOS source under the AGPL-3.0-or-later license. It is not affiliated with or officially supported by Iterative Computer. Please report Windows port issues here rather than upstream.
 
-[Website](https://trypowermove.com) · [Download for Mac](https://github.com/iterative-computer/powermove/releases/latest) · [Discord](https://discord.gg/5N7Pum4bEN) · [Sponsor](https://opencollective.com/iterative-computer)
+Make it yours while you edit. A free, open-source motion and video editor originally built for Apple silicon Macs, now ported to Windows x64: ask an agent to build any effect, tool, or panel right inside the app.
 
+[Upstream Repo](https://github.com/iterative-computer/powermove) · [Website](https://trypowermove.com) · [Download for Mac (Official)](https://github.com/iterative-computer/powermove/releases/latest) · [Discord](https://discord.gg/5N7Pum4bEN) · [Sponsor Upstream](https://opencollective.com/iterative-computer)
+
+[![Windows x64 (Community Port)](https://img.shields.io/badge/Windows-x64%20Community%20Port-0078D4?style=flat-square&logo=windows)](https://github.com/screen-gd/powermove-windows)
 [![macOS on Apple silicon](https://img.shields.io/badge/macOS-Apple%20silicon-111111?style=flat-square&logo=apple)](https://trypowermove.com)
 [![Rust 1.96.1](https://img.shields.io/badge/Rust-1.96.1-111111?style=flat-square&logo=rust)](apps/native/rust-toolchain.toml)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-111111?style=flat-square)](LICENSE)
@@ -196,6 +198,91 @@ docs/            Design language, engine and native architecture notes, telemetr
 </details>
 
 ## Build from source
+
+Powermove builds on **Windows 10/11 (x64)** (this community port) and **macOS 14 or later on Apple silicon** (upstream). macOS code paths remain intact under `#[cfg(target_os = "macos")]`.
+
+### Windows (x64)
+
+#### What works on Windows
+
+Every major subsystem is ported natively with no Electron or Chromium:
+
+| Subsystem | macOS (upstream) | Windows (this port) |
+| --- | --- | --- |
+| GPU & compositor | Metal + `CAMetalLayer` | Direct3D 12 + DXGI/D3D11 shared texture presentation |
+| UI & windowing | `gpui_macos` + AppKit | `gpui_windows` + Win32 chrome, tabs, menus, sheets, popout & Studio 3D panes |
+| Fonts & text | CoreText | DirectWrite (including live timeline timecode & IME/spell-check) |
+| Images & color | ImageIO + ColorSync | WIC + Little CMS + built-in HEIC, gain map, TGA, and PSD readers |
+| Video decode | VideoToolbox | D3D11VA hardware decode + pinned LGPL FFmpeg software fallback |
+| Video export & proxies | AVAssetWriter / VideoToolbox | Media Foundation (`h264_mf`, `hevc_mf` Main10) + `prores_ks` + WebM + PCM/AAC |
+| Audio | CoreAudio (`cpal`) | WASAPI (`cpal`) |
+| Networking & extensions | `NSURLSession` + WKWebView + V8 | WinHTTP streaming + WebView2 panels/modals/captures + V8 Store helper (Job Object) |
+| Built-in Aero agent | Zig `libfx_core` (arm64) | Zig `libfx_core` (`x86_64-windows-msvc`, `--features require-core`) |
+| Speech to text | `libtranscribe.dylib` (Metal) | `transcribe.dll` (`@transcribe-cpp/win32-x64-cpu-vulkan`) |
+| Secrets, files & updates | Keychain, `NSFileCoordinator`, Sparkle | Credential Manager, Recycle Bin + lock files, GitHub Releases update checks, Inno Setup installer |
+
+**Known Windows differences:**
+- HEVC with alpha and Dolby Vision 8.4 RPUs are macOS-only and refused cleanly on Windows (use ProRes 4444 for alpha).
+- Viewer presentation currently blits to 8-bit SDR (no 10-bit/HDR display output yet), and D3D11VA hardware decode stages through CPU memory before D3D12 upload.
+- Store helper confinement uses a Windows Job Object rather than a full AppContainer filesystem/network sandbox.
+
+#### Prerequisites
+
+- Visual Studio 2022 Build Tools with the C++ desktop workload
+- [rustup](https://rustup.rs) (**Rust 1.96.1** MSVC, pinned in `rust-toolchain.toml`)
+- [bun](https://bun.sh) **1.3.14**
+- LLVM (`libclang` for `bindgen`), NASM, CMake, Ninja, Python 3.12, MSYS2 (`C:\msys64`, UCRT64 toolchain for FFmpeg), and [gitleaks](https://github.com/gitleaks/gitleaks)
+- [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install --id JRSoftware.InnoSetup -e`) to build the `.exe` installer
+
+#### 1. Environment and JavaScript dependencies (PowerShell)
+
+```powershell
+. engine/env.ps1
+
+bun install --frozen-lockfile
+foreach ($d in 'v4','compat','remote-dom') {
+  Push-Location "apps/native/js/$d"; bun install --frozen-lockfile; Pop-Location
+}
+```
+
+#### 2. Pinned native dependencies (one-time)
+
+```powershell
+# LGPL-only FFmpeg + MSVC import libraries
+powershell -File engine/third_party/ffmpeg/build-windows.ps1
+
+# DirectX Shader Compiler (dxcompiler.dll, dxil.dll)
+powershell -File engine/third_party/dxc/fetch-windows.ps1
+
+# Pinned Zig 0.17.1 for Aero's core
+powershell -File apps/native/vendor/fx/install-zig.ps1
+
+# Pinned transcribe.cpp Windows CPU/Vulkan runtime
+powershell -File apps/native/scripts/fetch-transcribe-windows.ps1
+```
+
+#### 3. Build, run, and package
+
+```powershell
+# Development build
+Push-Location apps/native
+cargo build --locked -p pm-native-app
+cargo build --locked -p pm-runtime-v8 --bin pm-store-helper
+cargo build --locked -p pm-glsl --bin pm-glsl-compiler
+Pop-Location
+
+# Run dev build (dev builds require an isolated --profile folder)
+apps\native\target\debug\powermove-native.exe --profile "$env:TEMP\powermove-dev"
+
+# Build release dist folder + per-user Windows installer
+# Writes dist\windows\Powermove\Powermove.exe and
+# dist\windows\Powermove-<version>-windows-x64-setup.exe
+powershell -File apps/native/scripts/package-windows.ps1
+```
+
+---
+
+### macOS (Apple silicon)
 
 Powermove builds on **macOS 14 or later on Apple silicon**. Prerequisites:
 
