@@ -37,6 +37,7 @@ const MAX_LETTER_GAP: f64 = 0.3;
 /// A word this long after the one before starts at the sound's rise.
 const SNAP_PAUSE: f64 = 0.12;
 
+#[cfg(target_os = "macos")]
 #[allow(non_snake_case)]
 mod blas {
     #[link(name = "Accelerate", kind = "framework")]
@@ -58,6 +59,63 @@ mod blas {
             ldc: i32,
         );
         pub fn erff(x: f32) -> f32;
+    }
+}
+/// Portable BLAS-shaped calls for platforms without Accelerate. The two
+/// layouts the model uses are row-major `b[k×n]` (`tb = 111`) and a PyTorch
+/// weight row-major as `b[n×k]` (`tb = 112`); matrixmultiply's strides read
+/// the second as `bᵀ` without a transpose copy. Its threading feature uses
+/// the machine's physical cores, as Accelerate does.
+#[cfg(not(target_os = "macos"))]
+#[allow(non_snake_case)]
+mod blas {
+    pub unsafe fn cblas_sgemm(
+        order: i32,
+        ta: i32,
+        tb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: *const f32,
+        lda: i32,
+        b: *const f32,
+        ldb: i32,
+        beta: f32,
+        c: *mut f32,
+        ldc: i32,
+    ) {
+        assert_eq!((order, ta), (101, 111), "row-major untransposed a only");
+        let (m, n, k) = (m as usize, n as usize, k as usize);
+        let (rsb, csb) = match tb {
+            111 => (ldb as isize, 1),
+            112 => (1, ldb as isize),
+            _ => panic!("unsupported transpose flag {tb}"),
+        };
+        // SAFETY: the caller's CBLAS contract guarantees the matrices live
+        // for the call and `c` does not alias them. The strides above expose
+        // exactly the same row-major layouts to matrixmultiply.
+        unsafe {
+            matrixmultiply::sgemm(
+                m,
+                k,
+                n,
+                alpha,
+                a,
+                lda as isize,
+                1,
+                b,
+                rsb,
+                csb,
+                beta,
+                c,
+                ldc as isize,
+                1,
+            );
+        }
+    }
+    pub unsafe fn erff(x: f32) -> f32 {
+        libm::erff(x)
     }
 }
 /// `c[m×n] = a[m×k] · bᵀ` with `b` stored `[n×k]` (a PyTorch weight), row-major.

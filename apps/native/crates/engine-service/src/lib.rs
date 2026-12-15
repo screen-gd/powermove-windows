@@ -5535,7 +5535,7 @@ impl Headless {
             });
             match rendered {
                 Ok(_) => {
-                    objc2::rc::autoreleasepool(|_| {
+                    crate::autoreleasepool(|_| {
                         self.engine.govern_memory();
                         self.engine.poll();
                     });

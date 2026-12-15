@@ -37,7 +37,7 @@ pub fn member_stamp(path: &Path) -> MemberStamp {
     std::fs::metadata(path)
         .ok()
         .filter(|m| m.is_file())
-        .map(|m| FileVersion::read(&m))
+        .and_then(|_| FileVersion::of(path))
 }
 
 /// The member generation of `sequence`: a digest of every numbered file's

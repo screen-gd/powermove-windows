@@ -247,11 +247,12 @@ mod tests {
         std::fs::create_dir_all(repo.join("blobs")).unwrap();
         std::fs::create_dir_all(&snapshot).unwrap();
         std::fs::write(repo.join("blobs").join(&file.sha256), bytes).unwrap();
-        std::os::unix::fs::symlink(
-            format!("../../blobs/{}", file.sha256),
-            snapshot.join(&file.name),
-        )
-        .unwrap();
+        let target = format!("../../blobs/{}", file.sha256);
+        let link = snapshot.join(&file.name);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&target, &link).unwrap();
         std::fs::create_dir_all(home.join(HANDY_SUPPORT)).unwrap();
         snapshot.join(&file.name)
     }

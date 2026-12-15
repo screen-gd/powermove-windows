@@ -11,6 +11,8 @@
 //! no network). People never see these words: the app says "history",
 //! "version" and "undo".
 pub use gix::ObjectId;
+#[cfg(unix)]
+use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
 use gix::{
     bstr::{BString, ByteSlice},
     objs::tree::{Entry, EntryKind},
@@ -18,8 +20,6 @@ use gix::{
 use std::{
     collections::BTreeMap,
     fs,
-    os::fd::AsRawFd,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -148,7 +148,10 @@ pub fn read_folder(folder: &Path) -> Result<Files> {
                     ));
                 }
                 let data = fs::read(entry.path())?;
+                #[cfg(unix)]
                 let executable = meta.permissions().mode() & 0o111 != 0;
+                #[cfg(windows)]
+                let executable = false;
                 out.insert(path, File { data, executable });
             }
         }
@@ -184,7 +187,10 @@ pub fn stamp(folder: &Path) -> u64 {
             };
             name.hash(hasher);
             meta.len().hash(hasher);
+            #[cfg(unix)]
             meta.permissions().mode().hash(hasher);
+            #[cfg(windows)]
+            meta.permissions().readonly().hash(hasher);
             meta.modified().ok().hash(hasher);
             if meta.is_dir() {
                 walk(&entry.path(), hasher);
@@ -263,7 +269,10 @@ impl History {
             .read(true)
             .write(true)
             .open(self.root.join(".lock"))?;
+        #[cfg(windows)]
+        file.lock()?;
         // SAFETY: flock on a descriptor this function owns.
+        #[cfg(unix)]
         while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
             let error = std::io::Error::last_os_error();
             if error.kind() != std::io::ErrorKind::Interrupted {

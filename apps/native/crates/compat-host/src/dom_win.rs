@@ -90,7 +90,7 @@ struct Shared {
     ready: Cell<bool>,
     closed: Cell<bool>,
     geometry_dirty: Cell<bool>,
-    fonts: RefCell<BTreeMap<String, std::sync::Arc<[u8]>>>,
+    fonts: RefCell<BTreeMap<String, crate::SharedBytes>>,
     canvases: RefCell<crate::canvas::CanvasResources>,
     environment: RefCell<Option<ICoreWebView2Environment>>,
     web: RefCell<Option<ICoreWebView2>>,
@@ -1257,6 +1257,7 @@ struct PanelMirror {
     page: Box<MacDomHost>,
     sequence: u64,
     theme_applied: bool,
+    custom_css_sent: bool,
     batches: VecDeque<(Batch, Option<u64>)>,
     canvases: BTreeMap<u64, CanvasFrame>,
 }
@@ -1270,8 +1271,12 @@ impl PanelMirror {
         feedback: &PanelFeedback,
         theme: Option<&(String, pm_design::Scheme)>,
         theme_revision: u64,
+        custom_css: Option<&str>,
         fonts: &[PageFace],
     ) {
+        if !self.custom_css_sent {
+            self.custom_css_sent = self.page.send_custom_css(custom_css).is_ok();
+        }
         if !self.theme_applied
             && let Some((css, scheme)) = theme
         {
@@ -1310,6 +1315,7 @@ struct PanelRenderers {
     fonts: BTreeMap<String, PageFace>,
     theme: Option<(String, pm_design::Scheme)>,
     theme_revision: u64,
+    custom_css: Option<String>,
     /// The published document the renderers show (`doc_id`, `revision`).
     /// The Mac keys its bitmap cache by it; Windows keeps warm renderers
     /// live instead of bitmaps, so it is only recorded.
@@ -1572,6 +1578,41 @@ impl MacDomHost {
             "scheme": if scheme == pm_design::Scheme::Dark { "dark" } else { "light" },
         }))
     }
+    /// Send one custom stylesheet through the remote-DOM channel. The page
+    /// installs it as `pm-agent-custom-css`; an empty sheet removes it.
+    fn send_custom_css(&self, css: Option<&str>) -> Result<()> {
+        let normalized = css.map(str::trim).filter(|s| !s.is_empty());
+        self.shared.send(json!({
+            "kind": "custom_css",
+            "css": normalized.unwrap_or(""),
+        }))
+    }
+
+    /// Injects or removes custom CSS across this page and every live or warm
+    /// panel renderer. Mirrors resend it when the sheet changes.
+    pub fn set_custom_css(&mut self, css: Option<&str>) {
+        let normalized = css
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(renderers) = self.renderers.as_mut() {
+            let changed = renderers.custom_css != normalized;
+            renderers.custom_css = normalized.clone();
+            if changed {
+                for mirror in renderers
+                    .views
+                    .values_mut()
+                    .chain(renderers.warm.panes().map(|(_, pane)| pane))
+                {
+                    mirror.custom_css_sent = mirror
+                        .page
+                        .send_custom_css(normalized.as_deref())
+                        .is_ok();
+                }
+            }
+        }
+        let _ = self.send_custom_css(normalized.as_deref());
+    }
     /// Read exactly one rendered page node; nothing supplied by an extension
     /// or caller executes. Invoke on the main thread and poll the ticket.
     pub fn inspect_capture(
@@ -1683,6 +1724,37 @@ impl MacDomHost {
         };
         self.snapshot(self.generation(), Some(crop))
     }
+    /// One panel's pixels inside `rect` (window points, top-left origin):
+    /// captures the per-panel renderer when panel renderers are active,
+    /// otherwise crops the shared page at `rect`.
+    pub fn capture_panel_png(&self, panel: &str, rect: Rect) -> Result<CaptureTicket<Vec<u8>>> {
+        if let Some(renderers) = &self.renderers {
+            let mirror = renderers.views.get(panel).ok_or(Error::Backpressure)?;
+            if !mirror.page.panel_is_attached() {
+                return Err(Error::Backpressure);
+            }
+            return mirror.page.capture_rect_png(rect);
+        }
+        self.capture_rect_png(rect)
+    }
+
+    /// Whether `capture_panel_png(panel, rect)` has an attached, painted,
+    /// current renderer for `panel` at `rect`.
+    pub fn panel_capture_ready(&self, panel: &str, rect: Rect) -> bool {
+        if let Some(renderers) = &self.renderers {
+            return renderers.views.get(panel).is_some_and(|mirror| {
+                mirror.page.shared.ready.get()
+                    && mirror.batches.is_empty()
+                    && mirror.page.panel_is_attached()
+                    && mirror
+                        .page
+                        .panel_frame
+                        .is_some_and(|(body, _)| body.w == rect.w && body.h == rect.h)
+            });
+        }
+        self.shared.ready.get()
+    }
+
     /// A preview of the view, cut to `crop` (view DIPs) when given.
     fn snapshot(&self, generation: Generation, crop: Option<Rect>) -> Result<CaptureTicket<Vec<u8>>> {
         if !self.shared.ready.get() {
@@ -1803,6 +1875,7 @@ impl MacDomHost {
             fonts: BTreeMap::new(),
             theme: None,
             theme_revision: 0,
+            custom_css: None,
             revision: None,
         });
     }
@@ -2044,6 +2117,7 @@ impl MacDomHost {
                 page: Box::new(page),
                 sequence: 0,
                 theme_applied: false,
+                custom_css_sent: false,
                 batches,
                 canvases: renderers
                     .canvases
@@ -2056,6 +2130,7 @@ impl MacDomHost {
                 &renderers.feedback,
                 renderers.theme.as_ref(),
                 renderers.theme_revision,
+                renderers.custom_css.as_deref(),
                 &fonts,
             );
             renderers.views.insert(id.clone(), mirror);
@@ -2074,6 +2149,7 @@ impl MacDomHost {
                 &renderers.feedback,
                 renderers.theme.as_ref(),
                 renderers.theme_revision,
+                renderers.custom_css.as_deref(),
                 &fonts,
             );
             if mirror.batches.is_empty() {

@@ -1122,7 +1122,7 @@ impl Store {
 }
 /// The system curl, with curl configuration disabled by its `-q` flag.
 /// Windows ships curl.exe in System32 and resolves it by name.
-fn curl_command() -> &'static str {
+pub(crate) fn curl_command() -> &'static str {
     if cfg!(windows) {
         "curl"
     } else {
@@ -1643,6 +1643,7 @@ mod tests {
     }
     /// Bytes of `path` no other file shares (APFS `ATTR_CMNEXT_PRIVATESIZE`):
     /// none for a fresh clone, all of them for a copy.
+    #[cfg(target_os = "macos")]
     fn private_bytes(path: &Path) -> u64 {
         use std::os::unix::ffi::OsStrExt;
         #[repr(C)]
@@ -1693,13 +1694,23 @@ mod tests {
     }
     /// What a person sees of another app's file: its bytes, size, time and mode.
     fn fingerprint(path: &Path) -> (String, u64, std::time::SystemTime, u32) {
-        use std::os::unix::fs::PermissionsExt;
         let meta = std::fs::metadata(path).unwrap();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode()
+        };
+        #[cfg(windows)]
+        let mode = if meta.permissions().readonly() {
+            0o444
+        } else {
+            0o666
+        };
         (
             format!("{:x}", Sha256::digest(std::fs::read(path).unwrap())),
             meta.len(),
             meta.modified().unwrap(),
-            meta.permissions().mode(),
+            mode,
         )
     }
     fn hex_home(root: &Path, model: &Model, bytes: &[u8]) -> (PathBuf, PathBuf) {
@@ -1726,6 +1737,7 @@ mod tests {
     }
     /// A model Hex already has is offered, then cloned (sharing its blocks)
     /// and checked; Hex's file stays exactly as it was, through our delete too.
+    #[cfg(target_os = "macos")]
     #[test]
     fn another_apps_model_is_cloned_and_verified_and_left_alone() {
         let root = scratch("found-clone");
@@ -1808,6 +1820,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     /// The clone helper: a clone on one volume, and never a write to the source.
+    #[cfg(target_os = "macos")]
     #[test]
     fn taking_a_file_clones_it() {
         let root = scratch("take");

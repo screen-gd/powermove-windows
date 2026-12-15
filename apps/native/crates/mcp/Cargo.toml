@@ -18,7 +18,7 @@ pm-shell = { path = "../shell" }
 pm-design = { path = "../design" }
 pm-builtins = { path = "../builtins" }
 pm-text = { path = "../../../../engine/crates/pm-text", default-features = false, features = ["system"] }
-pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
+pm-runtime-v8 = { path = "../runtime-v8" }
 pm-ext-history = { path = "../ext-history" }
 pm-model = { path = "../../../../engine/crates/pm-model" }
 pm-captions = { path = "../../../../engine/crates/pm-captions" }
@@ -32,10 +32,14 @@ sha2 = "0.10"
 base64 = "0.22"
 png = "0.18"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
+    "Win32_Networking_WinSock",
     "Win32_System_Threading",
 ] }
 

@@ -183,9 +183,102 @@ impl Stream {
         socket!(self, stream => stream.shutdown(how))
     }
 
-    fn fd(&self) -> std::os::fd::RawFd {
-        use std::os::fd::AsRawFd;
-        socket!(self, stream => stream.as_raw_fd())
+    /// The numeric socket the client watch polls. Unix file descriptors and
+    /// Windows SOCKETs both fit losslessly in `usize`.
+    fn raw_socket(&self) -> usize {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            socket!(self, stream => stream.as_raw_fd() as usize)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            match self {
+                Self::Tcp(stream) => stream.as_raw_socket() as usize,
+            }
+        }
+    }
+}
+
+/// One client-watch wait: no socket event yet, bytes arrived, or the socket
+/// is gone or broken.
+enum ClientPoll {
+    Wait,
+    Data,
+    Lost,
+}
+
+/// Waits up to 200 ms for the client socket, then peeks without consuming.
+#[cfg(unix)]
+fn poll_client(fd: usize) -> ClientPoll {
+    let mut poll = libc::pollfd {
+        fd: fd as _,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd for an fd the connection holds open.
+    let ready = unsafe { libc::poll(&mut poll, 1, 200) };
+    if ready <= 0 {
+        return ClientPoll::Wait;
+    }
+    let mut byte = 0u8;
+    // SAFETY: peeks at most one byte into a local; nothing is consumed.
+    let n = unsafe {
+        libc::recv(
+            fd as _,
+            (&raw mut byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if n > 0 {
+        return ClientPoll::Data;
+    }
+    let would_block = n < 0
+        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
+    if n == 0 || (n < 0 && !would_block) {
+        ClientPoll::Lost
+    } else {
+        ClientPoll::Wait
+    }
+}
+
+/// See the Unix variant. Winsock `select` supplies the same wait; `recv`
+/// with `MSG_PEEK` leaves any request bytes for the connection reader.
+#[cfg(windows)]
+fn poll_client(socket: usize) -> ClientPoll {
+    use windows::Win32::Networking::WinSock::{
+        FD_SET, MSG_PEEK, SOCKET, TIMEVAL, WSAEWOULDBLOCK, WSAGetLastError, recv, select,
+    };
+    let socket = SOCKET(socket);
+    let mut set = FD_SET::default();
+    set.fd_count = 1;
+    set.fd_array[0] = socket;
+    let timeout = TIMEVAL {
+        tv_sec: 0,
+        tv_usec: 200_000,
+    };
+    // SAFETY: `set` and `timeout` are live for the synchronous call, and the
+    // connection owns the socket for longer than the watch.
+    let ready = unsafe { select(0, Some(&raw mut set), None, None, Some(&raw const timeout)) };
+    if ready <= 0 {
+        return ClientPoll::Wait;
+    }
+    let mut byte = [0u8; 1];
+    // SAFETY: one byte of live output storage; `MSG_PEEK` consumes nothing.
+    let n = unsafe { recv(socket, &mut byte, MSG_PEEK) };
+    if n > 0 {
+        return ClientPoll::Data;
+    }
+    if n == 0 {
+        return ClientPoll::Lost;
+    }
+    // SAFETY: called immediately after the failing Winsock call on this thread.
+    if unsafe { WSAGetLastError() } == WSAEWOULDBLOCK {
+        ClientPoll::Wait
+    } else {
+        ClientPoll::Lost
     }
 }
 
@@ -200,36 +293,21 @@ struct ClientWatch {
 impl ClientWatch {
     fn start(stream: &Stream, lost: Arc<AtomicBool>) -> Self {
         let done = Arc::new(AtomicBool::new(false));
-        let fd = stream.fd();
+        let socket = stream.raw_socket();
         let watching = done.clone();
-        // The fd outlives the watch: the connection keeps its stream until
+        // The socket outlives the watch: the connection keeps its stream until
         // after the call this watch belongs to returns and joins it.
         let worker = thread::Builder::new()
             .name("mcp-client-watch".into())
             .spawn(move || {
                 while !watching.load(Ordering::Acquire) {
-                    let mut poll = libc::pollfd {
-                        fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    // SAFETY: one valid pollfd for an fd the connection holds open.
-                    let ready = unsafe { libc::poll(&mut poll, 1, 200) };
-                    if ready <= 0 {
-                        continue;
-                    }
-                    let mut byte = 0u8;
-                    // SAFETY: peeks at most one byte into a local; nothing is consumed.
-                    let n = unsafe {
-                        libc::recv(fd, (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT)
-                    };
-                    let would_block = n < 0
-                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
-                    if n == 0 || (n < 0 && !would_block) {
-                        lost.store(true, Ordering::Release);
-                    }
-                    if !would_block {
-                        return;
+                    match poll_client(socket) {
+                        ClientPoll::Wait => {}
+                        ClientPoll::Data => return,
+                        ClientPoll::Lost => {
+                            lost.store(true, Ordering::Release);
+                            return;
+                        }
                     }
                 }
             })

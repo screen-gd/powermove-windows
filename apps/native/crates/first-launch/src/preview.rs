@@ -17,10 +17,10 @@
 //!   and every process it starts.
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
+use std::{ffi::CString, os::unix::ffi::OsStrExt};
 use std::{
-    ffi::CString,
     fs,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -269,21 +269,53 @@ fn clone_tree(from: &Path, to: &Path, root: bool, files: &mut usize) -> Result<(
             clone_file(&src, &dst)?;
             *files += 1;
         } else if kind.is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(&src)?, &dst)?;
+            copy_symlink(&src, &dst)?;
         }
         // Sockets and pipes belong to a running process: never copied.
     }
     Ok(())
 }
+/// Recreate `src`'s symlink at `dst`. Windows needs the link's target type;
+/// read it from the link's directory attribute, or from a live target when
+/// that attribute is unavailable.
+fn copy_symlink(src: &Path, dst: &Path) -> Result<()> {
+    let target = fs::read_link(src)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, dst)?;
+    #[cfg(windows)]
+    {
+        let resolved = if target.is_absolute() {
+            target.clone()
+        } else {
+            src.parent().unwrap_or_else(|| Path::new("")).join(&target)
+        };
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_DIRECTORY.
+        let link_directory = fs::symlink_metadata(src)
+            .map(|meta| meta.file_attributes() & 0x10 != 0)
+            .unwrap_or(false);
+        let target_directory = fs::metadata(resolved)
+            .map(|meta| meta.is_dir())
+            .unwrap_or(link_directory);
+        if target_directory {
+            std::os::windows::fs::symlink_dir(target, dst)?;
+        } else {
+            std::os::windows::fs::symlink_file(target, dst)?;
+        }
+    }
+    Ok(())
+}
 /// `<sys/clonefile.h>`: clone a link itself, never its target.
+#[cfg(target_os = "macos")]
 const CLONE_NOFOLLOW: u32 = 0x0001;
 /// An APFS clone (shared blocks, its own copy of the metadata); a plain copy
 /// on a volume without clones.
+#[cfg(target_os = "macos")]
 fn clone_file(from: &Path, to: &Path) -> Result<()> {
     let (a, b) = (c_path(from)?, c_path(to)?);
     // SAFETY: two owned NUL-terminated paths; CLONE_NOFOLLOW clones a link itself.
     if unsafe { libc::clonefile(a.as_ptr(), b.as_ptr(), CLONE_NOFOLLOW) } == 0 {
-        return Ok(());
+        return Ok(())
     }
     let error = std::io::Error::last_os_error();
     match error.raw_os_error() {
@@ -294,6 +326,14 @@ fn clone_file(from: &Path, to: &Path) -> Result<()> {
         _ => Err(anyhow::Error::new(error).context(format!("cloning {}", from.display()))),
     }
 }
+/// Windows has no APFS clonefile. `fs::copy` is the durable file copy and may
+/// still use the operating system's copy offload where the volume supports it.
+#[cfg(not(target_os = "macos"))]
+fn clone_file(from: &Path, to: &Path) -> Result<()> {
+    fs::copy(from, to)?;
+    Ok(())
+}
+#[cfg(target_os = "macos")]
 fn c_path(path: &Path) -> Result<CString> {
     CString::new(path.as_os_str().as_bytes()).context("path holds a NUL byte")
 }
@@ -366,8 +406,8 @@ fn clone_projects(source: &Path, target: &Path, staging: &Path) -> Result<Vec<Co
         let file = meta["file"].as_object_mut().unwrap();
         file.insert("path".into(), copy.to_string_lossy().into_owned().into());
         // The rename into place keeps the clone's device and inode.
-        if let Ok(stat) = fs::metadata(&staged) {
-            use std::os::unix::fs::MetadataExt;
+        if let Ok(stat) = pm_native_migrate::platform::stat(&staged) {
+            use pm_native_migrate::platform::MetadataExt;
             if file.contains_key("dev") {
                 file.insert("dev".into(), stat.dev().to_string().into());
             }
@@ -672,6 +712,15 @@ impl Guard {
         // that reads the environment; children inherit it with the rule.
         unsafe { std::env::set_var(GUARDED, "1") };
         Ok(())
+    }
+
+    /// Windows has no inherited process-wide file-write sandbox equivalent to
+    /// the macOS Seatbelt profile. Refuse rather than run Preview unguarded;
+    /// the real AppContainer/restricted-token implementation is a Windows
+    /// port workstream.
+    #[cfg(windows)]
+    pub fn apply(&self) -> Result<()> {
+        bail!("Powermove Preview's write guard is not implemented on Windows yet")
     }
 }
 /// A path as given and as the file system resolves it (the rule matches the

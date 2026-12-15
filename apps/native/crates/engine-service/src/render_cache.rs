@@ -3737,7 +3737,6 @@ mod tests {
     /// read at a version is not read again, in this launch or the next.
     #[test]
     fn rendered_frames_follow_a_media_files_bytes_not_its_file() {
-        use std::os::unix::fs::PermissionsExt;
         let media = tempfile::tempdir().unwrap();
         let still = media.path().join("still.bmp");
         grey_still(&still, 40);
@@ -3757,8 +3756,20 @@ mod tests {
         // Its permissions change and change back.
         let was = version();
         tick();
-        std::fs::set_permissions(&still, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::set_permissions(&still, std::fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&still, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&still, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let mut permissions = std::fs::metadata(&still).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&still, permissions.clone()).unwrap();
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&still, permissions).unwrap();
+        }
         assert_ne!(version(), was, "another version of the file");
         assert_eq!(fingerprint_of(&disk, &scene), first, "permissions");
         // Its modification time moves.
@@ -3828,10 +3839,18 @@ mod tests {
         file.set_len(LEN).unwrap();
         drop(file);
         let poke = |path: &Path, at: u64, byte: u8| {
-            use std::os::unix::fs::FileExt;
             let modified = std::fs::metadata(path).unwrap().modified().unwrap();
             let file = std::fs::File::options().write(true).open(path).unwrap();
-            file.write_all_at(&[byte; 16], at).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileExt;
+                file.write_all_at(&[byte; 16], at).unwrap();
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::FileExt;
+                file.seek_write(&[byte; 16], at).unwrap();
+            }
             file.set_modified(modified).unwrap();
         };
         poke(&clip, 0, 1);

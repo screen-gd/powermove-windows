@@ -268,12 +268,12 @@ impl Drop for Upload {
     }
 }
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.write(true).create_new(true).open(path)
         .and_then(|mut f| f.write_all(bytes))
         .map_err(|e| format!("The audio couldn’t be prepared for upload: {e}"))
 }
@@ -286,7 +286,7 @@ fn curl(
     config: &str,
     cancel: &AtomicBool,
 ) -> Result<(u16, Vec<u8>, String), String> {
-    let mut command = Command::new("/usr/bin/curl");
+    let mut command = Command::new(crate::store::curl_command());
     command
         .args(["--silent", "--show-error", "--max-time", "3600", "--config", "-"])
         .args(["--write-out", "\n%{http_code}"])

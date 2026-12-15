@@ -1137,10 +1137,16 @@ pub fn run_script(
 /// right now, between 2 and 4.
 pub fn parallel_reads() -> usize {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get()) as f64;
-    let mut load = [0f64; 3];
-    // SAFETY: getloadavg writes at most `nelem` doubles into the buffer.
-    let read = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
-    let busy = if read >= 1 { load[0] } else { 0. };
+    #[cfg(unix)]
+    let busy = {
+        let mut load = [0f64; 3];
+        // SAFETY: getloadavg writes at most `nelem` doubles into the buffer.
+        let read = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
+        if read >= 1 { load[0] } else { 0. }
+    };
+    // Windows has no load average. Use only the available core count.
+    #[cfg(windows)]
+    let busy = 0.;
     (((cores - busy) / 2.).floor() as usize).clamp(2, 4)
 }
 

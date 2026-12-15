@@ -9,11 +9,12 @@
 //! and approval cards, and exact Access/ApprovalMode parity with Claude Code
 //! and Codex without changing libfx's C ABI.
 use super::*;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::{
     collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Read, Write},
-    os::unix::process::CommandExt,
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -195,31 +196,156 @@ pub(super) struct Outcome {
     pub exit_code: Option<i64>,
 }
 
-struct RunningShell {
+/// A child in its own process group. Unix uses a POSIX process group;
+/// Windows uses a Job Object the child joins before its first thread runs,
+/// so stopping the group reaches every process the command spawned.
+struct ProcessGroup {
     child: Child,
+    #[cfg(unix)]
     pgid: i32,
-    buf: Arc<Mutex<Vec<u8>>>,
-    command: String,
+    #[cfg(windows)]
+    job: usize,
 }
 
-impl RunningShell {
+impl ProcessGroup {
+    #[cfg(unix)]
+    fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        let child = cmd.process_group(0).spawn()?;
+        Ok(Self {
+            pgid: child.id() as i32,
+            child,
+        })
+    }
+
+    #[cfg(windows)]
+    fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+            Thread32Next,
+        };
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        use windows_sys::Win32::System::Threading::{
+            CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+        };
+
+        fn resume_threads(pid: u32) -> std::io::Result<()> {
+            // SAFETY: the snapshot and thread handles are checked and closed;
+            // the entry is plain data with its size set as the calls require.
+            unsafe {
+                let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                if snapshot == INVALID_HANDLE_VALUE {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let mut entry: THREADENTRY32 = std::mem::zeroed();
+                entry.dwSize = size_of::<THREADENTRY32>() as u32;
+                let mut more = Thread32First(snapshot, &mut entry) != 0;
+                while more {
+                    if entry.th32OwnerProcessID == pid {
+                        let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                        if !thread.is_null() {
+                            ResumeThread(thread);
+                            CloseHandle(thread);
+                        }
+                    }
+                    more = Thread32Next(snapshot, &mut entry) != 0;
+                }
+                CloseHandle(snapshot);
+            }
+            Ok(())
+        }
+
+        let mut child = cmd.creation_flags(CREATE_SUSPENDED).spawn()?;
+        // SAFETY: a fresh job handle, checked; the child's handle is live,
+        // and the limit struct is plain data of the stated size.
+        let joined = unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                Err(std::io::Error::last_os_error())
+            } else {
+                let mut information = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                information.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let configured = SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&information as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ) != 0;
+                if !configured {
+                    let error = std::io::Error::last_os_error();
+                    CloseHandle(job);
+                    Err(error)
+                } else if AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0 {
+                    let error = std::io::Error::last_os_error();
+                    CloseHandle(job);
+                    Err(error)
+                } else {
+                    Ok(job)
+                }
+            }
+        };
+        match joined.and_then(|job| resume_threads(child.id()).map(|()| job)) {
+            Ok(job) => Ok(Self {
+                child,
+                job: job as usize,
+            }),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(error)
+            }
+        }
+    }
+
     fn kill_group(&mut self) {
+        #[cfg(unix)]
         if self.pgid > 0 {
             // SAFETY: pgid is the process group created for this child via process_group(0).
             unsafe {
                 libc::kill(-self.pgid, libc::SIGKILL);
             }
         }
+        #[cfg(windows)]
+        if self.job != 0 {
+            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+            // SAFETY: the live job handle this process created for the child.
+            unsafe { TerminateJobObject(self.job as windows_sys::Win32::Foundation::HANDLE, 1) };
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-impl Drop for RunningShell {
+impl Drop for ProcessGroup {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
             self.kill_group();
         }
+        #[cfg(windows)]
+        if self.job != 0 {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            // SAFETY: the job handle this registry entry owns, closed once.
+            unsafe { CloseHandle(self.job as windows_sys::Win32::Foundation::HANDLE) };
+            self.job = 0;
+        }
+    }
+}
+
+struct RunningShell {
+    process: ProcessGroup,
+    buf: Arc<Mutex<Vec<u8>>>,
+    command: String,
+}
+
+impl RunningShell {
+    fn kill_group(&mut self) {
+        self.process.kill_group();
     }
 }
 
@@ -437,24 +563,30 @@ fn run_shell(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Result<O
         return Err("Command killed because the run was paused.".into());
     }
 
-    let shell_bin = if Path::new("/bin/zsh").exists() {
-        "/bin/zsh"
-    } else {
-        "/bin/sh"
+    #[cfg(unix)]
+    let mut cmd = {
+        let shell_bin = if Path::new("/bin/zsh").exists() {
+            "/bin/zsh"
+        } else {
+            "/bin/sh"
+        };
+        let mut cmd = Command::new(shell_bin);
+        cmd.arg("-lc").arg(command);
+        cmd
     };
-    let mut cmd = Command::new(shell_bin);
-    cmd.arg("-lc")
-        .arg(command)
-        .current_dir(&cwd)
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/d", "/s", "/c"]).arg(command);
+        cmd
+    };
+    cmd.current_dir(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
+    let mut process = ProcessGroup::spawn(&mut cmd)
         .map_err(|e| format!("Failed to start shell command: {e}"))?;
-    let pgid = child.id() as i32;
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
 
     let spawn_reader = |mut reader: Box<dyn Read + Send>, buf: Arc<Mutex<Vec<u8>>>| {
@@ -474,10 +606,10 @@ fn run_shell(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Result<O
             }
         });
     };
-    if let Some(out) = child.stdout.take() {
+    if let Some(out) = process.child.stdout.take() {
         spawn_reader(Box::new(out), buf.clone());
     }
-    if let Some(err) = child.stderr.take() {
+    if let Some(err) = process.child.stderr.take() {
         spawn_reader(Box::new(err), buf.clone());
     }
 
@@ -489,8 +621,7 @@ fn run_shell(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Result<O
         .clamp(50, MAX_YIELD_MS);
     let timeout_ms = args["timeout_ms"].as_u64();
     let sh = RunningShell {
-        child,
-        pgid,
+        process,
         buf,
         command: command.to_owned(),
     };
@@ -544,7 +675,7 @@ fn wait_shell(
                 });
             }
         }
-        match sh.child.try_wait() {
+        match sh.process.child.try_wait() {
             Ok(Some(status)) => {
                 // Give stdout/stderr reader threads a brief moment to flush final bytes.
                 thread::sleep(Duration::from_millis(20));
@@ -1444,8 +1575,7 @@ fn run_mcp(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
     cmd.args(&cmd_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .stderr(Stdio::null());
     if let Some(env_map) = spec["env"].as_object() {
         for (k, v) in env_map {
             if let Some(s) = v.as_str() {
@@ -1453,11 +1583,10 @@ fn run_mcp(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
             }
         }
     }
-    let mut child = cmd
-        .spawn()
+    let mut process = ProcessGroup::spawn(&mut cmd)
         .map_err(|e| format!("Failed to start MCP server '{server_name}': {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("MCP server stdin unavailable")?;
-    let stdout = child.stdout.take().ok_or("MCP server stdout unavailable")?;
+    let mut stdin = process.child.stdin.take().ok_or("MCP server stdin unavailable")?;
+    let stdout = process.child.stdout.take().ok_or("MCP server stdout unavailable")?;
     let mut reader = BufReader::new(stdout);
     let rpc = |stdin: &mut std::process::ChildStdin,
                reader: &mut BufReader<std::process::ChildStdout>,
@@ -1517,13 +1646,11 @@ fn run_mcp(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
             )?
         }
         other => {
-            let _ = child.kill();
-            let _ = child.wait();
+            process.kill_group();
             return Err(format!("Unsupported mcp action '{other}'. Use list, tools, or call."));
         }
     };
-    let _ = child.kill();
-    let _ = child.wait();
+    process.kill_group();
     if let Some(err) = reply.get("error") {
         return Err(format!("MCP server '{server_name}' error: {err}"));
     }
