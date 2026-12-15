@@ -948,8 +948,7 @@ impl CoreTextRegistry {
         if let Some(f) = self.files.get(path) {
             return Some(f.clone());
         }
-        let meta = std::fs::metadata(path).ok()?;
-        let version = crate::file_version::FileVersion::read(&meta);
+        let version = crate::file_version::FileVersion::of(path)?;
         let changed = (version.changed.0 as u128) * 1_000_000_000 + version.changed.1 as u128;
         let key = source_key(
             &path.to_string_lossy(),

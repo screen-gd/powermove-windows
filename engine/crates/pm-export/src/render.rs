@@ -2330,7 +2330,9 @@ where
                     crate::par::current_qos()
                 );
             }
-        } else {
+        }
+        // The CPU path also runs on platforms without VideoToolbox.
+        if !gpu_eligible {
             let mut staging = crate::readback::ExportReadback::default();
             let mut available_pixels: Vec<Vec<f32>> = Vec::new();
             // The frame submitted whole whose pixels are still on their way
