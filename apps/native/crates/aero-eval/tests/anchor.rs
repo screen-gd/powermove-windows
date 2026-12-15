@@ -6,6 +6,19 @@ use pm_aero_eval::runner::paths::{Anchor, Kind};
 use pm_aero_eval::runner::sandbox::Confinement;
 use std::path::Path;
 
+/// Make a link in the form the host platform needs. Windows distinguishes
+/// file and directory links; every target in these tests exists first.
+fn symlink(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    if std::fs::metadata(target).is_ok_and(|meta| meta.is_dir()) {
+        std::os::windows::fs::symlink_dir(target, link).unwrap();
+    } else {
+        std::os::windows::fs::symlink_file(target, link).unwrap();
+    }
+}
+
 fn setup() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let t = tempfile::tempdir().unwrap();
     let (run, outside) = (t.path().join("run"), t.path().join("outside"));
@@ -24,7 +37,7 @@ fn reads_stay_on_the_run_folder_opened_at_the_start() {
     // The run folder's path is swapped for a link to another folder after it
     // was opened: reads keep reaching the folder that was opened.
     std::fs::rename(&run, t.path().join("moved")).unwrap();
-    std::os::unix::fs::symlink(&outside, &run).unwrap();
+    symlink(&outside, &run);
     assert_eq!(a.read(Path::new("exports/saved.pmv")).unwrap(), b"inside");
     // Opening the swapped path itself is refused (its last component is a link).
     assert!(Anchor::open(&run).unwrap_err().contains("symlink"));
@@ -36,12 +49,12 @@ fn no_component_below_the_run_folder_is_followed() {
     let a = Anchor::open(&run).unwrap();
     // A folder in the middle of the path swapped for a link.
     std::fs::remove_dir_all(run.join("exports")).unwrap();
-    std::os::unix::fs::symlink(outside.join("exports"), run.join("exports")).unwrap();
+    symlink(&outside.join("exports"), &run.join("exports"));
     let e = a.read(Path::new("exports/saved.pmv")).unwrap_err();
     assert!(e.contains("symlink"), "{e}");
     // A file that is a link.
     std::fs::create_dir(run.join("work")).unwrap();
-    std::os::unix::fs::symlink(outside.join("exports/saved.pmv"), run.join("work/p.pmv")).unwrap();
+    symlink(&outside.join("exports/saved.pmv"), &run.join("work/p.pmv"));
     assert!(
         a.read(Path::new("work/p.pmv"))
             .unwrap_err()
@@ -73,14 +86,14 @@ fn writes_never_go_through_a_link_a_run_left_behind() {
     let target = outside.join("victim.txt");
     std::fs::write(&target, "untouched").unwrap();
     // A link where the runner will write a frame, and a linked folder.
-    std::os::unix::fs::symlink(&target, run.join("frames/f.png")).unwrap();
+    symlink(&target, &run.join("frames/f.png"));
     assert!(a.write_new(Path::new("frames/f.png"), b"x").is_err());
     std::fs::remove_file(run.join("frames/f.png")).unwrap();
     std::fs::remove_dir(run.join("frames")).unwrap();
-    std::os::unix::fs::symlink(&outside, run.join("frames")).unwrap();
+    symlink(&outside, &run.join("frames"));
     assert!(a.write_new(Path::new("frames/victim.txt"), b"x").is_err());
     // A rewrite replaces a link at the name, never its target.
-    std::os::unix::fs::symlink(&target, run.join("run.json")).unwrap();
+    symlink(&target, &run.join("run.json"));
     a.replace(Path::new("run.json"), b"{}").unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
     assert_eq!(std::fs::read(run.join("run.json")).unwrap(), b"{}");

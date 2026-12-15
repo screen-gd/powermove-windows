@@ -1044,8 +1044,7 @@ fn a_turn_resumes_after_its_host_is_killed_mid_edit_without_rerunning_it() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    // SAFETY: the pid is the child this test started.
-    unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
+    child.kill().unwrap();
     let _ = child.wait();
 
     let fixture = Fixture::new();

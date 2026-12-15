@@ -86,6 +86,81 @@ pub fn trashed(dir: &Path) -> Vec<Vec<u8>> {
         .unwrap_or_default()
 }
 
+/// Applies the permission shape a test needs. Unix mode bits have no Windows
+/// representation, so tests pass the mode they mean and this maps the part
+/// that matters: write bits become the read-only attribute for a file or a
+/// write deny for a folder; a zero read bit becomes a read deny.
+#[cfg(unix)]
+pub fn chmod(path: impl AsRef<Path>, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// See the Unix variant. Windows folders do not treat the read-only attribute
+/// as a write permission, so a folder write denial goes into its DACL instead.
+#[cfg(windows)]
+pub fn chmod(path: impl AsRef<Path>, mode: u32) {
+    let path = path.as_ref();
+    fn acl(path: &Path, args: &[&str]) {
+        let status = std::process::Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls {} failed", path.display());
+    }
+    let metadata = std::fs::metadata(path).unwrap();
+    let writable = mode & 0o222 != 0;
+    let readable = mode & 0o444 != 0;
+    if writable && readable {
+        acl(path, &["/remove:d", "*S-1-1-0"]);
+    }
+    if metadata.is_file() {
+        let mut permissions = metadata.permissions();
+        permissions.set_readonly(!writable);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+    if !readable {
+        acl(path, &["/deny", "*S-1-1-0:(R)"]);
+    } else if !writable && metadata.is_dir() {
+        acl(path, &["/deny", "*S-1-1-0:(OI)(CI)(W)"]);
+    }
+}
+
+/// Creates a symbolic link, choosing the object type Windows requires.
+/// A missing target is a file link, which also matches Chromium's
+/// `SingletonLock` convention.
+pub fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        if target.as_ref().is_dir() {
+            std::os::windows::fs::symlink_dir(target, link).unwrap();
+        } else {
+            std::os::windows::fs::symlink_file(target, link).unwrap();
+        }
+    }
+}
+
+/// The local host name Chromium writes into `SingletonLock`.
+pub fn hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut hostname = [0i8; 256];
+        // SAFETY: a live buffer of the stated length, read only after the
+        // C-string terminator Chromium-compatible libc guarantees.
+        unsafe {
+            assert_eq!(libc::gethostname(hostname.as_mut_ptr(), 255), 0);
+            std::ffi::CStr::from_ptr(hostname.as_ptr())
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+    #[cfg(windows)]
+    std::env::var("COMPUTERNAME").unwrap()
+}
+
 pub fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }

@@ -928,16 +928,19 @@ fn loopback_authentication_catalog_and_descriptor_lifetime() {
     use std::{
         io::{BufRead, BufReader},
         net::TcpStream,
-        os::unix::fs::PermissionsExt,
     };
     let f = Fixture::new();
     let mut server = pm_mcp::transport::LoopbackServer::start(&f.root, f.host.clone()).unwrap();
     let file = server.descriptor_path().to_owned();
     let descriptor: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    assert_eq!(
-        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     let connect =
         || TcpStream::connect(("127.0.0.1", descriptor["port"].as_u64().unwrap() as u16)).unwrap();
     let mut bad = connect();

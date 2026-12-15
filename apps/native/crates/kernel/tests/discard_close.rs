@@ -397,8 +397,14 @@ fn sigkill_during_discard_keeps_journal_or_archive() {
             }
         }
         child.kill().unwrap();
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        let status = child.wait().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+        }
+        #[cfg(windows)]
+        assert!(!status.success());
         assert_eq!(fs::read(root.path("store/project.p.json")).unwrap(), base);
         let expected =
             pm_model::json::parse(&fs::read_to_string(root.path("expected.json")).unwrap())

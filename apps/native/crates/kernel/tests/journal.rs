@@ -828,7 +828,10 @@ mod save_points {
         let target = dir.0.join("elsewhere");
         std::fs::write(&target, b"").unwrap();
         let link = pm_kernel::project_io::temporary_sibling(&file);
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&target, &link).unwrap();
 
         let mut k = kernel(&dir.0.join("journals"), None);
         let session = open(&mut k, &file);

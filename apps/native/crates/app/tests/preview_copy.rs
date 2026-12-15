@@ -5,11 +5,11 @@
 //! extension, crashes, recovers, and copies again. The main app's profile,
 //! its project file and the media folder stay byte for byte and time for
 //! time, and the guard refuses writes there in a Preview process.
+use pm_native_migrate::platform::{MetadataExt, lstat};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Write},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc,
@@ -108,11 +108,11 @@ fn snapshot(root: &Path) -> Tree {
     let mut out = BTreeMap::new();
     let mut stack = vec![root.to_owned()];
     while let Some(dir) = stack.pop() {
-        let m = std::fs::symlink_metadata(&dir).unwrap();
+        let m = lstat(&dir).unwrap();
         out.insert(dir.clone(), (None, m.mtime(), m.mtime_nsec(), m.ctime()));
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
-            let m = std::fs::symlink_metadata(&path).unwrap();
+            let m = lstat(&path).unwrap();
             if m.is_dir() {
                 stack.push(path);
             } else {

@@ -6,6 +6,20 @@ use pm_shell::welcome::Frame;
 use serde_json::json;
 use std::{fs, sync::Arc};
 
+/// The host platform's headless renderer for pixel snapshot tests.
+#[cfg(target_os = "macos")]
+fn headless_renderer() -> Option<Box<dyn gpui::PlatformHeadlessRenderer>> {
+    Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new()))
+}
+
+/// See the macOS variant.
+#[cfg(windows)]
+fn headless_renderer() -> Option<Box<dyn gpui::PlatformHeadlessRenderer>> {
+    gpui_windows::DirectXHeadlessRenderer::new()
+        .ok()
+        .map(|renderer| Box::new(renderer) as Box<dyn gpui::PlatformHeadlessRenderer>)
+}
+
 fn write(path: &Path, value: &serde_json::Value) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
@@ -1299,11 +1313,7 @@ fn capture_recent_work_frames() {
                         .with_automatic_optical_sizing(),
                 ),
                 Arc::new(()),
-                || {
-                    Some(Box::new(
-                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                    ))
-                },
+                headless_renderer,
             );
             let window = cx
                 .open_window(size(px(m.welcome_width), px(m.welcome_height)), |_, cx| {
@@ -2377,7 +2387,7 @@ fn capture_onboarding_steps() {
     for (name, frame) in onboarding_review_frames(&accounts) {
         // The sent request's editor, a few seconds into generating.
         let clock = if name.contains("sent") || name.contains("on-it") { 3.2 } else { 1. };
-        objc2::rc::autoreleasepool(|_| {
+        let render = |_| {
             let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
             let m = tokens.metrics;
             let mut cx = HeadlessAppContext::with_platform(
@@ -2386,11 +2396,7 @@ fn capture_onboarding_steps() {
                         .with_automatic_optical_sizing(),
                 ),
                 Arc::new(()),
-                || {
-                    Some(Box::new(
-                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                    ))
-                },
+                headless_renderer,
             );
             let window = cx
                 .open_window(size(px(m.welcome_width), px(m.welcome_height)), |_, cx| {
@@ -2418,7 +2424,11 @@ fn capture_onboarding_steps() {
                 .unwrap()
                 .save(std::path::Path::new(&dir).join(format!("{name}.png")))
                 .unwrap();
-        });
+        };
+        #[cfg(target_os = "macos")]
+        objc2::rc::autoreleasepool(render);
+        #[cfg(windows)]
+        render(());
     }
 }
 

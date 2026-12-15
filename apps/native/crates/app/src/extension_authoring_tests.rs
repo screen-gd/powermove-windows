@@ -6,6 +6,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The host platform's headless renderer for pixel snapshot tests.
+#[cfg(target_os = "macos")]
+fn headless_renderer() -> Option<Box<dyn gpui::PlatformHeadlessRenderer>> {
+    Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new()))
+}
+
+/// See the macOS variant.
+#[cfg(windows)]
+fn headless_renderer() -> Option<Box<dyn gpui::PlatformHeadlessRenderer>> {
+    gpui_windows::DirectXHeadlessRenderer::new()
+        .ok()
+        .map(|renderer| Box::new(renderer) as Box<dyn gpui::PlatformHeadlessRenderer>)
+}
+
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(pm_kernel::new_id(name));
     fs::create_dir_all(&dir).unwrap();
@@ -467,7 +481,7 @@ fn capture_status_bar(runtime: std::sync::Arc<Builtins>, fork: pm_builtins::Publ
             Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)
                 .with_automatic_optical_sizing()),
             Arc::new(()),
-            || Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new())),
+            headless_renderer,
         );
         let tokens = Tokens::new(scheme, Accessibility { reduce_motion: true, ..Default::default() });
         let state = Rc::new(RefCell::new(Value::Null));
@@ -1080,7 +1094,7 @@ fn panel_header_fork_pixels_order_and_failure() {
             Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)
                 .with_automatic_optical_sizing()),
             Arc::new(()),
-            || Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new())),
+            headless_renderer,
         );
         let tokens = Tokens::new(scheme, Accessibility { reduce_motion: true, ..Default::default() });
         let facts = Rc::new(RefCell::new(vec![]));

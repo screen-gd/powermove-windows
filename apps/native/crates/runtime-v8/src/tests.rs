@@ -1173,6 +1173,7 @@ fn builtin_panel_memory_failure_wakes_the_host_without_a_ticket() {
                         let _ = tx.send(());
                     }
                 })),
+                None,
             )
             .unwrap()
     };

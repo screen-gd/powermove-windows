@@ -2112,9 +2112,57 @@ fn subagents_inherit_the_runs_attachments() {
     panel.wait(|state| state.panel.session(&thread).unwrap().run.is_none() && state.tasks.idle());
     panel.panels.close();
 }
+/// Makes a task archive folder refuse writes, using the platform's real
+/// file permission mechanism rather than a simulated error injection.
+fn deny_folder_writes(folder: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let user = windows_user();
+        let status = std::process::Command::new("icacls")
+            .arg(folder)
+            .arg("/deny")
+            .arg(format!("{user}:(OI)(CI)(W)"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}
+
+/// Restores the writes `deny_folder_writes` withdrew.
+fn allow_folder_writes(folder: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let user = windows_user();
+        let status = std::process::Command::new("icacls")
+            .arg(folder)
+            .arg("/remove:d")
+            .arg(user)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}
+
+/// The current Windows account in the `domain\user` form `icacls` takes.
+#[cfg(windows)]
+fn windows_user() -> String {
+    let output = std::process::Command::new("whoami").output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
 #[test]
 fn a_result_that_cant_be_saved_is_kept_until_it_is() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, slow_environment(root.path(), "1.0"));
@@ -2135,7 +2183,7 @@ fn a_result_that_cant_be_saved_is_kept_until_it_is() {
         .parent()
         .unwrap()
         .to_owned();
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+    deny_folder_writes(&folder);
     panel.wait(|state| {
         task_row(state, &thread).is_some_and(|r| {
             r["task"]["progress"]
@@ -2147,7 +2195,7 @@ fn a_result_that_cant_be_saved_is_kept_until_it_is() {
         agent.lock().unwrap().runs.held(&run),
         "the parent still waits"
     );
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    allow_folder_writes(&folder);
     let deadline = Instant::now() + Duration::from_secs(15);
     while !{
         let state = agent.lock().unwrap();

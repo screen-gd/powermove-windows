@@ -425,7 +425,6 @@ fn successful_save_rebases_the_journal_and_next_crash_recovers_new_edits() {
 }
 #[test]
 fn a_read_only_folder_is_a_copy_decision_and_a_syncing_folder_is_not() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = common::TempDir::new("policy");
     for path in [
         "Library/Mobile Documents/com~apple~CloudDocs/movie.pmv",
@@ -436,12 +435,12 @@ fn a_read_only_folder_is_a_copy_decision_and_a_syncing_folder_is_not() {
     }
     let ro = dir.path("readonly");
     fs::create_dir(&ro).unwrap();
-    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+    common::chmod(&ro, 0o555);
     assert_eq!(
         open_decision(&ro.join("p.pmv"), None),
         OpenDecision::AsCopy(CopyReason::ReadOnly)
     );
-    fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+    common::chmod(&ro, 0o755);
 }
 fn open_file(k: &mut Kernel, file: &Path) -> (SessionHandle, OpenDecision) {
     match k
@@ -548,12 +547,11 @@ fn a_project_in_a_syncing_folder_opens_and_saves_in_place() {
 /// the library holds one copy however often the file is opened.
 #[test]
 fn a_file_that_must_open_as_a_copy_reopens_the_same_copy() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = common::TempDir::new("same-copy");
     let file = dir.path("original.pmv");
     fs::write(&file, PROJECT).unwrap();
     let bytes = fs::read(&file).unwrap();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    common::chmod(&file, 0o444);
     let mut k = kernel(&dir.path("native"));
     let copies = |dir: &common::TempDir| {
         LibraryStore::open(&dir.path("native"))
@@ -591,7 +589,7 @@ fn a_file_that_must_open_as_a_copy_reopens_the_same_copy() {
         assert_eq!(copies(&dir), 1, "open {opened} made another copy");
     }
     assert_eq!(fs::read(&file).unwrap(), bytes, "the file is untouched");
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    common::chmod(&file, 0o644);
 }
 fn copy_slot(k: &Kernel) -> String {
     match k.session_metadata("P").unwrap().destination {
@@ -612,13 +610,12 @@ fn copies_of(k: &mut Kernel, session: &SessionHandle) -> Vec<Value> {
 /// work, and A back at the name opens it again.
 #[test]
 fn a_different_file_at_a_copied_files_name_gets_a_copy_of_its_own() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = common::TempDir::new("copy-identity");
     let file = dir.path("cut.pmv");
     let put = |bytes: &str| {
         let _ = fs::remove_file(&file);
         fs::write(&file, bytes).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        common::chmod(&file, 0o444);
     };
     let other = PROJECT.replace("Fixture", "Another");
     put(PROJECT);
@@ -665,24 +662,23 @@ fn a_different_file_at_a_copied_files_name_gets_a_copy_of_its_own() {
         "the first file's work is still in its copy"
     );
     k.shell(ShellCall::Close(session)).unwrap();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    common::chmod(&file, 0o644);
 }
 /// The same for a link: the name is a symbolic link to a read-only file, and
 /// the link is pointed at another file. The copy made through the link was
 /// of the first file; the second opens on its own.
 #[test]
 fn a_link_pointed_at_another_file_does_not_open_the_first_files_copy() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
     let dir = common::TempDir::new("copy-link");
     fs::create_dir_all(dir.path("store")).unwrap();
     let (a, b) = (dir.path("store/a.pmv"), dir.path("store/b.pmv"));
     fs::write(&a, PROJECT).unwrap();
     fs::write(&b, PROJECT.replace("Fixture", "Another")).unwrap();
     for file in [&a, &b] {
-        fs::set_permissions(file, fs::Permissions::from_mode(0o444)).unwrap();
+        common::chmod(file, 0o444);
     }
     let link = dir.path("cut.pmv");
-    symlink(&a, &link).unwrap();
+    common::symlink(&a, &link);
     let mut k = kernel(&dir.path("native"));
     let (session, decision) = open_file(&mut k, &link);
     assert_eq!(decision, OpenDecision::AsCopy(CopyReason::ReadOnly));
@@ -690,7 +686,7 @@ fn a_link_pointed_at_another_file_does_not_open_the_first_files_copy() {
     edit(&mut k, "P", 20.0);
     k.shell(ShellCall::Close(session)).unwrap();
     fs::remove_file(&link).unwrap();
-    symlink(&b, &link).unwrap();
+    common::symlink(&b, &link);
     let (session, _) = open_file(&mut k, &link);
     assert_ne!(copy_slot(&k), first);
     assert_eq!(
@@ -700,7 +696,7 @@ fn a_link_pointed_at_another_file_does_not_open_the_first_files_copy() {
     assert_eq!(copies_of(&mut k, &session).len(), 1);
     k.shell(ShellCall::Close(session)).unwrap();
     for file in [&a, &b] {
-        fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+        common::chmod(file, 0o644);
     }
 }
 /// A file that opens as a copy because the original app is running opens
@@ -709,20 +705,14 @@ fn a_link_pointed_at_another_file_does_not_open_the_first_files_copy() {
 /// not applied to it again (which made a copy of the copy on every open).
 #[test]
 fn a_copy_made_while_the_original_app_runs_is_reopened_not_copied_again() {
-    use std::os::unix::fs::symlink;
     let dir = common::TempDir::new("copy-electron");
     let electron = dir.path("electron");
     fs::create_dir_all(&electron).unwrap();
-    let mut hostname = [0i8; 256];
-    unsafe {
-        libc::gethostname(hostname.as_mut_ptr(), 255);
-    };
-    let hostname = unsafe { std::ffi::CStr::from_ptr(hostname.as_ptr()) }.to_string_lossy();
-    symlink(
+    let hostname = common::hostname();
+    common::symlink(
         format!("{hostname}-{}", std::process::id()),
         electron.join("SingletonLock"),
-    )
-    .unwrap();
+    );
     let file = dir.path("cut.pmv");
     fs::write(&file, PROJECT).unwrap();
     let mut k = kernel(&dir.path("native"));
@@ -762,14 +752,13 @@ fn a_copy_made_while_the_original_app_runs_is_reopened_not_copied_again() {
 /// close, and the copies themselves are untouched.
 #[test]
 fn a_file_opened_in_place_is_told_once_about_its_stranded_copies() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = common::TempDir::new("stranded");
     let file = dir.path("Dropbox/cut.pmv");
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, PROJECT).unwrap();
     let native = dir.path("native");
     // Two copies made while the file could not open in place.
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    common::chmod(&file, 0o444);
     let mut k = kernel(&native);
     let (session, _) = open_file(&mut k, &file);
     edit(&mut k, "P", 20.0);
@@ -804,7 +793,7 @@ fn a_file_opened_in_place_is_told_once_about_its_stranded_copies() {
     w.flush().unwrap();
     drop(w);
     let before = fs::read(native.join(format!("project.{recorded}.json"))).ok();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    common::chmod(&file, 0o644);
     let mut k = kernel(&native);
     let (session, decision) = open_file(&mut k, &file);
     assert_eq!(decision, OpenDecision::Writable);
@@ -3022,12 +3011,11 @@ fn actor_with_hooks(profile: &Path, hooks: pm_kernel::project_io::PublishHooks) 
 /// kernel's own thread.
 #[test]
 fn a_project_opened_as_a_copy_is_read_off_the_kernel_thread() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = common::TempDir::new("copy-open-off-actor");
     fs::create_dir_all(dir.path("job")).unwrap();
     let file = dir.path("job/cut.pmv");
     fs::copy(common::ts_fixture("fresh.pmv"), &file).unwrap();
-    fs::set_permissions(dir.path("job"), fs::Permissions::from_mode(0o555)).unwrap();
+    common::chmod(dir.path("job"), 0o555);
     let actor = actor_with_hooks(&dir.path("native"), Default::default());
     let (_watch, read) = read_on_the_kernel_thread(&dir.path("job"));
     let opened = actor
@@ -3038,7 +3026,7 @@ fn a_project_opened_as_a_copy_is_read_off_the_kernel_thread() {
             electron_profile: None,
         })
         .wait();
-    fs::set_permissions(dir.path("job"), fs::Permissions::from_mode(0o755)).unwrap();
+    common::chmod(dir.path("job"), 0o755);
     assert!(
         matches!(
             opened,
@@ -5365,7 +5353,6 @@ fn a_second_version_arriving_after_the_exchange_is_never_displaced() {
 /// under a hidden one with the save reported as failed.
 #[test]
 fn a_displaced_file_that_cannot_be_read_is_kept_beside_the_project() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = common::TempDir::new("exchange-unreadable");
     fs::create_dir_all(dir.path("job")).unwrap();
     let file = dir.path("job/cut.pmv");
@@ -5377,7 +5364,7 @@ fn a_displaced_file_that_cannot_be_read_is_kept_beside_the_project() {
         before_exchange: Some(std::sync::Arc::new(|path| {
             let staged = path.with_extension("landing");
             fs::write(&staged, b"cannot be read").unwrap();
-            fs::set_permissions(&staged, fs::Permissions::from_mode(0o000)).unwrap();
+            common::chmod(&staged, 0o000);
             fs::rename(&staged, path).unwrap();
         })),
         ..Default::default()
@@ -5397,12 +5384,13 @@ fn a_displaced_file_that_cannot_be_read_is_kept_beside_the_project() {
     assert_eq!(saved_name(&file).as_deref(), Some("One"));
     assert_eq!(visible_siblings(&file), std::slice::from_ref(&kept));
     let meta = fs::metadata(&kept).unwrap();
-    assert_eq!(
-        (meta.len(), meta.permissions().mode() & 0o777),
-        (14, 0),
-        "the file itself, as it arrived"
-    );
-    fs::set_permissions(&kept, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(meta.len(), 14);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(meta.permissions().mode() & 0o777, 0, "the file itself, as it arrived");
+    }
+    common::chmod(&kept, 0o600);
     assert_eq!(fs::read(&kept).unwrap(), b"cannot be read");
 }
 /// A disk with neither an exclusive rename nor hard links (exFAT) had no way
@@ -6483,25 +6471,19 @@ fn two_processes_contend_for_library_and_project_locks() {
 }
 #[test]
 fn older_electron_singleton_is_detected_without_writing_its_profile() {
-    use std::os::unix::fs::symlink;
     let dir = common::TempDir::new("electron");
-    let mut hostname = [0i8; 256];
-    unsafe {
-        libc::gethostname(hostname.as_mut_ptr(), 255);
-    };
-    let hostname = unsafe { std::ffi::CStr::from_ptr(hostname.as_ptr()) }.to_string_lossy();
-    symlink(
+    let hostname = common::hostname();
+    common::symlink(
         format!("{hostname}-{}", std::process::id()),
         dir.path("SingletonLock"),
-    )
-    .unwrap();
+    );
     assert!(older_electron_running(&dir.0));
     assert_eq!(
         open_decision(&dir.path("p.pmv"), Some(&dir.0)),
         OpenDecision::AsCopy(CopyReason::OlderElectron)
     );
     fs::remove_file(dir.path("SingletonLock")).unwrap();
-    symlink(format!("{hostname}-2000000000"), dir.path("SingletonLock")).unwrap();
+    common::symlink(format!("{hostname}-2000000000"), dir.path("SingletonLock"));
     assert!(!older_electron_running(&dir.0));
 }
 #[test]
@@ -6784,7 +6766,6 @@ fn registry_stacks_support_buried_disposal_top_reveal_and_owner_generation() {
 /// nothing.
 #[test]
 fn a_background_journal_failure_names_its_project_at_once() {
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::{Arc, Condvar, Mutex};
     let dir = common::TempDir::new("background-durability");
     let journals = dir.path("journals");
@@ -6832,7 +6813,7 @@ fn a_background_journal_failure_names_its_project_at_once() {
     let session = pm_kernel::journal::sessions(&journals.join("P"))
         .pop()
         .unwrap();
-    fs::set_permissions(&session, fs::Permissions::from_mode(0o555)).unwrap();
+    common::chmod(&session, 0o555);
     *hold.0.lock().unwrap() = false;
     hold.1.notify_all();
     let mut named = Vec::new();
@@ -6844,7 +6825,7 @@ fn a_background_journal_failure_names_its_project_at_once() {
             named.push(project);
         }
     }
-    fs::set_permissions(&session, fs::Permissions::from_mode(0o755)).unwrap();
+    common::chmod(&session, 0o755);
     assert_eq!(named, ["P"], "reported without another request, by project");
 }
 #[test]
@@ -7340,19 +7321,19 @@ fn sealed_system_volume_is_detected_as_read_only_without_a_probe_write() {
 }
 #[test]
 fn live_lock_refreshes_heartbeat_and_keeps_its_inode() {
-    use std::os::unix::fs::MetadataExt;
+    use pm_native_migrate::platform::{MetadataExt, lstat};
     let dir = common::TempDir::new("heartbeat");
     let path = dir.path("p.pmvlock");
     let _lock = FileLock::acquire(&path).unwrap();
     let before = parse(&fs::read_to_string(&path).unwrap()).unwrap();
-    let inode = fs::metadata(&path).unwrap().ino();
+    let inode = lstat(&path).unwrap().ino();
     std::thread::sleep(Duration::from_millis(5200));
     let after = parse(&fs::read_to_string(&path).unwrap()).unwrap();
     assert!(
         after.get("heartbeat").and_then(Value::as_f64)
             > before.get("heartbeat").and_then(Value::as_f64)
     );
-    assert_eq!(fs::metadata(path).unwrap().ino(), inode);
+    assert_eq!(lstat(&path).unwrap().ino(), inode);
 }
 /// A project kept in its own file, which is gone: compaction makes nothing
 /// of its work on its own. The next open asks; Recover opens the work as a
@@ -7615,19 +7596,24 @@ fn dont_save_after_recovering_a_file_from_before_compositions_leaves_it_alone() 
 }
 #[test]
 fn saving_in_place_keeps_the_file_mode() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = common::TempDir::new("keep-mode");
     let file = dir.path("shared.pmv");
     fs::write(&file, PROJECT).unwrap();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    common::chmod(&file, 0o644);
     let mut k = kernel(&dir.path("native"));
     let session = open(&mut k, "F", SessionSource::File(file.clone()));
     edit(&mut k, "F", 30.0);
     k.shell(ShellCall::Save(session)).unwrap();
-    assert_eq!(
-        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-        0o644
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+    #[cfg(windows)]
+    assert!(!fs::metadata(&file).unwrap().permissions().readonly());
 }
 #[test]
 fn a_session_killed_unchanged_or_after_saving_reopens_without_asking() {

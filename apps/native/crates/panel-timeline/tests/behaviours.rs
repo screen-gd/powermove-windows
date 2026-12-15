@@ -996,7 +996,7 @@ fn gain_key_drag_previews_the_final_curve_without_a_document_write() {
                 .is_some_and(|commands| !commands.is_empty())
         );
         let index = TimelineIndex::from_snapshot(&preview.snapshot);
-        let value = index.key("first").unwrap().2.value.as_f64().unwrap();
+        let value = index.key("first").unwrap().2.value_f64().unwrap();
         assert!((value - 0.8).abs() < 1e-8);
         block_on(c.finish_drag(commit)).unwrap();
         let value = c
@@ -1005,8 +1005,7 @@ fn gain_key_drag_previews_the_final_curve_without_a_document_write() {
             .key("first")
             .unwrap()
             .2
-            .value
-            .as_f64()
+            .value_f64()
             .unwrap();
         assert!((value - if commit { 0.8 } else { 1.0 }).abs() < 1e-8);
     }
@@ -1016,7 +1015,7 @@ fn gain_key_drag_previews_the_final_curve_without_a_document_write() {
     );
     undo(&mut c);
     assert_eq!(
-        c.model.index.key("first").unwrap().2.value.as_f64(),
+        c.model.index.key("first").unwrap().2.value_f64(),
         Some(1.)
     );
 }
@@ -1082,7 +1081,7 @@ fn graph_transform_scales_numeric_values() {
         ..sample(0.)
     }))
     .unwrap();
-    assert_eq!(c.model.index.key("a2").unwrap().2.value, Value::Number(90.));
+    assert_eq!(c.model.index.key("a2").unwrap().2.value.to_value(), Value::Number(90.));
     block_on(c.finish_drag(false)).unwrap();
 }
 #[test]
@@ -1333,7 +1332,7 @@ fn property_draft_updates_multiple_layers_atomically() {
     .finish(true, c.model.index.revision);
     run(&mut c, p);
     assert_eq!(
-        c.model.index.channel("c", "opacity").unwrap().value,
+        c.model.index.channel("c", "opacity").unwrap().value.to_value(),
         Value::Number(35.)
     );
     assert_eq!(c.kernel.published("P").unwrap().history.entries, 1);
@@ -1428,7 +1427,7 @@ fn split_selects_tail_and_keeps_source_animation_time() {
     let l = c.model.index.layer(&tail).unwrap();
     assert_eq!(l.from, 2.);
     let times: Vec<_> = l
-        .channels
+        .channels()
         .iter()
         .find(|ch| ch.path == "opacity")
         .unwrap()
@@ -2165,7 +2164,7 @@ fn animated_property_drag_starts_at_evaluated_value() {
 }
 #[test]
 fn ui_session_patch_preserves_opaque_and_legacy_fields() {
-    let ui = pm_kernel::state::UiState { timeline:parse(r#"{"pps":75,"scrollT":-2,"extension":{"keep":true},"nativeModel":{"unknown":1,"disclosure":{"a":{"future":true}}}}"#).unwrap(), ..Default::default() };
+    let ui = pm_kernel::state::UiState { timeline:parse(r#"{"pps":75,"scrollT":-2,"extension":{"keep":true},"nativeModel":{"unknown":1,"disclosure":{"a":{"future":true}}}}"#).unwrap().into(), ..Default::default() };
     let mut m = model(fixture());
     m.toggle_disclosure("a").unwrap();
     m.mode = TimelineMode::Tracks;
@@ -2419,8 +2418,8 @@ fn selected_value_keys_away_from_playhead_insert_normally() {
     .unwrap();
     let ch = c.model.index.channel("a", "opacity").unwrap();
     assert_eq!(ch.keys.len(), 3);
-    assert_eq!(ch.keys[0].value, Value::Number(10.));
-    assert_eq!(ch.keys[1].value, Value::Number(35.));
+    assert_eq!(ch.keys[0].value.to_value(), Value::Number(10.));
+    assert_eq!(ch.keys[1].value.to_value(), Value::Number(35.));
     block_on(c.finish_drag(false)).unwrap();
 }
 #[test]
@@ -2987,8 +2986,7 @@ fn text_stagger_gesture_updates_animator_channels_and_undo_restores_both() {
             .index
             .channel("text", "ta.a.duration")
             .unwrap()
-            .value
-            .as_f64(),
+            .value_f64(),
         Some(1.5)
     );
     assert_eq!(
@@ -2996,8 +2994,7 @@ fn text_stagger_gesture_updates_animator_channels_and_undo_restores_both() {
             .index
             .channel("text", "ta.a.stagger")
             .unwrap()
-            .value
-            .as_f64(),
+            .value_f64(),
         Some(0.15)
     );
     block_on(c.call(Call::History(HistoryCall::Undo))).unwrap();
@@ -3007,8 +3004,7 @@ fn text_stagger_gesture_updates_animator_channels_and_undo_restores_both() {
             .index
             .channel("text", "ta.a.duration")
             .unwrap()
-            .value
-            .as_f64(),
+            .value_f64(),
         Some(1.)
     );
     assert_eq!(
@@ -3016,8 +3012,7 @@ fn text_stagger_gesture_updates_animator_channels_and_undo_restores_both() {
             .index
             .channel("text", "ta.a.stagger")
             .unwrap()
-            .value
-            .as_f64(),
+            .value_f64(),
         Some(0.1)
     );
 }
@@ -3041,14 +3036,14 @@ fn linked_scale_scrub_away_from_selected_keys_keys_the_playhead() {
     for axis in ["scale.x", "scale.y"] {
         let ch = c.model.index.channel("a", axis).unwrap();
         assert_eq!(ch.keys.len(), 2);
-        assert_eq!(ch.keys[0].value, Value::Number(100.));
-        assert_eq!(ch.keys[1].value, Value::Number(105.));
+        assert_eq!(ch.keys[0].value.to_value(), Value::Number(100.));
+        assert_eq!(ch.keys[1].value.to_value(), Value::Number(105.));
         assert_eq!(ch.keys[0].time, 0.125);
     }
     block_on(c.finish_drag(false)).unwrap();
     for axis in ["scale.x", "scale.y"] {
         assert_eq!(
-            c.model.index.channel("a", axis).unwrap().keys[0].value,
+            c.model.index.channel("a", axis).unwrap().keys[0].value.to_value(),
             Value::Number(100.)
         );
     }
@@ -3117,15 +3112,15 @@ fn selected_property_drag_sets_all_selected_keys_absolutely_and_undoes_once() {
     .unwrap();
     block_on(c.finish_drag(true)).unwrap();
     let ch = c.model.index.channel("a", "opacity").unwrap();
-    assert_eq!(ch.keys[0].value, Value::Number(15.));
-    assert_eq!(ch.keys[1].value, Value::Number(15.));
+    assert_eq!(ch.keys[0].value.to_value(), Value::Number(15.));
+    assert_eq!(ch.keys[1].value.to_value(), Value::Number(15.));
     assert_eq!(
-        c.model.index.channel("a", "position.x").unwrap().keys[0].value,
+        c.model.index.channel("a", "position.x").unwrap().keys[0].value.to_value(),
         Value::Number(5.)
     );
     undo(&mut c);
     assert_eq!(
-        c.model.index.channel("a", "opacity").unwrap().keys[1].value,
+        c.model.index.channel("a", "opacity").unwrap().keys[1].value.to_value(),
         Value::Number(50.)
     );
 }
@@ -3328,7 +3323,7 @@ fn trim_in_gesture_keeps_key_comp_times_and_undoes_once() {
         block_on(c.drag(sample(delta))).unwrap();
         let l = c.model.index.layer("a").unwrap();
         let times: Vec<_> = l
-            .channels
+            .channels()
             .iter()
             .find(|ch| ch.path == "opacity")
             .unwrap()
@@ -3337,7 +3332,7 @@ fn trim_in_gesture_keeps_key_comp_times_and_undoes_once() {
             .map(|k| l.from + k.time)
             .collect();
         let expected: Vec<_> = before
-            .channels
+            .channels()
             .iter()
             .find(|ch| ch.path == "opacity")
             .unwrap()
@@ -4727,7 +4722,7 @@ fn a_transition_drags_its_duration_and_delete_removes_only_it() {
         .index
         .layer("a")
         .unwrap()
-        .channels
+        .channels()
         .iter()
         .find(|ch| ch.path == "transitionIn.p.angle")
         .cloned()
@@ -5818,7 +5813,7 @@ fn standalone_camera_point_of_interest_keyframes_show_in_timeline() {
         .unwrap(),
     );
     let layer = c.model.index.layer("cam").expect("camera layer");
-    assert!(layer.channels.iter().any(|ch| !ch.keys.is_empty()));
+    assert!(layer.channels().iter().any(|ch| !ch.keys.is_empty()));
     for (path, label) in [
         ("camera.targetX", "Point of Interest X"),
         ("camera.targetY", "Point of Interest Y"),
@@ -6156,7 +6151,7 @@ fn snapping_is_one_setting_for_every_project() {
     // A project UI entry saying `trackSnap: false` (saved before snapping
     // was the person's) does not turn it off.
     let ui = pm_kernel::state::UiState {
-        timeline: parse(r#"{"trackSnap":false}"#).unwrap(),
+        timeline: parse(r#"{"trackSnap":false}"#).unwrap().into(),
         ..Default::default()
     };
     p.model.restore_ui(&ui);

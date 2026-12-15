@@ -3,10 +3,11 @@ use pm_mcp::{
     transport::{LoopbackServer, ToolConnection},
 };
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     fs,
     net::{Ipv4Addr, TcpListener},
-    os::unix::fs::OpenOptionsExt,
     path::PathBuf,
     process::Command,
     sync::{Arc, Barrier},
@@ -38,13 +39,11 @@ impl Profile {
     }
     fn write(&self, bytes: &[u8]) {
         use std::io::Write;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(self.descriptor())
-            .unwrap();
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(self.descriptor()).unwrap();
         file.write_all(bytes).unwrap();
     }
     fn archives(&self) -> Vec<PathBuf> {
@@ -64,11 +63,13 @@ impl Profile {
         LoopbackServer::start_with(&self.0, || Connection)
     }
     fn assert_recovered(&self, original: &[u8]) {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let mut server = self.start().unwrap();
         let archives = self.archives();
         assert_eq!(archives.len(), 1);
         assert_eq!(fs::read(&archives[0]).unwrap(), original);
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&archives[0]).unwrap().permissions().mode() & 0o777,
             0o600
@@ -369,6 +370,7 @@ fn running_stdio_proxy_reconnects_new_descriptor_without_replaying_or_inheriting
 
 /// The eval host's bridge: a socket in the profile's mcp folder, which the
 /// replay sandbox allows, reached by the same proxy Codex and Claude Code run.
+#[cfg(unix)]
 #[test]
 fn unix_bridge_serves_the_stock_proxy_and_removes_its_socket() {
     use std::{
@@ -440,6 +442,7 @@ fn unix_bridge_serves_the_stock_proxy_and_removes_its_socket() {
 /// it (`--listen`, working directory the profile, under a Seatbelt profile
 /// that allows writes and Unix sockets only inside the run folder), answers
 /// the runner on stdio, and the stock proxy reaches its bridge.
+#[cfg(target_os = "macos")]
 #[test]
 fn the_eval_host_and_proxy_work_under_the_runners_long_run_path() {
     use std::io::{BufRead, BufReader, Write};

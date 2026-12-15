@@ -8,16 +8,21 @@ use pm_agents::{
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::PermissionsExt,
     thread,
     time::{Duration, Instant},
 };
 use support::Temp;
 
+/// Installs the scripted Codex stand-in in an executable form for this host.
+fn fake_runtime(temp: &Temp) -> std::path::PathBuf {
+    support::python_executable(
+        &temp.0,
+        "fake-codex",
+        include_str!("../fixtures/project-runtime.py"),
+    )
+}
 fn start(temp: &Temp, scenario: &str, access: Access) -> Handle {
-    let runtime = temp.0.join("fake-codex");
-    fs::write(&runtime, include_str!("../fixtures/project-runtime.py")).unwrap();
-    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    let runtime = fake_runtime(temp);
     let env = Environment {
         profile: temp.0.join("profile"),
         vars: BTreeMap::from([

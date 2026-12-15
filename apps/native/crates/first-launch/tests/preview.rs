@@ -1,11 +1,11 @@
 //! Powermove Preview's copy from the main app and its write guard, on a
 //! fixture main profile, project folder and media folder.
 use pm_first_launch::preview::{self, Guard};
+use pm_native_migrate::platform::{MetadataExt, lstat, stat};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -80,11 +80,11 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, (Option<Vec<u8>>, i64, i64)> {
     let mut out = BTreeMap::new();
     let mut stack = vec![root.to_owned()];
     while let Some(dir) = stack.pop() {
-        let m = fs::symlink_metadata(&dir).unwrap();
+        let m = lstat(&dir).unwrap();
         out.insert(dir.clone(), (None, m.mtime(), m.mtime_nsec()));
         for entry in fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
-            let m = fs::symlink_metadata(&path).unwrap();
+            let m = lstat(&path).unwrap();
             if m.is_dir() {
                 stack.push(path);
             } else {
@@ -123,7 +123,7 @@ fn the_copy_brings_the_library_and_never_sign_ins_or_the_session_in_flight() {
     );
     let meta = read(p.join("store/projectMeta.cut.json"));
     assert_eq!(meta["file"]["path"], json!(clone));
-    let stat = fs::metadata(&clone).unwrap();
+    let stat = stat(&clone).unwrap();
     assert_eq!(meta["file"]["ino"], json!(stat.ino().to_string()));
     assert_eq!(meta["file"]["dev"], json!(stat.dev().to_string()));
     assert_eq!(meta["file"]["savedHash"], "h");
@@ -233,6 +233,9 @@ fn guarded_writes(guard: bool, f: &Fixture, writes: &[PathBuf]) -> Vec<bool> {
     serde_json::from_str(line).unwrap()
 }
 
+// The write guard is the macOS Seatbelt implementation; its Windows
+// AppContainer/restricted-token counterpart is a port workstream.
+#[cfg(target_os = "macos")]
 #[test]
 fn the_guard_refuses_every_write_to_the_main_app_and_allows_preview_its_own() {
     let f = fixture();
@@ -338,6 +341,7 @@ fn agent_guard_child() {
     println!("CODES {}", serde_json::to_string(&codes).unwrap());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn agent_clis_start_outside_the_guard_so_their_own_sandboxed_shells_run() {
     let f = fixture();

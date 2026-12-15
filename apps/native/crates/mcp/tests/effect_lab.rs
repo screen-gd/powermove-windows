@@ -120,7 +120,10 @@ fn render_bounds_and_workspace_paths_are_enforced() {
     std::fs::create_dir(&workspace).unwrap();
     std::fs::write(workspace.join("safe.png"), b"image").unwrap();
     std::fs::write(tmp.path().join("private.png"), b"outside").unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(tmp.path(), workspace.join("outside")).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(tmp.path(), workspace.join("outside")).unwrap();
     let context = effect_lab::Context {
         project: None,
         workspace: Some(workspace),

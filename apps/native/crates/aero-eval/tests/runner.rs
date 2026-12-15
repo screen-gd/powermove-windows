@@ -540,6 +540,7 @@ fn aero_is_cancelled_at_its_deadline_and_the_run_is_still_collected() {
     assert!(artifacts(&dir(&cfg, &t, HarnessId::Aero, 0))["project_after"].is_object());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_host_that_never_initialises_is_stopped_at_the_init_deadline() {
     let (t, mut cfg) = setup();

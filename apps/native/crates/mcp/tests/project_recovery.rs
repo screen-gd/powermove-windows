@@ -308,7 +308,10 @@ fn a_recovery_decision_outlives_the_host_that_offered_it() {
 #[test]
 fn a_connection_lost_mid_script_rolls_back_and_leaves_nothing_to_recover() {
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
+    #[cfg(windows)]
+    use std::net::TcpStream as ClientStream;
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream as ClientStream;
     for attached in [false, true] {
         let root = std::env::temp_dir().join(pm_kernel::new_id("mcp-lost-mid-script"));
         let (automation, actor) = host(&root, attached);
@@ -323,12 +326,20 @@ fn a_connection_lost_mid_script_rolls_back_and_leaves_nothing_to_recover() {
         let descriptor: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("mcp/connection.json")).unwrap())
                 .unwrap();
-        let socket = root
-            .join("mcp")
-            .join(descriptor["socket"].as_str().unwrap());
-        let mut stream = UnixStream::connect(&socket).unwrap();
+        #[cfg(unix)]
+        let mut stream = {
+            let socket = root
+                .join("mcp")
+                .join(descriptor["socket"].as_str().unwrap());
+            ClientStream::connect(&socket).unwrap()
+        };
+        #[cfg(windows)]
+        let mut stream = {
+            let port = descriptor["port"].as_u64().unwrap() as u16;
+            ClientStream::connect(("127.0.0.1", port)).unwrap()
+        };
         let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut call = |stream: &mut UnixStream, request: serde_json::Value, answer: bool| {
+        let mut call = |stream: &mut ClientStream, request: serde_json::Value, answer: bool| {
             writeln!(stream, "{request}").unwrap();
             stream.flush().unwrap();
             if !answer {

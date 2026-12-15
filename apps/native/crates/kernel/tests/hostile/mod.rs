@@ -477,6 +477,7 @@ pub fn cases(random_per_seed: usize) -> Vec<Case> {
         name: "fs-directory".into(),
         shape: Shape::Directory,
     });
+    #[cfg(unix)]
     out.push(Case {
         name: "fs-fifo".into(),
         shape: Shape::Fifo,
@@ -622,22 +623,24 @@ pub fn cases(random_per_seed: usize) -> Vec<Case> {
 /// Materializes a case at `dir/<name>.pmv`; returns its path. A
 /// `Directory`/`Fifo`/`Missing` case gets that shape instead of a file.
 pub fn write(case: &Case, dir: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join(format!("{}.pmv", case.name));
     match &case.shape {
         Shape::File(b) => std::fs::write(&path, b).unwrap(),
         Shape::Unreadable(b) => {
             std::fs::write(&path, b).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            crate::common::chmod(&path, 0o000);
         }
         Shape::ReadOnly(b) => {
             std::fs::write(&path, b).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            crate::common::chmod(&path, 0o444);
         }
         Shape::Directory => std::fs::create_dir_all(&path).unwrap(),
         Shape::Fifo => {
-            let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0, "mkfifo");
+            #[cfg(unix)]
+            {
+                let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0, "mkfifo");
+            }
         }
         Shape::Missing => {}
     }

@@ -22,3 +22,26 @@ impl Drop for Temp {
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
+
+/// Writes a Python stand-in as something this platform can execute: the
+/// script itself with its execute bit on Unix, a cmd shim on Windows.
+pub fn python_executable(dir: &std::path::Path, name: &str, script: &str) -> PathBuf {
+    let python = dir.join(format!("{name}.py"));
+    fs::write(&python, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
+        python
+    }
+    #[cfg(windows)]
+    {
+        let runtime = dir.join(format!("{name}.cmd"));
+        fs::write(
+            &runtime,
+            format!("@echo off\r\npython \"%~dp0{name}.py\" %*\r\n"),
+        )
+        .unwrap();
+        runtime
+    }
+}
