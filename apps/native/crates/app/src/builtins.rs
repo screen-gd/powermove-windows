@@ -3889,6 +3889,7 @@ impl Controller {
             // displayLayer guard. AppKit has aborted in addSubview when that
             // first draw mounts a text field. Queue native attachments until
             // the next main-queue turn, just as for an AppKit-driven draw.
+            #[cfg(target_os = "macos")]
             let first_draw = gpui_macos::hierarchy::DisplayPass::enter();
             let result = cx.open_window(
                 options
@@ -3976,6 +3977,7 @@ impl Controller {
                     })
                 },
             );
+            #[cfg(target_os = "macos")]
             drop(first_draw);
             let _ = this.update(cx, |v, cx| {
                 v.builtins.opening_windows.remove(&id);

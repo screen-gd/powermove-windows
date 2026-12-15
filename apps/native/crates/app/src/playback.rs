@@ -80,6 +80,7 @@ pub(crate) fn viewer_readout_shown(placed: bool, header_hidden: bool, playing: b
 pub fn timecode_slot(t: &pm_design::Tokens) -> Slot {
     styled_timecode_slot(t, t.typography.timecode, 500.)
 }
+#[cfg(target_os = "macos")]
 fn timecode_font(size: f32, weight: f32) -> objc2::rc::Retained<objc2_app_kit::NSFont> {
     use objc2_app_kit::*;
     let weight = unsafe { match (weight / 100.).round() as u32 {
@@ -89,6 +90,7 @@ fn timecode_font(size: f32, weight: f32) -> objc2::rc::Retained<objc2_app_kit::N
     }};
     NSFont::monospacedDigitSystemFontOfSize_weight(size as f64, weight)
 }
+#[cfg(target_os = "macos")]
 pub(crate) fn styled_timecode_slot(t: &pm_design::Tokens, size: f32, weight: f32) -> Slot {
     let font = timecode_font(size, weight);
     let sample = objc2_foundation::NSString::from_str("00:00:00:00");
@@ -1107,7 +1109,7 @@ mod viewer_readout_tests {
 /// GPUI uses for `.SystemUIFont` on Windows, at the timeline's weight and
 /// with the same tabular figures, so the slot follows the painted readout.
 #[cfg(windows)]
-pub fn timecode_slot(t: &pm_design::Tokens) -> Slot {
+pub(crate) fn styled_timecode_slot(t: &pm_design::Tokens, size: f32, weight: f32) -> Slot {
     use windows::Win32::Graphics::DirectWrite::*;
     use windows::core::w;
 
@@ -1118,10 +1120,10 @@ pub fn timecode_slot(t: &pm_design::Tokens) -> Slot {
                 .CreateTextFormat(
                     w!("Segoe UI"),
                     None,
-                    DWRITE_FONT_WEIGHT(t.typography.medium_weight as i32),
+                    DWRITE_FONT_WEIGHT(weight as i32),
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    t.typography.timecode,
+                    size,
                     w!("en-us"),
                 )
                 .ok()?;
@@ -1151,9 +1153,14 @@ pub fn timecode_slot(t: &pm_design::Tokens) -> Slot {
         })()
     };
     Slot {
-        w: width.unwrap_or(t.typography.timecode * 0.62 * 12.).ceil() + t.metrics.border,
-        h: (t.typography.timecode * t.typography.dense_leading).ceil(),
+        w: width.unwrap_or(size * 0.62 * 12.).ceil() + t.metrics.border,
+        h: (size * t.typography.dense_leading).ceil(),
     }
+}
+
+#[cfg(windows)]
+pub fn timecode_slot(t: &pm_design::Tokens) -> Slot {
+    styled_timecode_slot(t, t.typography.timecode, 500.)
 }
 
 /// A `width` pt outline just outside the composition frame, shown only when
@@ -1180,6 +1187,7 @@ fn tick(v: &mut Controller, cx: &mut Context<Controller>, feed: &mut FeedLoop) -
         v.host.borrow().overlay.borrow_mut().timecode = None;
         if let Some(p) = &mut feed.playhead {
             p.hide();
+            p.place_easing(None);
         }
         if let Some(s) = &mut feed.skimmer {
             s.hide();
@@ -1301,6 +1309,10 @@ fn tick(v: &mut Controller, cx: &mut Context<Controller>, feed: &mut FeedLoop) -
         let playhead = feed
             .playhead
             .get_or_insert_with(|| crate::playhead::Playhead::new(overlay.clone(), ()));
+        let easing = v.builtins.timeline.as_ref().and_then(|t| {
+            t.update(cx, |t, cx| t.easing_playback(seconds, playing, cx))
+        });
+        playhead.place_easing(geometry.and(easing));
         let skimmer = feed
             .skimmer
             .get_or_insert_with(|| crate::playhead::Skimmer::new(overlay.clone(), &tokens));
@@ -1361,6 +1373,7 @@ fn tick(v: &mut Controller, cx: &mut Context<Controller>, feed: &mut FeedLoop) -
         v.host.borrow().overlay.borrow_mut().timecode = None;
         if let Some(p) = &mut feed.playhead {
             p.hide();
+            p.place_easing(None);
         }
         if let Some(s) = &mut feed.skimmer {
             s.hide();

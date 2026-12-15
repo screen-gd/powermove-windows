@@ -1,7 +1,9 @@
 //! Shell contracts run headlessly; AppKit/GPUI presentation is macOS-only.
 pub mod agent_launcher;
 pub mod strings;
+#[cfg(any(target_os = "macos", windows))]
 pub mod synthetic_click;
+#[cfg(any(target_os = "macos", windows))]
 pub mod synthetic_key;
 /// Settings › General › "Open projects in": Separate windows (the default,
 /// owner 2026-11-25) or Tabs. The app sets it from the setting at launch and
@@ -95,6 +97,7 @@ pub mod slot_stage;
 mod native;
 #[cfg(target_os = "macos")]
 pub mod native_control;
+#[cfg(target_os = "macos")]
 pub mod native_symbol;
 #[cfg(target_os = "macos")]
 pub mod glass_bar;
@@ -144,7 +147,7 @@ pub use host_model::Spec as ChooserSpec;
 pub use win::{
     ScreenPixels, agent_menu_windows, any_host, apply_tabs_mode, bring_forward,
     canvas_text::CanvasTextInput,
-    capture_agent_picker, end_sheets,
+    capture_agent_picker, capture_window_image, end_sheets,
     check_palette_typing, check_view3d, editor_window_tabbing, flush_typing,
     front_window_id, history_titles, live_window_ids, native_color, popover_frame,
     quit_blocker_window, region_pick, request_close, resize_from_top,
@@ -174,7 +177,7 @@ pub use macos::{
 pub use win::{
     Finish, Gate, OpenUrls, forward_to_running, instance_key, left_button_held,
     listen_for_instances,
-    open_editor, run, run_gated, run_integrated, run_with_device, smoke, tokens,
+    open_editor, run, run_gated, run_integrated, run_with_device, set_synthetic_button_held, smoke, tokens,
 };
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub use macos::capture_app;

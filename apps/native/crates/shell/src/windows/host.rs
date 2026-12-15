@@ -1,9 +1,10 @@
 //! Windows `Host`: the per-window bridge the GPUI editor talks to, mirroring
-//! the AppKit `native::Host`. The Win32 chrome (toolbar, tab strip, menus,
-//! sheets, native panels) is not built yet; methods that need it call
+//! the AppKit `native::Host`. The toolbar, tab strip, menus and sheets are
+//! GPUI/Win32 chrome; methods whose native piece is still missing call
 //! [`pending`], which logs `windows-port: pending <name>` once per name.
 use crate::host_model::{
-    Command, ExportActivity, MenuEntry, MenuState, NativePanelGeometry, TaskStatus,
+    Command, ExportActivity, ExtensionToolbarMod, MenuEntry, MenuState, NativePanelGeometry,
+    TOOLS, TaskStatus,
 };
 use crate::keyboard::{Binding, Class, Effect, Key, Resolver};
 use gpui::AppContext;
@@ -396,6 +397,7 @@ fn key_down_message(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
         return None;
     }
     host.borrow_mut().effects(effects);
+    host.borrow().key_taken.set(true);
     Some(LRESULT(0))
 }
 
@@ -532,6 +534,17 @@ pub fn for_hwnd(hwnd: HWND) -> Option<Rc<RefCell<Host>>> {
 pub fn for_native(window: &NativeWindow) -> Option<Rc<RefCell<Host>>> {
     for_hwnd(window.0)
 }
+/// Clears the shell-key capture marker before one synchronous synthetic key.
+pub(crate) fn begin_synthetic_key(hwnd: HWND) {
+    if let Some(host) = for_hwnd(hwnd) {
+        host.borrow().key_taken.set(false);
+    }
+}
+/// Whether that key was taken by the shell resolver (including a pending
+/// shortcut), rather than merely by the focused GPUI control.
+pub(crate) fn synthetic_key_taken(hwnd: HWND) -> bool {
+    for_hwnd(hwnd).is_some_and(|host| host.borrow().key_taken.get())
+}
 /// The Host whose session window id is `id` (`windowWithWindowNumber`).
 fn host_for_window_id(id: u64) -> Option<Rc<RefCell<Host>>> {
     all().into_iter()
@@ -618,6 +631,59 @@ pub fn pending(name: &'static str) {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NativeWindow(pub HWND);
 
+/// Width and height in Win32 pixels, shaped like `NSSize` for portable
+/// callers that only read window geometry.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeSize {
+    pub width: f64,
+    pub height: f64,
+}
+
+/// A rectangle in Win32 pixels, shaped like `NSRect` for portable callers
+/// that only read its size.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeRect {
+    pub x: f64,
+    pub y: f64,
+    pub size: NativeSize,
+}
+
+/// A copy of `registry` whose `panels.<id>` state keys carry the panels
+/// docked in this window, matching the macOS host's control-state binding.
+fn bind_panel_state(
+    registry: &pm_design::ControlStyleRegistry,
+    open: &std::collections::BTreeSet<String>,
+) -> pm_design::ControlStyleRegistry {
+    fn bind(spec: &mut pm_design::UiComponentSpec, open: &std::collections::BTreeSet<String>) {
+        if let Some(panel) = spec.state_key.as_deref().and_then(|k| k.strip_prefix("panels.")) {
+            spec.value = Some(serde_json::Value::Bool(open.contains(panel)));
+        }
+        for child in &mut spec.children {
+            bind(child, open);
+        }
+    }
+    let mut bound = registry.clone();
+    for mount in bound.components.values_mut() {
+        bind(&mut mount.component, open);
+    }
+    bound
+}
+
+/// A tool name or canonical id as its index in `host_model::TOOLS`.
+fn tool_index_from_name(name: &str) -> Option<usize> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "select" | "toolselect" => Some(0),
+        "anchor" | "toolanchor" => Some(1),
+        "shape" | "toolshape" => Some(2),
+        "pen" | "toolpen" => Some(3),
+        "text" | "tooltext" => Some(4),
+        "hand" | "toolhand" => Some(5),
+        "zoom" | "toolzoom" => Some(6),
+        "rotate" | "toolrotate" => Some(7),
+        _ => None,
+    }
+}
+
 /// Converts a physical `RECT` to the logical (point) frame the session stores,
 /// as `Host::frame` reports on macOS (positions are platform-scaled).
 pub struct Host {
@@ -648,6 +714,25 @@ pub struct Host {
     /// Home is showing over the project (`set_home`).
     home: Cell<bool>,
     pub tokens: Tokens,
+    /// The theme look these tokens were built from, kept for parity with the
+    /// macOS host's restyling path.
+    pub look: crate::theme::Look,
+    /// The control registry with panel state bound in (`apply_control_styles`).
+    pub control_styles: pm_design::ControlStyleRegistry,
+    /// The registry before panel state was bound in.
+    unbound_controls: pm_design::ControlStyleRegistry,
+    /// Panels docked in this window, for `panels.<id>` control state.
+    pub open_panels: std::collections::BTreeSet<String>,
+    /// Control-plane toolbar mods, merged over extension-contributed mods.
+    control_toolbar_mods: Vec<ExtensionToolbarMod>,
+    /// The control plane's explicit toolbar order, when one is set.
+    pub control_toolbar_order: Option<Vec<String>>,
+    /// Whether extension-contributed toolbar items are suppressed.
+    pub hide_extension_items: Cell<bool>,
+    /// Whether the toolbar band is visible (`ToolbarOverride::visible`).
+    pub toolbar_visible: Cell<bool>,
+    /// The re-ink fade applied to the toolbar band on the next frame.
+    pub toolbar_ink: Cell<f64>,
     pub viewer_rect: Rc<Cell<Option<crate::layout::Rect>>>,
     /// Studio 3D views: 1, 2 or 4 panes.
     pub viewer_split: Cell<u8>,
@@ -656,6 +741,10 @@ pub struct Host {
     pub viewer_corners: Cell<[bool; 2]>,
     pub splitter_focus: bool,
     pub keyboard_control_focus: Cell<bool>,
+    /// Set when the current key-down was taken by the shell resolver rather
+    /// than forwarded unchanged. Synthetic input reads it after its
+    /// synchronous `SendMessageW` returns.
+    key_taken: Cell<bool>,
     pub extension_toolbar_context: Cell<bool>,
     pub canvas_focus: Cell<bool>,
     /// The project this window showed when the app last ran.
@@ -683,7 +772,7 @@ pub struct Host {
     /// Their fade progress (open/close), same order.
     pub native_panel_fades: Rc<RefCell<Vec<(String, [f64; 2])>>>,
     /// Page-contributed native styling, applied per theme.
-    pub native_style: Option<Rc<dyn Fn(&Tokens)>>,
+    pub native_style: Option<Rc<dyn Fn(&Tokens, &crate::theme::Look)>>,
     /// Whether a hosted page still settles (a sheet, an upload).
     pub native_pending: Option<Rc<dyn Fn() -> bool>>,
     /// Presents hosted-page geometry at (w, h); whether it kept the region.
@@ -750,6 +839,10 @@ pub struct Host {
     pub vector_points: Cell<bool>,
     /// The shape tool variant the toolbar's shape segment shows.
     pub shape_variant: RefCell<String>,
+    /// The Select segment's timeline-tool glyph and tooltip.
+    pub timeline_tool: RefCell<(&'static str, String)>,
+    /// The toolbar v4 extension's declared item tree (`set_toolbar_declaration`).
+    pub toolbar_declaration: RefCell<Option<Vec<serde_json::Value>>>,
     /// The viewer's caption label (`set_viewer_label`).
     pub viewer_label: RefCell<String>,
     /// The live-region text a screen reader announces next paint
@@ -846,12 +939,22 @@ impl Host {
             tab_leader_id: Cell::new(0),
             home: Cell::new(false),
             tokens: t,
+            look: Default::default(),
+            control_styles: Default::default(),
+            unbound_controls: Default::default(),
+            open_panels: Default::default(),
+            control_toolbar_mods: Vec::new(),
+            control_toolbar_order: None,
+            hide_extension_items: Cell::new(false),
+            toolbar_visible: Cell::new(true),
+            toolbar_ink: Cell::new(1.),
             viewer_rect: Rc::new(Cell::new(None)),
             viewer_split: Cell::new(1),
             viewer_tiles: Rc::new(RefCell::new(Vec::new())),
             viewer_corners: Cell::new([true, true]),
             splitter_focus: false,
             keyboard_control_focus: Cell::new(false),
+            key_taken: Cell::new(false),
             extension_toolbar_context: Cell::new(false),
             canvas_focus: Cell::new(false),
             restored_project: None,
@@ -888,7 +991,9 @@ impl Host {
             model_picker_profile: RefCell::new(None),
             overlay: Rc::new(RefCell::new(super::overlay::Overlay::default())),
             vector_points: Cell::new(false),
-            shape_variant: RefCell::new(String::new()),
+            shape_variant: RefCell::new("rect".into()),
+            timeline_tool: RefCell::new((TOOLS[0].1, TOOLS[0].2.to_owned())),
+            toolbar_declaration: RefCell::new(None),
             viewer_label: RefCell::new(String::new()),
             announce: RefCell::new(String::new()),
             receiving_drops: 1,
@@ -968,6 +1073,15 @@ impl Host {
     /// The window's DPI scale (logical points per physical pixel).
     pub fn scale(&self) -> f64 {
         self.scale
+    }
+
+    /// What a synthetic key needs: this window. The resolver is inside the
+    /// subclassed window procedure, so unlike AppKit there is no monitor
+    /// object to take out of the host.
+    pub fn synthetic_key_target(
+        &self,
+    ) -> (NativeWindow, Option<crate::synthetic_key::Monitor>) {
+        (self.window, None)
     }
 
     pub fn focus(&self) {
@@ -1062,6 +1176,9 @@ impl Host {
 
     pub fn update_tokens(&mut self, t: Tokens) {
         self.tokens = t;
+        if let Some(update) = &self.native_style {
+            update(&self.tokens, &self.look);
+        }
     }
 
     pub fn shown_project_name(&self) -> Option<String> {
@@ -1158,7 +1275,11 @@ impl Host {
     /// bar's height windowed (it keeps its room fullscreen, as the Mac bar
     /// floats there too).
     pub fn toolbar_inset(&self) -> f32 {
-        self.tokens.metrics.toolbar
+        if self.toolbar_visible.get() {
+            self.tokens.metrics.toolbar
+        } else {
+            self.tokens.metrics.titlebar
+        }
     }
 
     /// Handles a system command name (quit, closeWindow, tabs). Edit-field
@@ -1213,6 +1334,29 @@ impl Host {
             f64::from(client.right - client.left) / scale,
             f64::from(client.bottom - client.top) / scale,
         );
+    }
+
+    /// Runs the hosted-page presenter against the geometry already committed
+    /// by `stage_native_panels`. Windows has no compositor transaction to
+    /// flush, but agent capture/settle paths use the macOS host's method to
+    /// force an occluded page to size and paint now.
+    pub fn sync_native_panels(&mut self) -> bool {
+        let Some(present) = self.native_present.clone() else {
+            return false;
+        };
+        let mut client = RECT::default();
+        // SAFETY: `client` is writable; `hwnd` is this window's handle.
+        if unsafe { GetClientRect(self.hwnd, &mut client) }.is_err() {
+            return false;
+        }
+        let scale = match unsafe { GetDpiForWindow(self.hwnd) } {
+            0 => self.scale,
+            dpi => f64::from(dpi) / 96.,
+        };
+        present(
+            f64::from(client.right - client.left) / scale,
+            f64::from(client.bottom - client.top) / scale,
+        )
     }
 
     /// Keeps the last menu state for the Alt/F10 menubar row and for the
@@ -1397,6 +1541,134 @@ impl Host {
         // own selected state already follows `tool` in the view.
         self.vector_points
             .set(matches!(command, "toolEditPoints" | "toolBend" | "toolCut"));
+    }
+
+    /// Checks the timeline edit tool in the Select segment and carries its
+    /// glyph/title into the GPUI toolbar, as the AppKit host does.
+    pub fn select_timeline_tool(&self, tool: &str) {
+        let command = format!("timeline.tool:{tool}");
+        let (label, glyph) = crate::menu::TIMELINE_TOOLS
+            .iter()
+            .find(|(c, ..)| *c == command)
+            .map_or(("", "timeline.trim"), |(_, label, _, glyph, _)| {
+                (*label, *glyph)
+            });
+        let title = match tool {
+            "selection" => TOOLS[0].2.to_owned(),
+            "split" => "Select: Blade (C)".to_owned(),
+            _ if label.is_empty() && !tool.is_empty() => {
+                format!("Select: {}{}", tool[..1].to_uppercase(), &tool[1..])
+            }
+            _ if !label.is_empty() => format!("Select: {label}"),
+            _ => TOOLS[0].2.to_owned(),
+        };
+        *self.timeline_tool.borrow_mut() = (glyph, title);
+    }
+
+    /// Development reviews (`review/toolmenu/<segment>`): opens the Select
+    /// or Shape variants menu near its toolbar segment. The exact segment
+    /// position is approximate because the GPUI band owns layout on Windows.
+    #[cfg(debug_assertions)]
+    pub fn review_tool_menu(&self, segment: isize) {
+        let entries: Vec<MenuEntry> = match segment {
+            0 => crate::menu::TIMELINE_TOOLS
+                .iter()
+                .map(|(command, label, ..)| MenuEntry::item(*label, *command))
+                .collect(),
+            2 => crate::host_model::SHAPES
+                .iter()
+                .map(|(variant, label, _)| MenuEntry::item(*label, format!("shape:{variant}")))
+                .collect(),
+            _ => return,
+        };
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(self.hwnd, &mut client) }.is_err() {
+            return;
+        }
+        let scale = match unsafe { GetDpiForWindow(self.hwnd) } {
+            0 => self.scale,
+            dpi => f64::from(dpi) / 96.,
+        };
+        let width = f64::from(client.right - client.left) / scale;
+        let tools_width = f64::from(crate::host_model::TOOL_SEGMENT) * 5.
+            + f64::from(crate::host_model::SEGMENT_MENU_INDICATOR);
+        let x = width / 2. - tools_width / 2.
+            + f64::from(crate::host_model::TOOL_SEGMENT) * (segment as f64 + 0.5);
+        self.context_menu(&entries, x as f32, (self.tokens.metrics.toolbar - 4.) as f32);
+    }
+
+    /// The toolbar v4 extension's declaration. Windows stores it as the
+    /// chrome's ordering/visibility source; custom declared controls are a
+    /// Windows-port follow-up, while built-ins participate in the band.
+    pub fn set_toolbar_declaration(&mut self, declaration: Option<Vec<serde_json::Value>>) {
+        *self.toolbar_declaration.borrow_mut() = declaration;
+    }
+
+    /// The toolbar visibility facts the interface tree reports. These are
+    /// resolved from the same state the GPUI chrome draws, rather than from
+    /// native toolbar items as on macOS.
+    pub fn interface_toolbar_visibility(&self) -> std::collections::BTreeMap<String, bool> {
+        let mut out = std::collections::BTreeMap::new();
+        let bar = self.toolbar_visible.get();
+        let declaration = self.toolbar_declaration.borrow();
+        let declared = |id: &str| {
+            declaration.as_ref().is_none_or(|items| {
+                items.iter().any(|item| {
+                    let item_id = item["id"].as_str().unwrap_or_default();
+                    item_id == id && item["visible"] != false
+                }) || id == "settings"
+            })
+        };
+        let mod_hidden = |id: &str| {
+            self.toolbar_mods()
+                .iter()
+                .any(|patch| patch.target == id && patch.hidden == Some(true))
+        };
+        let style_hidden = |id: &str| {
+            let class = match id {
+                "tools" => "segmented",
+                "add" => "menuButton",
+                "title" => "label",
+                _ => "button",
+            };
+            self.control_styles
+                .resolve(&self.tokens, class, "toolbar", &format!("toolbar.{id}"))
+                .hidden
+        };
+        for id in ["title", "tools", "add", "tasks", "agent", "export", "panelLibrary", "settings"] {
+            let conditional = match id {
+                "tasks" => self.task.borrow().as_ref().is_some_and(|task| !task.title.is_empty()),
+                "agent" => {
+                    let (has_project, panel_visible) = self.agent_button_context.get();
+                    crate::agent_launcher::show_agent_button(has_project, panel_visible)
+                }
+                _ => true,
+            };
+            out.insert(
+                id.to_owned(),
+                bar && conditional && declared(id) && !mod_hidden(id) && !style_hidden(id),
+            );
+        }
+        for item in self.ext_toolbar_items.borrow().iter() {
+            out.insert(item.id.clone(), bar && !self.hide_extension_items.get());
+        }
+        if let Some(items) = declaration.as_ref() {
+            for item in items {
+                if let Some(id) = item["id"].as_str()
+                    && !out.contains_key(id)
+                {
+                    out.insert(id.to_owned(), bar && item["visible"] != false);
+                }
+            }
+        }
+        out
+    }
+
+    /// Toolbar item bounds in window points. The Windows band is GPUI, not a
+    /// native toolbar with per-item views; layout-bound reporting is tracked
+    /// as a Windows-port gap, so no invented rectangles are reported.
+    pub fn interface_toolbar_bounds(&self) -> std::collections::BTreeMap<String, serde_json::Value> {
+        std::collections::BTreeMap::new()
     }
 
     /// A sheet asking for a workspace's name (the Mac's `workspace_sheet`):
@@ -1933,6 +2205,44 @@ impl NativeWindow {
     pub fn windowNumber(&self) -> isize {
         self.0.0 as isize
     }
+    /// Whether this is the app's main window. Win32 has no separate main/key
+    /// distinction for Powermove's one window roles, so foreground is main.
+    pub fn isMainWindow(&self) -> bool {
+        self.isKeyWindow()
+    }
+    /// The outer window rectangle. Portable callers use its size to compare
+    /// chrome and client heights; unlike macOS's flipped `NSRect`, Win32's y
+    /// grows down.
+    pub fn frame(&self) -> NativeRect {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(self.0, &mut rect) }.is_err() {
+            return NativeRect::default();
+        }
+        NativeRect {
+            x: rect.left as f64,
+            y: rect.top as f64,
+            size: NativeSize {
+                width: (rect.right - rect.left) as f64,
+                height: (rect.bottom - rect.top) as f64,
+            },
+        }
+    }
+    /// The client rectangle. The name mirrors AppKit's `contentLayoutRect`;
+    /// portable capture code compares it with [`frame`](Self::frame).
+    pub fn contentLayoutRect(&self) -> NativeRect {
+        let mut rect = RECT::default();
+        if unsafe { GetClientRect(self.0, &mut rect) }.is_err() {
+            return NativeRect::default();
+        }
+        NativeRect {
+            x: rect.left as f64,
+            y: rect.top as f64,
+            size: NativeSize {
+                width: (rect.right - rect.left) as f64,
+                height: (rect.bottom - rect.top) as f64,
+            },
+        }
+    }
     /// Whether this is a sheet; none exist yet.
     pub fn isSheet(&self) -> bool {
         false
@@ -2199,10 +2509,131 @@ impl Host {
     pub fn tab_info(&self) -> (usize, bool) {
         (0, true)
     }
+    /// Applies the live control-style registry. Windows panels and chrome
+    /// draw through `Kit`, so the host keeps the panel-bound registry for
+    /// chrome hit/state decisions rather than restyling AppKit controls.
+    pub fn apply_control_styles(&mut self, registry: &pm_design::ControlStyleRegistry) {
+        self.unbound_controls = registry.clone();
+        self.control_styles = bind_panel_state(registry, &self.open_panels);
+    }
+
+    /// Records the panels docked now and rebinds panel-backed control state.
+    pub fn set_open_panels(&mut self, open: std::collections::BTreeSet<String>) {
+        if self.open_panels == open {
+            return;
+        }
+        self.open_panels = open;
+        self.control_styles = bind_panel_state(&self.unbound_controls, &self.open_panels);
+    }
+
+    /// Applies the control plane's toolbar override to the pieces the GPUI
+    /// toolbar owns: visibility, hidden labels/icons/tooltips/order, tool
+    /// segments and suppression of extension items. Settings is protected,
+    /// as on macOS. Custom native toolbar items remain a Windows follow-up.
+    pub fn apply_toolbar_override(&mut self, override_: &crate::control_plane::ToolbarOverride) {
+        self.hide_extension_items
+            .set(override_.hide_extension_items.unwrap_or(false));
+        self.control_toolbar_order = override_.order.clone();
+        self.toolbar_visible.set(override_.visible.unwrap_or(true));
+
+        let mut mods: Vec<ExtensionToolbarMod> = override_
+            .hidden
+            .iter()
+            .filter(|id| !id.eq_ignore_ascii_case("settings"))
+            .map(|id| ExtensionToolbarMod {
+                target: id.clone(),
+                hidden: Some(true),
+                ..Default::default()
+            })
+            .collect();
+        for (target, patch) in &override_.item_overrides {
+            if target.eq_ignore_ascii_case("settings") {
+                continue;
+            }
+            if let Some(existing) = mods.iter_mut().find(|m| m.target == *target) {
+                if patch.label.is_some() {
+                    existing.label = patch.label.clone();
+                }
+                if patch.icon.is_some() {
+                    existing.icon = patch.icon.clone();
+                }
+                if patch.tooltip.is_some() {
+                    existing.tooltip = patch.tooltip.clone();
+                }
+                if patch.badge.is_some() {
+                    existing.badge = patch.badge.clone();
+                }
+                if patch.hidden.is_some() {
+                    existing.hidden = patch.hidden;
+                }
+            } else {
+                mods.push(ExtensionToolbarMod {
+                    target: target.clone(),
+                    label: patch.label.clone(),
+                    icon: patch.icon.clone(),
+                    tooltip: patch.tooltip.clone(),
+                    badge: patch.badge.clone(),
+                    hidden: patch.hidden,
+                    ..Default::default()
+                });
+            }
+        }
+        if let Some(wanted) = override_.effective_tool_segments() {
+            let segments = wanted
+                .iter()
+                .filter_map(|name| tool_index_from_name(name))
+                .map(|i| TOOLS[i].0.to_owned())
+                .collect::<Vec<_>>();
+            if let Some(entry) = mods.iter_mut().find(|m| m.target == "tools") {
+                entry.segments = Some(segments);
+            } else {
+                mods.push(ExtensionToolbarMod {
+                    target: "tools".into(),
+                    segments: Some(segments),
+                    ..Default::default()
+                });
+            }
+        }
+        self.control_toolbar_mods = mods;
+    }
+
+    /// Extension toolbar mods merged under control-plane mods, exactly the
+    /// precedence the macOS host uses. Hidden extension items also hide
+    /// their mods, while explicit control-plane mods still apply.
+    pub fn toolbar_mods(&self) -> Vec<ExtensionToolbarMod> {
+        let mut combined = Vec::new();
+        if !self.hide_extension_items.get() {
+            combined.extend(
+                self.ext_toolbar_mods
+                    .borrow()
+                    .iter()
+                    .filter(|ext_mod| {
+                        !self
+                            .control_toolbar_mods
+                            .iter()
+                            .any(|control| control.target == ext_mod.target)
+                    })
+                    .cloned(),
+            );
+        }
+        combined.extend(self.control_toolbar_mods.iter().cloned());
+        combined
+    }
+
+    /// Stores the re-ink fade read by the next GPUI toolbar frame.
+    pub fn set_toolbar_ink(&self, alpha: f64) {
+        self.toolbar_ink.set(alpha);
+    }
+
+    /// Selects the shape variant the toolbar's shape segment shows.
+    pub fn set_shape_variant(&self, variant: &str) {
+        *self.shape_variant.borrow_mut() = variant.to_owned();
+    }
+
     /// Select a shape tool by variant: the toolbar's shape segment shows
     /// its glyph.
     pub fn select_shape(&self, variant: &str) {
-        *self.shape_variant.borrow_mut() = variant.to_owned();
+        self.set_shape_variant(variant);
     }
     /// Export progress shown in the toolbar's pill.
     pub fn set_export_progress(&mut self, activity: Option<ExportActivity>) {

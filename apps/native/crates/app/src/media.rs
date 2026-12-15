@@ -168,7 +168,23 @@ fn resolve(item: &MediaEntry, asset: Option<&pm_model::Node>, objects: &Path) ->
             found.nlink() == 1
         };
         #[cfg(windows)]
-        let single_link = true;
+        let single_link = {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+            };
+            fs::File::open(&object)
+                .ok()
+                .and_then(|file| {
+                    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+                    // SAFETY: live file handle and correctly sized output storage.
+                    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+                        .ok()
+                        .map(|()| info.nNumberOfLinks)
+                })
+                .is_some_and(|links| links == 1)
+        };
         if single_link
             && let Ok(file) = fs::File::options().append(true).open(&object)
         {

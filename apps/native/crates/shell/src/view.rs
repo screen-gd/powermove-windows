@@ -4308,6 +4308,7 @@ impl Render for Editor {
         // The key window's mod renames the interface's words; the menu bar
         // is built again with them. (One menu bar: a window behind never
         // takes it over, or two windows would rebuild it in turn.)
+        #[cfg(target_os = "macos")]
         if w.is_window_active() && crate::strings::set(&self.chrome.strings) {
             crate::install_menus();
         }
@@ -4482,7 +4483,8 @@ impl Editor {
             if let Some(host) = &self.host {
                 crate::win::popup::drain(host, w, cx);
                 let kit =
-                    crate::kit::Kit::new(&t, &self.motion, |v: &mut Editor| &mut v.motion, w, cx);
+                    crate::kit::Kit::new(&t, &self.motion, |v: &mut Editor| &mut v.motion, w, cx)
+                        .with_controls(&self.controls);
                 rendered = rendered.child(crate::win::overlay::element(host.clone(), t.clone()));
                 rendered = rendered.child(crate::win_toolbar::chrome(
                     host,
@@ -4498,6 +4500,7 @@ impl Editor {
                 {
                     rendered = rendered.child(sheet);
                 }
+                rendered = rendered.child(crate::win::overlay::easing_element(host.clone(), t.clone()));
             }
             return rendered.into_any_element();
         }
@@ -7916,6 +7919,7 @@ impl Editor {
             {
                 root = root.child(sheet);
             }
+            root = root.child(crate::win::overlay::easing_element(host.clone(), t.clone()));
         }
         root = root.children(toolbar_strip);
         for cfg in [

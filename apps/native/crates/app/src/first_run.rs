@@ -2683,6 +2683,7 @@ impl Driver {
                     crate::first_run_mash::note_request(Some(record));
                     // The app's windows open unseen: off every display,
                     // drawing, never taking the keys, until setup ends.
+                    #[cfg(target_os = "macos")]
                     gpui_macos::hold_windows();
                     (driver.finish)(cx);
                     driver.watch_feed(cx);
@@ -2796,6 +2797,7 @@ impl Driver {
         if early {
             // The app's first window, at work behind the steps: it comes
             // forward as they leave.
+            #[cfg(target_os = "macos")]
             gpui_macos::release_held_windows();
         }
         if !early {

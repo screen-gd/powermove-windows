@@ -462,7 +462,7 @@ pub fn project_menu_entries_with(
         }
         if let (Some(label), Some(command)) =
             (label, item.get("command").and_then(serde_json::Value::as_str))
-            && is_protected_command(command).is_none()
+            && pm_design::is_protected_command(command).is_none()
         {
             entries.push(MenuEntry::item(label.to_owned(), command.to_owned()));
         }
@@ -641,13 +641,18 @@ impl Spec {
 
 
 /// The toolbar's tool segments: command, symbol, label.
-pub const TOOLS: [(&str, &str, &str); 5] = [
+pub const TOOLS: [(&str, &str, &str); 8] = [
     ("toolSelect", "cursorarrow", "Select (V)"),
     ("toolAnchor", "scope", "Anchor (Y)"),
     ("toolShape", "square.on.circle", "Shape (Q)"),
-    ("toolPen", "pencil.tip", "Pen (P)"),
+    ("toolPen", "pencil.tip", "Pen (G)"),
     ("toolText", "textformat", "Text (⌘T)"),
+    ("toolHand", "hand.raised", "Hand (H)"),
+    ("toolZoom", "magnifyingglass", "Zoom (Z)"),
+    ("toolRotate", "rotate.right", "Rotate (W)"),
 ];
+/// How many leading entries the toolbar shows without a tools mod.
+pub const STOCK_TOOLS: usize = 5;
 /// The vector-editing tool segments the group swaps to in vector mode.
 pub const VECTOR_TOOLS: [(&str, &str, &str); 4] = [
     ("toolEditPoints", "cursorarrow", "Move Points"),

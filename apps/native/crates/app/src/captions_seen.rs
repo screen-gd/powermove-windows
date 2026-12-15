@@ -3,17 +3,21 @@
 //! none). A few frames where a cue should show are decoded from the file and
 //! their text recognized on this Mac (Vision); a cue whose words are not
 //! there, or that runs off the frame, is a blocking finding.
+#[cfg(target_os = "macos")]
 use objc2::{
     rc::{Allocated, Retained},
     runtime::{AnyClass, AnyObject, Bool},
 };
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
     CGImageByteOrderInfo,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSArray, NSDictionary, NSRect, NSString};
 use serde_json::{Value, json};
 
+#[cfg(target_os = "macos")]
 #[link(name = "Vision", kind = "framework")]
 unsafe extern "C" {}
 
@@ -151,6 +155,7 @@ pub(crate) fn same_word(a: &str, b: &str) -> bool {
 /// The lines of text in one RGBA8 frame: each line's text and its box
 /// (fractions of the frame from the top left). Empty when the recognizer
 /// isn't there or fails.
+#[cfg(target_os = "macos")]
 fn read(pixels: &[u8], w: u32, h: u32) -> Vec<(String, [f64; 4])> {
     let (w, h) = (w as usize, h as usize);
     if w < 16 || h < 16 || pixels.len() < w * h * 4 {
@@ -225,6 +230,13 @@ fn read(pixels: &[u8], w: u32, h: u32) -> Vec<(String, [f64; 4])> {
             })
             .collect()
     }
+}
+
+#[cfg(windows)]
+fn read(_pixels: &[u8], _w: u32, _h: u32) -> Vec<(String, [f64; 4])> {
+    // Windows has no Vision OCR; caption readback reports no text until a
+    // Windows OCR implementation lands.
+    vec![]
 }
 
 /// What one frame of the file showed against the cue expected there: the

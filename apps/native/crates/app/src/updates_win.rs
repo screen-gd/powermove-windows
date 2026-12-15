@@ -32,6 +32,12 @@ pub fn current_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+/// Windows checks releases through its browser handoff rather than Sparkle;
+/// that updater surface is always available.
+pub(crate) fn available(_cx: &App) -> bool {
+    true
+}
+
 /// What the development fixture and GitHub's release API hold: release objects.
 #[derive(Clone, Default, Deserialize)]
 struct Feed {

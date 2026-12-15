@@ -851,9 +851,59 @@ pub fn ext_save_dialog(
     rx
 }
 
-/// A media document package the Finder answers for `path` (macOS packages).
-pub fn media_document(_path: &std::path::Path) -> Result<PathBuf, &'static str> {
-    Err("media documents are macOS packages")
+/// A file an agent's reply names, made safe to show: every link resolved,
+/// a regular file whose extension is an image, video or sound Powermove
+/// imports, never a program or script. Windows has no execute bit; the
+/// executable/script extensions below are the launchable kinds.
+pub fn media_document(path: &std::path::Path) -> Result<PathBuf, &'static str> {
+    const MOVED: &str = "That file couldn’t be found. It may have moved.";
+    const REFUSED: &str = "That file isn’t an image, video or sound, so it wasn’t opened.";
+    const MEDIA: &[&str] = &[
+        "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico", "svg", "tif", "tiff",
+        "heic", "heif", "exr", "dpx", "tga", "psd", "wav", "mp3", "m4a", "aac", "ogg",
+        "oga", "opus", "weba", "flac", "aif", "aiff", "aifc", "caf", "mp4", "mov", "m4v",
+        "webm", "mkv", "avi", "wmv", "asf", "flv", "mpg", "mpeg", "m2v", "mts", "m2ts",
+        "ts", "3gp", "3g2", "mxf", "ogv", "dv", "vob",
+    ];
+    let resolved = std::fs::canonicalize(path).map_err(|_| MOVED)?;
+    let metadata = std::fs::symlink_metadata(&resolved).map_err(|_| MOVED)?;
+    let extension = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    if !metadata.is_file()
+        || is_bundle_or_executable(&resolved, &metadata)
+        || !extension.is_some_and(|e| MEDIA.contains(&e.as_str()))
+    {
+        return Err(REFUSED);
+    }
+    Ok(resolved)
+}
+/// A folder result is Explorer-only. Recheck the folder and its direct
+/// children on the file worker in case a link replaced either since listing.
+pub fn reply_document(
+    path: &std::path::Path,
+    folder: bool,
+    parent: Option<&std::path::Path>,
+) -> Result<PathBuf, &'static str> {
+    const MOVED: &str = "That file or folder couldn’t be found. It may have moved.";
+    let directory = |p: &std::path::Path| {
+        if !p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(MOVED);
+        }
+        p.canonicalize().map_err(|_| MOVED)
+    };
+    if folder {
+        return directory(path);
+    }
+    let file = media_document(path)?;
+    if let Some(parent) = parent
+        && (file.parent() != Some(directory(parent)?.as_path())
+            || !path.symlink_metadata().is_ok_and(|m| m.is_file()))
+    {
+        return Err(MOVED);
+    }
+    Ok(file)
 }
 /// Open `path` in its default app (`NSWorkspace`).
 pub fn open_document(path: &std::path::Path) -> bool {
@@ -871,6 +921,121 @@ pub fn reveal(path: &std::path::Path) {
         .arg(format!("/select,{}", path.display()))
         .spawn();
 }
+/// Strips a trailing `:line` or `:line:col` suffix from a path string.
+fn strip_line_col_suffix(raw: &str) -> Option<&str> {
+    let (prefix, last) = raw.rsplit_once(':')?;
+    if last.is_empty() || !last.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some((earlier, prev)) = prefix.rsplit_once(':') {
+        if !prev.is_empty() && prev.bytes().all(|b| b.is_ascii_digit()) && !earlier.is_empty() {
+            return Some(earlier);
+        }
+    }
+    (!prefix.is_empty()).then_some(prefix)
+}
+
+/// Resolves a `file://` URL, absolute path, drive path, or `~/…` path (with
+/// optional `#L10-L20` fragment or `:line[:col]` suffix) to a filesystem path.
+pub(crate) fn resolve_local_link_path(raw: &str, home: Option<&std::path::Path>) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let candidate = if let Ok(parsed) = url::Url::parse(trimmed) {
+        if parsed.scheme() != "file" {
+            return None;
+        }
+        parsed.to_file_path().ok()?
+    } else {
+        let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+        if let Some(rest) = without_fragment.strip_prefix("~/") {
+            home?.join(rest)
+        } else {
+            let path = std::path::Path::new(without_fragment);
+            if path.is_absolute() || without_fragment.starts_with("\\") {
+                path.to_path_buf()
+            } else {
+                return None;
+            }
+        }
+    };
+    if candidate.exists() {
+        return Some(candidate);
+    }
+    if let Some(as_str) = candidate.to_str()
+        && let Some(stripped) = strip_line_col_suffix(as_str)
+    {
+        let trimmed_path = PathBuf::from(stripped);
+        if trimmed_path.exists() {
+            return Some(trimmed_path);
+        }
+    }
+    Some(candidate)
+}
+
+/// True when `path` is an executable file, script, installer or shortcut
+/// that must never be launched directly from an agent prose link.
+pub(crate) fn is_bundle_or_executable(path: &std::path::Path, _metadata: &std::fs::Metadata) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some(
+            "exe" | "bat" | "cmd" | "com" | "msi" | "msp" | "lnk" | "ps1" | "psm1" | "psd1"
+                | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh" | "scr" | "dll" | "cpl"
+                | "app" | "command" | "tool" | "workflow" | "action" | "pkg" | "mpkg"
+                | "dmg" | "scpt" | "applescript" | "osascript" | "sh" | "zsh" | "bash"
+                | "py" | "pyw" | "rb" | "pl" | "jar"
+        )
+    )
+}
+
+/// Safely opens a local file or folder linked from agent prose. Ordinary
+/// documents open in their registered viewer; directories open in Explorer;
+/// executables and unknown types are only revealed, never run.
+pub fn open_local_link(raw: &str) -> Result<(), &'static str> {
+    if pm_compat_runner::store_install::lane_launch() {
+        eprintln!("Powermove (lane build) would open local link: {raw}");
+        if let Some(log) = std::env::var_os("PM_FAKE_URL_LOG") {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+            {
+                let _ = writeln!(file, "{raw}");
+            }
+        }
+        return Ok(());
+    }
+    const MOVED: &str = "That file couldn’t be found. It may have moved.";
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    let candidate = resolve_local_link_path(raw, home.as_deref()).ok_or(MOVED)?;
+    let resolved = std::fs::canonicalize(&candidate).map_err(|_| MOVED)?;
+    let metadata = std::fs::symlink_metadata(&resolved).map_err(|_| MOVED)?;
+    if is_bundle_or_executable(&resolved, &metadata) {
+        reveal(&resolved);
+        return Ok(());
+    }
+    if !open_document(&resolved) {
+        reveal(&resolved);
+    }
+    Ok(())
+}
+
+/// Captures one window by the numeric handle `NativeWindow::windowNumber`
+/// exposes on Windows. Uses PrintWindow, reaching DirectComposition content.
+pub fn capture_window(number: u32) -> Option<image::RgbaImage> {
+    pm_shell::capture_window_image(windows::Win32::Foundation::HWND(
+        number as usize as *mut _,
+    ))
+}
+
 /// Undo/redo labels for the Edit menu: stored for the menubar's next build.
 pub fn history_labels(undo: Option<&str>, redo: Option<&str>) {
     pm_shell::history_titles(undo, redo);

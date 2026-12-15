@@ -35,16 +35,28 @@ pub fn start(profile: Option<&Path>, development: bool) -> Result<()> {
     if !preview::identity().preview {
         return Ok(());
     }
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
-    let own = match (profile, &home) {
+    let home = pm_first_launch::user_home();
+    let application_support = pm_first_launch::application_support().or_else(|| {
+        home.as_deref()
+            .map(pm_first_launch::application_support_for_home)
+    });
+    let own = match (profile, &application_support) {
         (Some(profile), _) => profile.to_owned(),
-        (None, Some(home)) => pm_first_launch::own_profile(&support(Path::new(home))),
-        (None, None) => anyhow::bail!("HOME is required for Powermove Preview"),
+        (None, Some(support)) => pm_first_launch::own_profile(support),
+        (None, None) => anyhow::bail!("a user application-data folder is required for Powermove Preview"),
     };
-    let source = main_source(home.as_deref(), development);
+    let source = application_support
+        .as_deref()
+        .and_then(|support| main_source(support, development));
     let mut protected = vec![];
-    for home in [real_home(), home.map(PathBuf::from)].into_iter().flatten() {
-        let support = support(&home);
+    let mut supports = application_support.into_iter().collect::<Vec<_>>();
+    for home in [real_home(), home].into_iter().flatten() {
+        let support = pm_first_launch::application_support_for_home(&home);
+        if !supports.contains(&support) {
+            supports.push(support);
+        }
+    }
+    for support in supports {
         protected.push(pm_first_launch::beta_profile(&support));
         protected.push(support.join(pm_first_launch::ELECTRON_FOLDER));
     }
@@ -60,9 +72,14 @@ pub fn start(profile: Option<&Path>, development: bool) -> Result<()> {
         own.display()
     );
     let exe = std::env::current_exe().ok();
+    let helper_name = if cfg!(windows) {
+        "pm-store-helper.exe"
+    } else {
+        "pm-store-helper"
+    };
     let helper = exe
         .as_ref()
-        .and_then(|exe| Some(exe.parent()?.join("pm-store-helper")));
+        .and_then(|exe| Some(exe.parent()?.join(helper_name)));
     // Claude Code and Codex sandbox their own shells, which can't nest in
     // this rule: they start outside it, from the profile's downloaded
     // runtimes or the bundle's Resources.
@@ -100,13 +117,10 @@ pub fn start(profile: Option<&Path>, development: bool) -> Result<()> {
     }
     Ok(())
 }
-fn support(home: &Path) -> PathBuf {
-    home.join("Library/Application Support")
-}
 /// The main app's profile to copy from. A development launch may name one
 /// (`PM_PREVIEW_MAIN_PROFILE`, a fixture); a harness launch
 /// (`PM_NATIVE_NO_ORIGINAL=1`) never reads the real one.
-fn main_source(home: Option<&OsStr>, development: bool) -> Option<PathBuf> {
+fn main_source(application_support: &Path, development: bool) -> Option<PathBuf> {
     let named = std::env::var_os("PM_PREVIEW_MAIN_PROFILE").filter(|p| !p.is_empty());
     if development && let Some(named) = named {
         return Some(PathBuf::from(named));
@@ -114,9 +128,10 @@ fn main_source(home: Option<&OsStr>, development: bool) -> Option<PathBuf> {
     if std::env::var_os("PM_NATIVE_NO_ORIGINAL").as_deref() == Some(OsStr::new("1")) {
         return None;
     }
-    Some(pm_first_launch::beta_profile(&support(Path::new(home?))))
+    Some(pm_first_launch::beta_profile(application_support))
 }
 /// The account's home folder, whatever `HOME` says.
+#[cfg(unix)]
 fn real_home() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: getpwuid returns static storage or null; copied out at once.
@@ -129,6 +144,19 @@ fn real_home() -> Option<PathBuf> {
         })
     }
 }
+/// Windows resolves the account home through USERPROFILE in `user_home`.
+#[cfg(windows)]
+fn real_home() -> Option<PathBuf> {
+    pm_first_launch::user_home()
+}
+#[cfg(debug_assertions)]
+fn write_refused(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    return error.raw_os_error() == Some(libc::EPERM);
+    #[cfg(windows)]
+    return error.raw_os_error() == Some(5); // ERROR_ACCESS_DENIED
+}
+
 /// Development builds: whether the guard lets this process write `path`
 /// (0 written, 77 refused, 1 other failure).
 #[cfg(debug_assertions)]
@@ -139,7 +167,7 @@ fn write_probe(path: &Path) -> i32 {
         .open(path)
     {
         Ok(_) => 0,
-        Err(e) if e.raw_os_error() == Some(libc::EPERM) => 77,
+        Err(e) if write_refused(&e) => 77,
         Err(e) => {
             eprintln!("{e}");
             1
@@ -183,7 +211,7 @@ impl crate::session::Controller {
     /// Copy Library from Powermove…, from Settings › Storage.
     pub(crate) fn copy_library_from_main(
         &mut self,
-        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        window: crate::platform::Native,
         cx: &mut gpui::Context<Self>,
     ) {
         let answer = confirm_alert().sheet(&window);

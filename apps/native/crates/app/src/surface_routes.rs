@@ -303,7 +303,7 @@ impl Controller {
     pub(crate) fn archive_extension_in(
         &mut self,
         id: String,
-        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        window: crate::platform::Native,
         confirm: bool,
         on_confirm: Option<Box<dyn FnOnce(&mut App)>>,
         cx: &mut Context<Self>,

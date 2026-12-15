@@ -161,7 +161,7 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "chevron.right" => turned(pierre!("Chevron"), 3),
         // Tools (the toolbar's segments and the Shape tool's kinds).
         "cursorarrow" => g(pierre!("Cursor")),
-        "crop.rotate" => g(pierre!("Reload")),
+        "crop.rotate" | "rotate.right" => g(pierre!("Reload")),
         "scope" => g(drawn!("anchor")),
         "square.on.circle" => g(drawn!("shape")),
         // The Pen tool draws paths: a nib, not Pierre's pencil (rename).
@@ -537,6 +537,7 @@ mod tests {
         "chevron.right",
         "cursorarrow",
         "crop.rotate",
+        "rotate.right",
         "scope",
         "square.on.circle",
         "pencil.tip",

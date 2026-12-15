@@ -216,10 +216,6 @@ fn launch(
     // before they land (`gpui_windows`' IDropTarget), so there is nothing
     // to stage.
     let _ = drop_directory;
-    let theme_error = theme::load_from_env();
-    if let Some(e) = &theme_error {
-        eprintln!("{e}");
-    }
     let platform = gpui_windows::WindowsPlatform::new(false)?;
     let app = Application::with_platform(Rc::new(platform));
     // A cold start delivers its documents before `run`'s callback: listen
@@ -291,8 +287,18 @@ pub fn capture_app(run: impl FnOnce(&mut App) + 'static) {
 /// `release:`.
 pub(crate) static REVIEW_HELD: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static SYNTHETIC_HELD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Synthetic panel input's view of the left button (`computer_use_panel`):
+/// while down it is held even though no OS mouse button is.
+pub fn set_synthetic_button_held(held: bool) {
+    SYNTHETIC_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
+}
 pub fn left_button_held() -> bool {
     if cfg!(debug_assertions) && REVIEW_HELD.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    if SYNTHETIC_HELD.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
@@ -1522,14 +1528,11 @@ pub mod viewer_slot {}
 #[path = "region_pick.rs"]
 pub mod region_pick;
 
-/// Copies the window's painted pixels into `path` using PrintWindow with
+/// Copies the window's painted pixels using PrintWindow with
 /// PW_RENDERFULLCONTENT, which reaches DirectComposition-hosted content.
-pub(crate) fn capture_window(
+pub fn capture_window_image(
     hwnd: windows::Win32::Foundation::HWND,
-    path: &std::path::Path,
-) -> anyhow::Result<()> {
-    use anyhow::Context as _;
-    use windows::Win32::Foundation::HWND;
+) -> Option<image::RgbaImage> {
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
         CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -1540,10 +1543,12 @@ pub(crate) fn capture_window(
     const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(0x2);
     unsafe {
         let mut rect = std::mem::zeroed();
-        GetWindowRect(hwnd, &mut rect)?;
+        GetWindowRect(hwnd, &mut rect).ok()?;
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
-        anyhow::ensure!(width > 0 && height > 0, "window has empty bounds");
+        if width <= 0 || height <= 0 {
+            return None;
+        }
 
         let screen_dc = GetDC(Some(hwnd));
         let mem_dc = CreateCompatibleDC(Some(screen_dc));
@@ -1562,8 +1567,7 @@ pub(crate) fn capture_window(
                 0,
                 SRCCOPY,
             )
-            .ok()
-            .context("BitBlt fallback failed")?;
+            .ok()?;
         }
 
         let mut info: BITMAPINFO = std::mem::zeroed();
@@ -1590,8 +1594,23 @@ pub(crate) fn capture_window(
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(mem_dc);
         ReleaseDC(Some(hwnd), screen_dc);
-        bitmap_to_png(bgra, width, height, path)?;
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2); // BGRA -> RGBA
+            px[3] = 255;
+        }
+        image::RgbaImage::from_raw(width as u32, height as u32, bgra)
     }
+}
+
+/// Copies the window's painted pixels into `path`.
+pub(crate) fn capture_window(
+    hwnd: windows::Win32::Foundation::HWND,
+    path: &std::path::Path,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    capture_window_image(hwnd)
+        .context("window capture returned no pixels")?
+        .save(path)?;
     Ok(())
 }
 

@@ -195,6 +195,10 @@ pub struct NativeControl {
     placeholder: RefCell<Option<String>>,
     /// The slider's painted track bounds, for pointer → value.
     track: Rc<Cell<Bounds<Pixels>>>,
+    /// A developer-level control style resolved by the v4 surface.
+    control_style: Option<pm_design::ResolvedControlStyle>,
+    /// The look's slider track-fill knob (`controls.slider.native.fill`).
+    look_slider_fill: Option<u32>,
 }
 
 impl EventEmitter<Value> for NativeControl {}
@@ -258,6 +262,8 @@ impl NativeControl {
             host_value: RefCell::new(None),
             placeholder: RefCell::new(None),
             track: Rc::new(Cell::new(Bounds::default())),
+            control_style: None,
+            look_slider_fill: None,
         }
     }
     /// A native search with the same height as the kit's header buttons.
@@ -395,6 +401,22 @@ impl NativeControl {
             .or_else(|| self.value.as_str().map(str::to_owned))
             .unwrap_or(self.label.to_string())
     }
+    /// Wears the look's public native knobs. On Windows the slider is GPUI
+    /// paint, so its track-fill knob feeds the same recipe resolution as a
+    /// developer accent rather than an AppKit property.
+    pub fn apply_look(&mut self, styles: &pm_design::look::Styles) {
+        self.look_slider_fill = styles.slider().fill;
+    }
+    /// Applies a developer-level resolved control style. The kit recipes
+    /// already know how to paint these fields; this stores the resolution and
+    /// `render` injects it under this control's stable element id.
+    pub fn apply_resolved_style(
+        &mut self,
+        resolved: &pm_design::ResolvedControlStyle,
+        _t: &pm_design::Tokens,
+    ) {
+        self.control_style = resolved.has_override.then(|| resolved.clone());
+    }
     pub fn update(
         &mut self,
         value: &Value,
@@ -494,9 +516,65 @@ impl NativeControl {
     }
 }
 
+fn control_patch(resolved: &pm_design::ResolvedControlStyle) -> pm_design::ControlStyle {
+    pm_design::ControlStyle {
+        material: (!matches!(resolved.material, pm_design::ControlMaterial::Auto))
+            .then_some(resolved.material),
+        shape: (!matches!(resolved.shape, pm_design::ControlShape::Auto)).then_some(resolved.shape),
+        radius: Some(resolved.radius),
+        fill: resolved.fill,
+        hover_fill: resolved.hover_fill,
+        active_fill: resolved.active_fill,
+        selected_fill: resolved.selected_fill,
+        disabled_fill: resolved.disabled_fill,
+        text_color: resolved.text_color,
+        active_text_color: resolved.active_text_color,
+        muted_text_color: resolved.muted_text_color,
+        border_color: resolved.border_color,
+        border_width: (resolved.border_width != 0.).then_some(resolved.border_width),
+        accent: resolved.accent,
+        glass_tint: resolved.glass_tint,
+        glass_opacity: resolved.glass_opacity,
+        opacity: (resolved.opacity != 1.).then_some(resolved.opacity),
+        shadow: resolved.shadow,
+        height: resolved.height,
+        padding_x: resolved.padding_x,
+        padding_y: resolved.padding_y,
+        gap: resolved.gap,
+        font_size: resolved.font_size,
+        font_weight: resolved.font_weight,
+        variant: resolved.variant.clone(),
+        hidden: resolved.hidden.then_some(true),
+        disabled: resolved.disabled.then_some(true),
+    }
+}
+
 impl Render for NativeControl {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let kit = Kit::new(&self.t, &self.motion, |v: &mut Self| &mut v.motion, window, cx);
+        let mut kit = Kit::new(&self.t, &self.motion, |v: &mut Self| &mut v.motion, window, cx);
+        let style_patch = self.control_style.as_ref().map(control_patch).or_else(|| {
+            (self.kind == Kind::Slider && self.look_slider_fill.is_some())
+                .then(pm_design::ControlStyle::default)
+        });
+        if let Some(mut patch) = style_patch {
+            if self.kind == Kind::Slider && let Some(fill) = self.look_slider_fill {
+                patch.accent = Some(fill);
+            }
+            let prefix = match self.kind {
+                Kind::Switch => "nc-switch",
+                Kind::Checkbox | Kind::Radio => "nc-check",
+                Kind::Push | Kind::PopupTrigger => "nc-push",
+                Kind::Popup => "nc-popup",
+                Kind::Segmented => "nc-seg",
+                Kind::Slider => "nc-slider",
+                Kind::Search | Kind::Text | Kind::Well => "nc",
+            };
+            let element = match self.kind {
+                Kind::Slider => format!("{prefix}-{}-k", self.id),
+                _ => format!("{prefix}-{}", self.id),
+            };
+            kit.controls.controls.insert(element, patch);
+        }
         if let Some(field) = &self.field {
             if let Some(text) = self.host_value.borrow_mut().take() {
                 field.update(cx, |f, cx| {
@@ -512,7 +590,8 @@ impl Render for NativeControl {
                 field.update(cx, |f, cx| f.begin_editing(cx));
             }
         }
-        let disabled = self.disabled;
+        let style = self.control_style.clone();
+        let disabled = self.disabled || style.as_ref().is_some_and(|s| s.disabled);
         let id = self.id.clone();
         let element: AnyElement = match self.kind {
             Kind::Switch => {
@@ -665,8 +744,16 @@ impl Render for NativeControl {
             // control does at the row's right.
             div().w_full().flex().items_center().justify_end()
         };
+        let hidden = style.as_ref().is_some_and(|s| s.hidden);
+        let opacity = style.as_ref().map_or(1., |s| s.opacity);
+        let height = style
+            .as_ref()
+            .and_then(|s| s.height)
+            .unwrap_or(self.height);
         root.child(element)
-            .when(self.height > 0., |d| d.h(px(self.height)))
+            .when(hidden, |d| d.hidden())
+            .when(opacity < 1., |d| d.opacity(opacity))
+            .when(height > 0., |d| d.h(px(height)))
             .into_any_element()
     }
 }

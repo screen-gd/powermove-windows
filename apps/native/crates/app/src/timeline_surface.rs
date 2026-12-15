@@ -799,8 +799,10 @@ pub struct TimelineSurface {
     review_mark: Option<String>,
     review_motion: pm_shell::motion::Motion<u64>,
     /// The change bar: the toolbar's glass pill, while a review waits.
+    #[cfg(target_os = "macos")]
     glass_bar: Option<(Entity<pm_shell::glass_bar::GlassBar>, Subscription, f32)>,
     /// The card under an opened cut, in the change bar's glass.
+    #[cfg(target_os = "macos")]
     ghost_glass: Option<(Entity<pm_shell::glass_bar::GlassBar>, Subscription)>,
     /// Tracks mode: live target-track badge shown beside pointer during a vertical clip drag.
     track_pill: Option<(String, f64, f64)>,
@@ -997,7 +999,9 @@ impl TimelineSurface {
             review_step: None,
             review_mark: None,
             review_motion: Default::default(),
+            #[cfg(target_os = "macos")]
             glass_bar: None,
+            #[cfg(target_os = "macos")]
             ghost_glass: None,
             track_pill: None,
             late: None,
@@ -1725,10 +1729,13 @@ impl TimelineSurface {
             return 0.;
         }
         let t = &self.tokens;
+        #[cfg(target_os = "macos")]
         let bar = self
             .glass_bar
             .as_ref()
             .map_or(t.metrics.control + 2. * t.space.md, |(_, _, height)| *height);
+        #[cfg(windows)]
+        let bar = t.metrics.control + 2. * t.space.md;
         bar + 2. * t.space.sm
     }
     /// The bottom bar's layout for the view as it stands.
@@ -9144,12 +9151,26 @@ fn faded_line(t: &Tokens, text: impl IntoElement) -> Div {
 }
 /// What an agent's run changed, on the timeline (`see_changes`).
 impl TimelineSurface {
+    #[cfg(target_os = "macos")]
+    fn clear_change_bar_glass(&mut self) {
+        self.glass_bar = None;
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn clear_change_bar_glass(&mut self) {}
+    #[cfg(target_os = "macos")]
+    fn clear_ghost_glass(&mut self) {
+        self.ghost_glass = None;
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn clear_ghost_glass(&mut self) {}
     /// Replay both the glass slots and any popup covering native controls.
     pub(crate) fn keep_native_slots(&self, window: &Window, cx: &App) {
         self.quick_ease.occlude_controls(window);
+        #[cfg(target_os = "macos")]
         if let Some((bar, _, _)) = &self.glass_bar {
             bar.read(cx).keep();
         }
+        #[cfg(target_os = "macos")]
         if let Some((card, _)) = &self.ghost_glass
             && self.looking.open.is_some()
         {
@@ -9174,10 +9195,10 @@ impl TimelineSurface {
         }
         if review.is_empty() {
             self.review_step = None;
-            self.glass_bar = None;
+            self.clear_change_bar_glass();
         }
         if self.looking.open.is_none() {
-            self.ghost_glass = None;
+            self.clear_ghost_glass();
         }
         self.review = review;
         self.frame = None;
@@ -9224,7 +9245,7 @@ impl TimelineSurface {
         }
         self.looking.open = id.clone();
         if id.is_none() {
-            self.ghost_glass = None;
+            self.clear_ghost_glass();
         }
         // An open ghost folds the frame open at its join, and the playhead
         // after it stands later by its room.
@@ -9273,7 +9294,7 @@ impl TimelineSurface {
     fn ghost_card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         use pm_shell::kit::{Button, Kit, Recipes as _};
         if self.looking.open.is_none() {
-            self.ghost_glass = None;
+            self.clear_ghost_glass();
             return self.mark_card(window, cx);
         }
         let id = self.looking.open.clone()?;
@@ -9300,6 +9321,7 @@ impl TimelineSurface {
             (false, _) => reason.to_owned(),
         };
         let card_style = self.controls.resolve(&self.tokens, "card", "timeline", "ghost-card");
+        #[cfg(target_os = "macos")]
         if pm_shell::text::available(window) && !card_style.wants_flat_native_replacement() {
             return self.ghost_glass_card(&ghost, &why, at, window, cx);
         }
@@ -9384,6 +9406,7 @@ impl TimelineSurface {
     /// The opened cut's card in the change bar's glass and grammar: what it
     /// took (and why, quieter, warning-tinted when the agent asks for a
     /// look), Before, After, Restore and Keep as quiet titles.
+    #[cfg(target_os = "macos")]
     fn ghost_glass_card(
         &mut self,
         ghost: &pm_panel_timeline::changes::Ghost,
@@ -9516,7 +9539,7 @@ impl TimelineSurface {
     fn change_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         use pm_shell::kit::{Button, Kit};
         if self.review.is_empty() || self.scene.is_none() {
-            self.glass_bar = None;
+            self.clear_change_bar_glass();
             return None;
         }
         let toast_style = self.controls.resolve(&self.tokens, "card", "timeline", "change-bar");
@@ -9532,6 +9555,7 @@ impl TimelineSurface {
                 bar + t.space.md
             }
         };
+        #[cfg(target_os = "macos")]
         if pm_shell::text::available(window) && !toast_style.wants_flat_native_replacement() {
             use pm_shell::glass_bar::{GlassBar, Item};
             let summary = self.review.summary();

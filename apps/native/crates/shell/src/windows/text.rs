@@ -125,6 +125,15 @@ pub struct TextField {
     caret_taken: Cell<bool>,
 }
 impl EventEmitter<TextEvent> for TextField {}
+/// The room between a value and its unit: a hairline (`34 px`), none for a
+/// ratio, whose unit belongs to the number (`3:1`).
+pub fn unit_gap(unit: &str, hair: f32) -> f32 {
+    if unit.starts_with(':') { 0. } else { hair }
+}
+/// A value and its unit as one line of text (`34 px`, `3:1`).
+pub fn with_unit(text: &str, unit: &str) -> String {
+    if unit_gap(unit, 1.) == 0. { format!("{text}{unit}") } else { format!("{text} {unit}") }
+}
 /// Whether `window` can host a field (a real Win32 window, not headless).
 pub fn available(window: &Window) -> bool {
     matches!(

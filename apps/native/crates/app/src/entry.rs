@@ -250,6 +250,8 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
                 variant: String::new(),
                 disabled: false,
                 menu: vec![],
+                group: None,
+                state_key: None,
             };
             for window in cx.windows() {
                 window

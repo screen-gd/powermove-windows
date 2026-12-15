@@ -7,16 +7,20 @@
 //! - Graphics: across frames where the picture changes, the pixels that hold
 //!   still and carry edges (a logo, a channel bug, a tag's icon). A shot that
 //!   never changes tells nothing apart, so it finds none there.
+#[cfg(target_os = "macos")]
 use objc2::{
     rc::{Allocated, Retained},
     runtime::{AnyClass, AnyObject, Bool},
 };
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
     CGImageByteOrderInfo,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSArray, NSDictionary, NSRect};
 
+#[cfg(target_os = "macos")]
 #[link(name = "Vision", kind = "framework")]
 unsafe extern "C" {}
 
@@ -29,6 +33,7 @@ pub fn text_lines(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
     join_lines(boxes)
 }
 
+#[cfg(target_os = "macos")]
 fn detect_text(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
     let (w, h) = (w as usize, h as usize);
     if w < 16 || h < 16 || pixels.len() < w * h * 4 {
@@ -114,6 +119,13 @@ fn detect_text(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
         }
         out
     }
+}
+
+#[cfg(windows)]
+fn detect_text(_pixels: &[u8], _w: u32, _h: u32) -> Vec<[f64; 4]> {
+    // Windows has no Vision framework; overlay text detection degrades to no
+    // boxes until a Windows ML implementation lands.
+    vec![]
 }
 
 /// Boxes that share a line (they overlap by half the shorter one's height)

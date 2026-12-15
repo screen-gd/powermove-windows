@@ -1386,7 +1386,7 @@ impl Controller {
     fn confirm_library_panel_delete_in(
         &mut self,
         id: String,
-        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        window: crate::platform::Native,
         on_confirm: Option<Box<dyn FnOnce(&mut App)>>,
         cx: &mut Context<Self>,
     ) {

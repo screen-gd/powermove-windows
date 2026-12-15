@@ -199,6 +199,8 @@ pub struct Spec {
     pub footer_message: Rc<RefCell<(String, u32)>>,
     /// Field ids → their note handles, for `OpenSheet::describe`.
     pub notes: BTreeMap<String, Note>,
+    /// Control ids whose rows are hidden after the sheet opened (`show_row`).
+    pub hidden_rows: RefCell<BTreeMap<String, bool>>,
     /// The app-provided colour-well picker factory; a swatch click asks it
     /// for a popover view (`sheets_win` fills it in `present`).
     pub colour_well: Option<Rc<WellPick>>,
@@ -223,6 +225,7 @@ impl Default for Spec {
             first: None,
             footer_message: Rc::new(RefCell::new((String::new(), 0))),
             notes: BTreeMap::new(),
+            hidden_rows: RefCell::new(BTreeMap::new()),
             colour_well: None,
         }
     }
@@ -379,6 +382,26 @@ pub fn key(host: &std::cell::RefCell<crate::win::host::Host>, event: &KeyDownEve
 // Rendering
 // ---------------------------------------------------------------------------
 
+fn control_ids(control: &Control) -> Vec<&str> {
+    match control {
+        Control::Text { id, .. }
+        | Control::Number { id, .. }
+        | Control::Popup { id, .. }
+        | Control::Switch { id, .. }
+        | Control::Swatch { id, .. } => vec![id.as_str()],
+        Control::Pair { a, b, .. } => vec![a.0.as_str(), b.0.as_str()],
+    }
+}
+
+fn row_hidden(spec: &Spec, controls: &[Control], lead: &Option<Control>) -> bool {
+    let hidden = spec.hidden_rows.borrow();
+    controls
+        .iter()
+        .chain(lead.iter())
+        .flat_map(control_ids)
+        .any(|id| hidden.get(id).copied().unwrap_or(false))
+}
+
 /// The sheet overlay: the scrim, then the card dropping from under the
 /// toolbar. Drawn inside the editor window (`render_workspace`'s last child).
 /// `toolbar` is the toolbar's height (the sheet's top edge rests under it).
@@ -454,6 +477,12 @@ pub fn overlay(
     let mut after_title = true;
     for index in 0..open.spec.items.len() {
         let item = open.spec.items[index].clone();
+        if let Item::Row { controls, lead, .. } = &item
+            && row_hidden(&open.spec, controls, lead)
+        {
+            after_title = false;
+            continue;
+        }
         match &item {
             Item::Line { note, size, semibold } => {
                 if let Some(c) = card.take() {

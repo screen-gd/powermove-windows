@@ -2152,7 +2152,12 @@ fn capture_native_window(number: u32) -> Option<::image::RgbaImage> {
     pm_shell::window_capture::capture(number, None, false)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn capture_native_window(number: u32) -> Option<::image::RgbaImage> {
+    crate::platform::capture_window(number)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn capture_native_window(_number: u32) -> Option<::image::RgbaImage> {
     None
 }

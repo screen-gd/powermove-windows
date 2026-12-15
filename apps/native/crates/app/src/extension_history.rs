@@ -36,9 +36,18 @@ pub(crate) fn start(profile: PathBuf) {
     let _ = std::thread::Builder::new()
         .name("pm-extension-history".into())
         .spawn(move || {
+            #[cfg(target_os = "macos")]
             // SAFETY: sets only this thread's own scheduling class.
             unsafe {
                 libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+            }
+            #[cfg(windows)]
+            // SAFETY: sets only this thread's own scheduling priority.
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
             }
             let roots = crate::extensions::roots(&profile);
             let history = History::new(&profile);

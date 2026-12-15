@@ -4,12 +4,16 @@
 //! the point in AppKit's own view tree and fires it as a click does: a
 //! segment is chosen and its action sent; a button performs its click.
 //! Nothing goes through the system's input.
+#[cfg(target_os = "macos")]
 use objc2::runtime::AnyObject;
+#[cfg(target_os = "macos")]
 use objc2::{ClassType, Message, msg_send};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSAccessibility, NSButton, NSControl, NSImageView, NSPopUpButton, NSTextField,
     NSSegmentedControl, NSUserInterfaceItemIdentification, NSView, NSWindow,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSObjectProtocol, NSPoint};
 
 /// What a native click found and did.
@@ -25,6 +29,7 @@ pub enum Clicked {
 
 /// A control's name as a person reads it: its tooltip, accessibility label,
 /// title or identifier, on it or the item view holding it.
+#[cfg(target_os = "macos")]
 fn name_of(view: &NSView) -> String {
     let mut at = Some(view.retain());
     for _ in 0..4 {
@@ -45,6 +50,7 @@ fn name_of(view: &NSView) -> String {
 
 /// Clicks the native control at `x`, `y`: window points from its top-left
 /// (as `capture_panel("toolbar")` reports them).
+#[cfg(target_os = "macos")]
 pub fn click(window: &NSWindow, x: f64, y: f64) -> Clicked {
     let Some(content) = window.contentView() else {
         return Clicked::Nothing;
@@ -115,4 +121,54 @@ pub fn click(window: &NSWindow, x: f64, y: f64) -> Clicked {
             _ => return Clicked::Nothing,
         }
     }
+}
+
+
+/// Packs client pixel coordinates into a Win32 mouse-message `lparam`.
+#[cfg(windows)]
+fn point_lparam(x: i32, y: i32) -> windows::Win32::Foundation::LPARAM {
+    let packed = ((y as u16 as u32) << 16) | u32::from(x as u16);
+    windows::Win32::Foundation::LPARAM(packed as i32 as isize)
+}
+
+/// Clicks the Windows chrome at a window point. Windows draws the toolbar in
+/// the same GPUI content tree as the panels, so the honest equivalent of the
+/// Mac's AppKit control search is to deliver move/down/up messages to the
+/// window itself: GPUI hit-tests the frame and runs the control's ordinary
+/// click handler. No system input or keyboard/mouse focus outside this
+/// window is involved.
+#[cfg(windows)]
+pub fn click(window: &crate::NativeWindow, x: f64, y: f64) -> Clicked {
+    use windows::Win32::Foundation::{RECT, WPARAM};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    };
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(window.0, &mut client) }.is_err() {
+        return Clicked::Nothing;
+    }
+    let scale = match unsafe { GetDpiForWindow(window.0) } {
+        0 => 1.,
+        dpi => f64::from(dpi) / 96.,
+    };
+    let logical_width = f64::from(client.right - client.left) / scale;
+    let logical_height = f64::from(client.bottom - client.top) / scale;
+    if x < 0. || y < 0. || x >= logical_width || y >= logical_height {
+        return Clicked::Nothing;
+    }
+    let at = point_lparam((x * scale).round() as i32, (y * scale).round() as i32);
+    unsafe {
+        let _ = SendMessageW(window.0, WM_MOUSEMOVE, Some(WPARAM(0)), Some(at));
+        let down = SendMessageW(window.0, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(at));
+        let up = SendMessageW(window.0, WM_LBUTTONUP, Some(WPARAM(0)), Some(at));
+        if down.0 == 0 || up.0 == 0 {
+            return Clicked::Control {
+                kind: "window",
+                name: "toolbar".into(),
+                segment: None,
+            };
+        }
+    }
+    Clicked::Nothing
 }

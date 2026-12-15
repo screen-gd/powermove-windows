@@ -292,6 +292,7 @@ pub fn picture(width: u32, height: u32, mut rgba: Vec<u8>) -> Option<Arc<RenderI
 /// bundle id's (`"Adobe After Effects|com.adobe.AfterEffects"`): in
 /// /Applications, a folder inside it (Resolve's, Adobe's) or ~/Applications,
 /// the newest by name.
+#[cfg(target_os = "macos")]
 fn installed_app(spec: &str) -> Option<String> {
     let (name, bundle) = spec.split_once('|')?;
     let mut roots = vec![std::path::PathBuf::from("/Applications")];
@@ -333,6 +334,7 @@ fn installed_app(spec: &str) -> Option<String> {
 /// The app's own icon `points` square at the window's scale, its squircle
 /// (824 of the icon's 1024-point canvas) filling the square; `None` when the
 /// app isn't installed. Cached per app and size.
+#[cfg(target_os = "macos")]
 pub fn app_icon_image(spec: &str, points: f32, scale: f32) -> Option<Arc<RenderImage>> {
     thread_local! {
         static ICONS: RefCell<HashMap<(String, u32), Option<Arc<RenderImage>>>> = RefCell::new(HashMap::new());
@@ -393,6 +395,15 @@ pub fn app_icon_image(spec: &str, points: f32, scale: f32) -> Option<Arc<RenderI
     let image = draw();
     ICONS.with(|c| c.borrow_mut().insert(key, image.clone()));
     image
+}
+
+/// Windows has no `.app` bundle identity matching the macOS specifications.
+/// Returning no installed icon makes `app_mark` use its bundled editor mark
+/// or symbol fallback, which is the correct portable representation until a
+/// Windows shortcut/executable icon provider is added.
+#[cfg(windows)]
+pub fn app_icon_image(_spec: &str, _points: f32, _scale: f32) -> Option<Arc<RenderImage>> {
+    None
 }
 
 /// A mark that may be an installed app's icon: `"app:<name>|<bundle id>|<symbol>"`

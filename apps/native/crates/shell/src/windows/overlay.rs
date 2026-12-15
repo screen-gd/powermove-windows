@@ -34,8 +34,14 @@ pub struct Overlay {
     pub timecode: Option<Timecode>,
     /// Gizmo look/draw-list pairs in viewer-view points (y down).
     pub gizmo: Option<Vec<(Look, Vec<Draw>)>>,
+    /// The same gizmo list owned through a lock, so the engine's render
+    /// thread can publish it in sync with the frame it depicts.
+    pub gizmo_shared: Option<Arc<std::sync::Mutex<Option<Vec<(Look, Vec<Draw>)>>>>>,
     /// The frame outline: (color, width) drawn just outside the picture.
     pub frame: Option<(u32, f32)>,
+    /// The quick-ease graph's playback needle (x, top, width, height), drawn
+    /// above the sheet that owns the graph.
+    pub easing: Option<[f32; 4]>,
 }
 
 pub struct Playhead {
@@ -89,20 +95,36 @@ pub struct Timecode {
     pub ink: u32,
 }
 
+/// A soft black halo around a mark, as Core Animation's shadow is on macOS.
+/// The GPUI painter approximates its blur with expanded translucent coats.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Halo {
+    pub opacity: f32,
+    pub radius: f32,
+    pub offset: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     pub fill: Option<[f32; 4]>,
     pub stroke: Option<[f32; 4]>,
     pub width: f32,
+    pub halo: Option<Halo>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Draw {
-    /// Rounded-full rect (x, top, w, h) — the handle squares/circles.
+    /// Square-cornered rect (x, top, w, h).
+    Rect([f32; 4]),
+    /// Rounded-full rect (x, top, w, h) — the circular handles.
     Rounded([f32; 4]),
     /// Stroke segment (x0, y0, x1, y1).
     Line([f32; 4]),
     /// Filled triangle (x0, y0, x1, y1, x2, y2) — the axis arrow heads.
     Triangle([f32; 6]),
+    /// A closed quadrilateral (four points): a transform handle turned with
+    /// its box.
+    Quad([f32; 8]),
 }
 
 /// A stored colour: 0xRRGGBB is opaque; a leading byte is alpha when set.
@@ -149,6 +171,31 @@ pub fn element(host: Rc<RefCell<Host>>, tokens: Tokens) -> impl gpui::Element {
         )
 }
 
+/// The quick-ease needle, painted after sheets: the macOS feed's easing
+/// layer sits over the graph popup while the ordinary tracks layers are
+/// masked out of it. Windows paints the ordinary overlay under the sheet,
+/// so only this needle needs the foreground pass.
+pub fn easing_element(host: Rc<RefCell<Host>>, tokens: Tokens) -> impl gpui::Element {
+    gpui::div()
+        .absolute()
+        .size_full()
+        .child(
+            canvas(
+                move |_, _, _| (),
+                move |_, _, window, cx| {
+                    let overlay = host.borrow().overlay.clone();
+                    if let Some(line) = overlay.borrow().easing {
+                        window.paint_quad(
+                            PaintQuad::new(bounds(line[0], line[1], line[2], line[3]))
+                                .background(color(tokens.colors.accent)),
+                        );
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
 fn text(
     s: &str,
     size: f32,
@@ -175,6 +222,68 @@ fn text(
         window,
         cx,
     );
+}
+
+/// A small constant-alpha stand-in for Core Animation's blurred shadow:
+/// three widening coats read as a soft edge without a shadow shader.
+fn halo_alpha(halo: Halo, coat: usize) -> Rgba {
+    rgba_f([0., 0., 0., halo.opacity * (0.34 - coat as f32 * 0.09)])
+}
+
+fn paint_round_halo(
+    window: &mut gpui::Window,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    halo: Halo,
+) {
+    for coat in 0..3 {
+        let grow = halo.radius * (coat + 1) as f32 / 3.;
+        window.paint_quad(
+            PaintQuad::new(bounds(
+                x - grow,
+                y + halo.offset - grow,
+                w + 2. * grow,
+                h + 2. * grow,
+            ))
+            .corner_radii(Corners::all(px((w.min(h) + 2. * grow) / 2.)))
+            .background(halo_alpha(halo, coat)),
+        );
+    }
+}
+
+fn paint_poly(
+    window: &mut gpui::Window,
+    points: &[(f32, f32)],
+    fill: Option<Rgba>,
+    stroke: Option<(Rgba, f32)>,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    if let Some(color) = fill {
+        let mut path = PathBuilder::fill();
+        path.move_to(point(px(points[0].0), px(points[0].1)));
+        for &(x, y) in &points[1..] {
+            path.line_to(point(px(x), px(y)));
+        }
+        path.close();
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
+    }
+    if let Some((color, width)) = stroke {
+        let mut path = PathBuilder::stroke(px(width.max(1.)));
+        path.move_to(point(px(points[0].0), px(points[0].1)));
+        for &(x, y) in &points[1..] {
+            path.line_to(point(px(x), px(y)));
+        }
+        path.close();
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
+    }
 }
 
 fn paint(
@@ -219,15 +328,30 @@ fn paint(
         }
     }
 
-    // The gizmo over the viewer hole.
-    if let (Some(parts), Some(r)) = (&o.gizmo, viewer) {
+    // The gizmo over the viewer hole. A frame-synced publisher owns the
+    // shared list when one is attached; the direct list remains for simple
+    // shell-owned overlays.
+    let gizmo = o
+        .gizmo_shared
+        .as_ref()
+        .and_then(|shared| shared.lock().ok()?.clone())
+        .or_else(|| o.gizmo.clone());
+    if let (Some(parts), Some(r)) = (gizmo.as_ref(), viewer) {
         let (ox, oy) = (r.x as f32, r.y as f32);
         for (look, draws) in parts {
             for d in draws {
                 match *d {
-                    Draw::Rounded([x, y, w, h]) => {
+                    Draw::Rect([x, y, w, h]) | Draw::Rounded([x, y, w, h]) => {
+                        if let Some(halo) = look.halo {
+                            paint_round_halo(window, ox + x, oy + y, w, h, halo);
+                        }
+                        let radius = if matches!(*d, Draw::Rounded(_)) {
+                            w.min(h) / 2.
+                        } else {
+                            0.
+                        };
                         let mut q = PaintQuad::new(bounds(ox + x, oy + y, w, h))
-                            .corner_radii(Corners::all(px(w.min(h) / 2.)));
+                            .corner_radii(Corners::all(px(radius)));
                         if let Some(f) = look.fill {
                             q = q.background(rgba_f(f));
                         }
@@ -239,6 +363,14 @@ fn paint(
                         window.paint_quad(q);
                     }
                     Draw::Line([x0, y0, x1, y1]) => {
+                        if let (Some(s), Some(halo)) = (look.stroke, look.halo) {
+                            paint_poly(
+                                window,
+                                &[(ox + x0, oy + y0), (ox + x1, oy + y1)],
+                                None,
+                                Some((halo_alpha(halo, 1), look.width + halo.radius)),
+                            );
+                        }
                         if let Some(s) = look.stroke {
                             let mut p = PathBuilder::stroke(px(look.width.max(1.)));
                             p.move_to(point(px(ox + x0), px(oy + y0)));
@@ -249,17 +381,38 @@ fn paint(
                         }
                     }
                     Draw::Triangle([x0, y0, x1, y1, x2, y2]) => {
-                        let mut p = PathBuilder::fill();
-                        p.move_to(point(px(ox + x0), px(oy + y0)));
-                        p.line_to(point(px(ox + x1), px(oy + y1)));
-                        p.line_to(point(px(ox + x2), px(oy + y2)));
-                        p.close();
-                        if let Ok(path) = p.build() {
-                            window.paint_path(
-                                path,
-                                look.fill.map(rgba_f).unwrap_or(rgba_f([1., 1., 1., 1.])),
+                        paint_poly(
+                            window,
+                            &[
+                                (ox + x0, oy + y0),
+                                (ox + x1, oy + y1),
+                                (ox + x2, oy + y2),
+                            ],
+                            Some(look.fill.map(rgba_f).unwrap_or(rgba_f([1., 1., 1., 1.]))),
+                            None,
+                        );
+                    }
+                    Draw::Quad([x0, y0, x1, y1, x2, y2, x3, y3]) => {
+                        let points = [
+                            (ox + x0, oy + y0),
+                            (ox + x1, oy + y1),
+                            (ox + x2, oy + y2),
+                            (ox + x3, oy + y3),
+                        ];
+                        if let Some(halo) = look.halo {
+                            paint_poly(
+                                window,
+                                &points,
+                                Some(halo_alpha(halo, 1)),
+                                look.stroke.map(|_| (halo_alpha(halo, 1), look.width + halo.radius)),
                             );
                         }
+                        paint_poly(
+                            window,
+                            &points,
+                            look.fill.map(rgba_f),
+                            look.stroke.map(|s| (rgba_f(s), look.width)),
+                        );
                     }
                 }
             }

@@ -131,6 +131,10 @@ mod mcp_extensions;
 #[cfg(windows)]
 #[path = "mcp_extensions_win.rs"]
 mod mcp_extensions;
+#[cfg(unix)]
+mod headless_input;
+#[cfg(windows)]
+#[path = "headless_input_win.rs"]
 mod headless_input;
 mod mcp_services;
 mod media;

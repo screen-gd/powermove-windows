@@ -10,13 +10,18 @@
 //! the kernel's published changes, by origin and path. A script that never
 //! writes the viewed composition never lights it; nor does one that ends
 //! before the edit has run for `delay`.
+#[cfg(target_os = "macos")]
 use foreign_types::ForeignType;
+#[cfg(target_os = "macos")]
 use objc2::{rc::Retained, runtime::AnyObject};
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImage, CGImageAlphaInfo,
     CGImageByteOrderInfo,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSNumber, NSPoint, NSRect, NSSize, NSString};
+#[cfg(target_os = "macos")]
 use objc2_quartz_core::{
     CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CASpringAnimation,
     CATransaction, kCAMediaTimingFunctionEaseInEaseOut,
@@ -196,6 +201,7 @@ pub struct Texture {
 
 /// The layers: a container at the bottom of the viewer's clipping root
 /// (under the picture), holding the four corners.
+#[cfg(target_os = "macos")]
 struct Layers {
     root: Retained<CALayer>,
     container: Retained<CALayer>,
@@ -211,6 +217,7 @@ pub struct Glow {
     pub trigger: Trigger,
     /// A window's tick loop is running.
     ticking: bool,
+    #[cfg(target_os = "macos")]
     layers: Option<Layers>,
     look: Option<Look>,
     /// When the last fade out ends: then the layers hide.
@@ -218,7 +225,9 @@ pub struct Glow {
     /// The picture layers carrying the surround as their background while
     /// the glow is up (a zoom stages one under the one on screen), and that
     /// colour.
+    #[cfg(target_os = "macos")]
     backed: Vec<metal::MetalLayer>,
+    #[cfg(target_os = "macos")]
     backed_colour: u32,
 }
 
@@ -232,6 +241,7 @@ impl Glow {
     /// edit is under way (`warm`) the layers and their texture are made
     /// ahead, so the fade starts with the glow ready. Returns a texture to
     /// make (off the main thread) when there is none for this size yet.
+    #[cfg(target_os = "macos")]
     pub fn show(
         &mut self,
         look: Look,
@@ -279,6 +289,27 @@ impl Glow {
     }
 
     /// A texture made for `texture` arrived.
+    /// Windows fallback: the trigger still tracks agent writes, but the
+    /// Core Animation glow itself is a Wave 3 composition-overlay feature.
+    #[cfg(windows)]
+    pub fn show(
+        &mut self,
+        look: Look,
+        _warm: bool,
+        _host: &pm_shell::Host,
+        _glow: &AgentGlow,
+        _reduce_motion: bool,
+        _now: Instant,
+    ) -> Option<Texture> {
+        self.look = Some(look);
+        None
+    }
+
+    /// Windows fallback: no glow texture is ever needed.
+    #[cfg(windows)]
+    pub fn texture(&mut self, _texture: Texture, _pixels: &[u8]) {}
+
+    #[cfg(target_os = "macos")]
     pub fn texture(&mut self, texture: Texture, pixels: &[u8]) {
         let Some(layers) = &mut self.layers else {
             return;
@@ -303,6 +334,7 @@ impl Glow {
     /// background (under its pixels, in its own frame): a transparent
     /// composition shows the surround there, as it does without the glow,
     /// never the glow. Also for a layer staged for zoom or pan, at once.
+    #[cfg(target_os = "macos")]
     pub fn back(&mut self, picture: &metal::MetalLayer, surround: u32) {
         if self.layers.is_none() {
             return;
@@ -324,6 +356,7 @@ impl Glow {
         CATransaction::commit();
         self.backed.push(picture.clone());
     }
+    #[cfg(target_os = "macos")]
     fn unback(&mut self) {
         if self.backed.is_empty() {
             return;
@@ -337,6 +370,7 @@ impl Glow {
     }
 
     /// Fully off: hidden, still, its texture released.
+    #[cfg(target_os = "macos")]
     fn rest(&mut self) {
         self.unback();
         let Some(layers) = &mut self.layers else {
@@ -357,6 +391,7 @@ impl Glow {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for Layers {
     fn drop(&mut self) {
         CATransaction::begin();
@@ -366,6 +401,7 @@ impl Drop for Layers {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Layers {
     fn new(host: &pm_shell::Host) -> Option<Self> {
         let view = host.viewer_view();
@@ -532,6 +568,7 @@ impl Layers {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn picture_layer(layer: &metal::MetalLayer) -> &CALayer {
     // SAFETY: a CAMetalLayer is a CALayer, alive as long as `layer`.
     unsafe { &*(layer.as_ptr() as *const CALayer) }
@@ -539,7 +576,9 @@ fn picture_layer(layer: &metal::MetalLayer) -> &CALayer {
 
 /// Which way each corner sits from the centre (Core Animation's y is up):
 /// bottom-left, bottom-right, top-left, top-right.
+#[cfg(target_os = "macos")]
 const CORNER_SIGNS: [[f64; 2]; 4] = [[-1., -1.], [1., -1.], [-1., 1.], [1., 1.]];
+#[cfg(target_os = "macos")]
 fn corners(size: NSSize) -> [[f64; 2]; 4] {
     CORNER_SIGNS.map(|[sx, sy]| {
         [
@@ -550,6 +589,7 @@ fn corners(size: NSSize) -> [[f64; 2]; 4] {
 }
 
 /// An sRGB CGImage of premultiplied RGBA `pixels`, `size` square.
+#[cfg(target_os = "macos")]
 fn image(pixels: &[u8], size: usize) -> Option<impl std::ops::Deref<Target = CGImage>> {
     if size == 0 || pixels.len() != size * size * 4 {
         return None;

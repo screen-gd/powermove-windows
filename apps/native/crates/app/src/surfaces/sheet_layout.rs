@@ -1007,6 +1007,17 @@ pub mod native {
         pub fn set_footer_message(&self, message: &str, rgb: u32) {
             *self.spec.footer_message.borrow_mut() = (message.to_owned(), rgb);
         }
+        /// Shows or hides the row holding control `id` in the presented
+        /// overlay, as the AppKit sheet's `show_row` does. Rows hidden before
+        /// presentation are not needed by current callers; the live overlay
+        /// owns the state once the spec moves into it.
+        pub fn show_row(&self, id: &str, shown: bool) {
+            if let Some(host) = pm_shell::host_for_native(&self.window)
+                && let Some(open) = host.borrow().sheet.borrow().as_ref()
+            {
+                open.spec.hidden_rows.borrow_mut().insert(id.into(), !shown);
+            }
+        }
     }
 }
 #[cfg(test)]

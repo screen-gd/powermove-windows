@@ -51,6 +51,17 @@ impl Trail {
     }
 }
 
+type Rect = gpui::Bounds<gpui::Pixels>;
+
+/// The quick-ease popup geometry the macOS layer mask uses. Windows paints
+/// its ordinary overlay under the sheet, so only `line` needs state here;
+/// the popup and button remain part of the shared interface.
+pub(crate) struct EasingOverlay {
+    pub popup: Rect,
+    pub button: Option<Rect>,
+    pub line: Option<Rect>,
+}
+
 /// The playhead's accent hairline with its motion trail.
 pub struct Playhead {
     overlay: Rc<RefCell<Overlay>>,
@@ -69,6 +80,22 @@ impl Playhead {
     }
     /// Colours are resolved in `place` from the tokens each call.
     pub fn style(&self, _t: &pm_design::Tokens, _scale: f64) {}
+    /// The quick-ease graph's needle. The Windows overlay is already beneath
+    /// the popup, so no track cutout is needed; only the needle goes into
+    /// the foreground pass painted over the sheet.
+    pub(crate) fn place_easing(&mut self, overlay: Option<EasingOverlay>) {
+        self.overlay.borrow_mut().easing = overlay.and_then(|overlay| {
+            let EasingOverlay { popup: _, button: _, line } = overlay;
+            line.map(|line| {
+                [
+                    f32::from(line.left()),
+                    f32::from(line.top()),
+                    f32::from(line.size.width),
+                    f32::from(line.size.height),
+                ]
+            })
+        });
+    }
     /// Place the line (`line` pt wide, `tall` pt down from `top`, at `x`)
     /// and the trail over the tracks below the ruler, right of
     /// `tracks_left`. The trail's speed is `travel`, the head's time in
