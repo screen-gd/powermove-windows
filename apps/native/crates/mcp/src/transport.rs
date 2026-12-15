@@ -1223,6 +1223,7 @@ impl Drop for LoopbackServer {
         self.shutdown();
     }
 }
+#[cfg(unix)]
 fn is_legacy_headless_mcp_process(pid: i32) -> bool {
     if pid <= 0 || pid == std::process::id() as i32 {
         return false;
@@ -1251,6 +1252,7 @@ fn is_legacy_headless_mcp_process(pid: i32) -> bool {
     uid == my_uid && parts.any(|arg| arg == "--powermove-mcp")
 }
 
+#[cfg(unix)]
 fn pid_is_zombie(pid: i32) -> bool {
     let Ok(output) = std::process::Command::new("ps")
         .args(["-o", "state=", "-p", &pid.to_string()])
@@ -1264,10 +1266,12 @@ fn pid_is_zombie(pid: i32) -> bool {
             .starts_with('Z')
 }
 
+#[cfg(unix)]
 fn pid_has_exited(pid: i32) -> bool {
     pid_is_dead(pid) || pid_is_zombie(pid)
 }
 
+#[cfg(unix)]
 fn terminate_legacy_headless_mcp(pid: i32, timeout: Duration) -> bool {
     if !is_legacy_headless_mcp_process(pid) {
         return false;
@@ -1287,10 +1291,17 @@ fn terminate_legacy_headless_mcp(pid: i32, timeout: Duration) -> bool {
     pid_has_exited(pid)
 }
 
+/// Windows has no legacy pre-handoff headless install to recognize. Its
+/// current headless host carries a role and uses the normal handoff protocol.
+#[cfg(windows)]
+fn terminate_legacy_headless_mcp(_pid: i32, _timeout: Duration) -> bool {
+    false
+}
+
 /// Fallback when `store/library.lock` is held by a legacy pre-handoff
 /// `--powermove-mcp` process whose descriptor is missing or lacks `"role"`.
-/// Never touches a GUI app process (only same-UID processes with
-/// `--powermove-mcp` in argv).
+/// Never touches a GUI app process: Unix verifies a same-UID
+/// `--powermove-mcp` argv; Windows has no legacy install to match.
 pub fn stop_legacy_headless_lock_holder(profile: &Path, timeout: Duration) -> Result<bool> {
     let Ok(bytes) = std::fs::read(profile.join("store/library.lock")) else {
         return Ok(false);
