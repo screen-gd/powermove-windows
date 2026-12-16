@@ -229,6 +229,11 @@ pub struct Glow {
     backed: Vec<metal::MetalLayer>,
     #[cfg(target_os = "macos")]
     backed_colour: u32,
+    /// The Windows blob key last asked for, and its decoded GPUI image.
+    #[cfg(windows)]
+    texture: Option<Texture>,
+    #[cfg(windows)]
+    image: Option<std::sync::Arc<gpui::RenderImage>>,
 }
 
 impl Glow {
@@ -288,26 +293,96 @@ impl Glow {
         missing
     }
 
-    /// A texture made for `texture` arrived.
-    /// Windows fallback: the trigger still tracks agent writes, but the
-    /// Core Animation glow itself is a Wave 3 composition-overlay feature.
+    /// Windows: place the glow state on the shell overlay and ask for the
+    /// corner texture the viewer's current size and DPI need.
     #[cfg(windows)]
     pub fn show(
         &mut self,
         look: Look,
-        _warm: bool,
-        _host: &pm_shell::Host,
-        _glow: &AgentGlow,
-        _reduce_motion: bool,
-        _now: Instant,
+        warm: bool,
+        host: &pm_shell::Host,
+        glow: &AgentGlow,
+        reduce_motion: bool,
+        now: Instant,
     ) -> Option<Texture> {
-        self.look = Some(look);
-        None
+        if look == Look::Off && !warm {
+            // The end of the edit is final: never let a size or colour key
+            // change ask for another blob now. Fade the texture already there,
+            // then keep ticking only until that fade has ended.
+            let shown = self.look.is_some_and(|l| l != Look::Off);
+            if shown {
+                self.look = Some(Look::Off);
+                let spring = if reduce_motion {
+                    Spring::settling(glow.reduced)
+                } else {
+                    glow.fade_out
+                };
+                host.set_agent_glow(self.image.clone(), 0., spring, reduce_motion, now);
+                let ends = if reduce_motion {
+                    Duration::from_secs_f64(glow.reduced)
+                } else {
+                    Duration::from_millis(800)
+                };
+                self.off_at = Some(now + ends);
+            } else if self.off_at.is_none_or(|at| now >= at) {
+                self.off_at = None;
+                self.look = None;
+                self.texture = None;
+                self.image = None;
+                host.set_agent_glow(None, 0., Spring::SNAP, reduce_motion, now);
+            }
+            return None;
+        }
+        let wanted = windows_texture(host, glow);
+        if self.texture != wanted {
+            self.texture = wanted;
+            self.image = None;
+        }
+        let missing = wanted.filter(|_| self.image.is_none());
+        if missing.is_some() {
+            return missing;
+        }
+        let previous = self.look.replace(look);
+        let (target, spring) = match look {
+            Look::On => (1., glow.fade_in),
+            Look::Off => (0., glow.fade_out),
+            Look::Hidden => (0., glow.hide),
+        };
+        let spring = if reduce_motion {
+            Spring::settling(glow.reduced)
+        } else {
+            spring
+        };
+        host.set_agent_glow(self.image.clone(), target, spring, reduce_motion, now);
+        if previous != Some(look) {
+            self.off_at = (target == 0.).then(|| {
+                now + if reduce_motion {
+                    Duration::from_secs_f64(glow.reduced)
+                } else {
+                    Duration::from_millis(800)
+                }
+            });
+            if target != 0. {
+                self.off_at = None;
+            }
+        }
+        missing
     }
 
-    /// Windows fallback: no glow texture is ever needed.
+    /// A Windows blob made for `texture` arrived. GPUI sprites are straight
+    /// BGRA, while `blob` is premultiplied RGBA.
     #[cfg(windows)]
-    pub fn texture(&mut self, _texture: Texture, _pixels: &[u8]) {}
+    pub fn texture(&mut self, texture: Texture, pixels: &[u8]) {
+        if self.texture != Some(texture) {
+            return;
+        }
+        let Some(buffer) = straight_bgra(pixels, texture.pixels) else {
+            return;
+        };
+        self.image = Some(std::sync::Arc::new(gpui::RenderImage::new([
+            image::Frame::new(buffer),
+        ])));
+    }
 
     #[cfg(target_os = "macos")]
     pub fn texture(&mut self, texture: Texture, pixels: &[u8]) {
@@ -572,6 +647,45 @@ impl Layers {
 fn picture_layer(layer: &metal::MetalLayer) -> &CALayer {
     // SAFETY: a CAMetalLayer is a CALayer, alive as long as `layer`.
     unsafe { &*(layer.as_ptr() as *const CALayer) }
+}
+
+/// The Windows texture key for the shell's viewer rectangle: physical pixels,
+/// in whole 16-pixel steps so small resizes reuse the blob, capped at 1024.
+#[cfg(windows)]
+fn windows_texture(host: &pm_shell::Host, glow: &AgentGlow) -> Option<Texture> {
+    let rect = host.viewer_rect.get()?;
+    if rect.w < 1. || rect.h < 1. {
+        return None;
+    }
+    let side = corner_side(rect.w as f64, rect.h as f64, glow) * host.scale();
+    let pixels = ((side / 16.).ceil() * 16.) as usize;
+    (pixels > 0).then_some(Texture {
+        pixels: pixels.min(1024),
+        color: glow.color,
+        ember: glow.ember,
+        peak: glow.peak,
+    })
+}
+
+/// Premultiplied RGBA as the straight-alpha BGRA GPUI sprites expect.
+#[cfg(windows)]
+fn straight_bgra(pixels: &[u8], size: usize) -> Option<image::RgbaImage> {
+    if size == 0 || pixels.len() != size * size * 4 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pixels.len());
+    for pixel in pixels.chunks_exact(4) {
+        let [r, g, b, a] = [pixel[0], pixel[1], pixel[2], pixel[3]];
+        let straight = |channel: u8| {
+            if a == 0 {
+                0
+            } else {
+                ((channel as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8
+            }
+        };
+        out.extend([straight(b), straight(g), straight(r), a]);
+    }
+    image::RgbaImage::from_raw(size as u32, size as u32, out)
 }
 
 /// Which way each corner sits from the centre (Core Animation's y is up):

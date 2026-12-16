@@ -163,6 +163,15 @@ fn scripts_are_counted_while_they_run() {
     assert!(!is_aero_script("edit", r#"{"op":"run"}"#));
 }
 
+#[cfg(windows)]
+#[test]
+fn the_windows_texture_is_straight_bgra() {
+    // One premultiplied RGBA pixel: red 128/255 at half alpha.
+    let image = straight_bgra(&[128, 64, 32, 128], 1).expect("one pixel");
+    assert_eq!(image.as_raw(), &[64, 128, 255, 128]);
+    assert!(straight_bgra(&[128, 64, 32, 128], 2).is_none());
+}
+
 #[test]
 fn the_texture_is_premultiplied_dithered_and_falls_off() {
     let g = glow();

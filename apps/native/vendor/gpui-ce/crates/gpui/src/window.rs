@@ -4747,6 +4747,14 @@ impl Window {
         self.with_filter_boundary(boundary, paint)
     }
 
+    /// Windows paints native image batches that have no per-image opacity
+    /// channel. This uses the scene's opacity boundary without widening the
+    /// shared GPUI API beyond Windows callers.
+    #[cfg(windows)]
+    pub fn with_image_opacity<R>(&mut self, opacity: f32, paint: impl FnOnce(&mut Self) -> R) -> R {
+        self.with_element_opacity(Some(opacity), paint)
+    }
+
     fn with_filter_boundary<R>(
         &mut self,
         boundary: FilterBoundary,

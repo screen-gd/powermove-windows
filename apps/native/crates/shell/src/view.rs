@@ -4981,6 +4981,8 @@ impl Editor {
             .as_ref()
             .map_or([true, true], |h| h.borrow().viewer_corners.get());
         let (ground, ground_alpha) = t.ground();
+        #[cfg(windows)]
+        let viewer_surround = t.viewer_surround();
         // The native layers in the holes round their bottom corners (the
         // viewer a border inside its panel, an extension body its inset).
         let viewer_radius = (m.panel_radius - m.border).max(0.);
@@ -5097,6 +5099,11 @@ impl Editor {
                                     })
                                 })
                                 .unwrap_or((0., 0.));
+                            let glow_frame = host.as_ref().and_then(|h| {
+                                h.overlay
+                                    .borrow_mut()
+                                    .agent_glow_frame(std::time::Instant::now())
+                            });
                             if iw > 0. && ih > 0. {
                                 let fit = (r.w / iw).min(r.h / ih);
                                 let (w, h) = (iw * fit, ih * fit);
@@ -5124,15 +5131,70 @@ impl Editor {
                                         .then(|| px(viewer_radius))
                                         .unwrap_or(px(0.)),
                                 };
-                                if let Some(frame) = shared {
-                                    let mask = gpui::ContentMask {
-                                        bounds,
-                                        fade_out: gpui::Edges::default(),
-                                        shape: bounds,
-                                        corner_radii: corners,
-                                        corner_smoothing: px(0.),
-                                        padding: [px(0.); 3],
+                                let mask = gpui::ContentMask {
+                                    bounds,
+                                    fade_out: gpui::Edges::default(),
+                                    shape: bounds,
+                                    corner_radii: corners,
+                                    corner_smoothing: px(0.),
+                                    padding: [px(0.); 3],
+                                };
+                                window.with_content_mask(Some(mask.clone()), |window| {
+                                    window.paint_quad(
+                                        PaintQuad::new(bounds).background(rgb(viewer_surround)),
+                                    );
+                                });
+                                // The glow belongs only to the surround. The
+                                // strips outside the picture clip it out even
+                                // when the picture has transparent pixels.
+                                if let Some(glow) = glow_frame {
+                                    let side = (r.w.min(r.h) * glow.glow.reach * 2.).max(1.);
+                                    let corners_at = crate::win::overlay::agent_glow_corners(
+                                        r,
+                                        side,
+                                        glow.elapsed,
+                                        &glow.glow,
+                                        glow.reduced,
+                                    );
+                                    let picture = layout::Rect {
+                                        x: r.x + (r.w - w) / 2.,
+                                        y: r.y + (r.h - h) / 2.,
+                                        w,
+                                        h,
                                     };
+                                    window.with_content_mask(Some(mask.clone()), |window| {
+                                        window.with_image_opacity(glow.opacity, |window| {
+                                            for strip in crate::win::overlay::surround_strips(r, picture)
+                                                .into_iter()
+                                                .flatten()
+                                            {
+                                                let strip_bounds = Bounds::new(
+                                                    point(px(strip.x), px(strip.y)),
+                                                    gpui::size(px(strip.w), px(strip.h)),
+                                                );
+                                                for (x, y) in corners_at {
+                                                    let blob = Bounds::new(
+                                                        point(px(x), px(y)),
+                                                        gpui::size(px(side), px(side)),
+                                                    );
+                                                    let _ = window.paint_image(
+                                                        strip_bounds,
+                                                        blob,
+                                                        Corners::default(),
+                                                        0.,
+                                                        glow.image.clone(),
+                                                        0,
+                                                        false,
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    });
+                                    if glow.animate {
+                                        window.request_animation_frame();
+                                    }
+                                }
+                                if let Some(frame) = shared {
                                     window.with_content_mask(Some(mask), |window| {
                                         window.paint_surface(
                                             image_bounds,

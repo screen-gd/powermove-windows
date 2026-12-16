@@ -11,10 +11,11 @@ use gpui::{
     Edges, Font, FontFeatures, FontWeight, PaintQuad, ParentElement, PathBuilder, Pixels, Rgba,
     Styled, TextAlign, TextRun,
 };
-use pm_design::Tokens;
+use pm_design::{AgentGlow, Tokens, motion::Animated};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::Host;
 
@@ -42,6 +43,176 @@ pub struct Overlay {
     /// The quick-ease graph's playback needle (x, top, width, height), drawn
     /// above the sheet that owns the graph.
     pub easing: Option<[f32; 4]>,
+    /// The agent glow under the viewer's picture, when one is fading or on.
+    pub agent_glow: Option<AgentGlowState>,
+}
+
+/// The shell-owned half of the agent glow: GPUI image, one opacity spring,
+/// and the drift clock. It advances only while the viewer paints it.
+pub struct AgentGlowState {
+    pub image: Option<Arc<gpui::RenderImage>>,
+    pub opacity: Animated,
+    pub start: Instant,
+    pub last: Instant,
+    pub reduced: bool,
+    pub glow: AgentGlow,
+}
+
+/// The immutable values one viewer paint needs after `agent_glow_frame` has
+/// advanced the spring.
+pub struct AgentGlowFrame {
+    pub image: Arc<gpui::RenderImage>,
+    pub opacity: f32,
+    pub animate: bool,
+    pub elapsed: f32,
+    pub reduced: bool,
+    pub glow: AgentGlow,
+}
+
+impl Overlay {
+    /// Advance the glow to `now`. A finished fade-out drops its cached image
+    /// here, so nothing polls or animates after the glow is gone.
+    pub fn agent_glow_frame(&mut self, now: Instant) -> Option<AgentGlowFrame> {
+        let state = self.agent_glow.as_mut()?;
+        let dt = now.saturating_duration_since(state.last).as_secs_f32();
+        state.last = now;
+        let moving = state.opacity.step(dt);
+        let opacity = state.opacity.get().clamp(0., 1.);
+        if state.opacity.target[0] == 0. && !moving && opacity == 0. {
+            self.agent_glow = None;
+            return None;
+        }
+        let image = state.image.clone()?;
+        let drifting = state.opacity.target[0] > 0. && opacity > 0. && !state.reduced;
+        Some(AgentGlowFrame {
+            image,
+            opacity,
+            animate: moving || drifting,
+            elapsed: now.saturating_duration_since(state.start).as_secs_f32(),
+            reduced: state.reduced,
+            glow: state.glow,
+        })
+    }
+}
+
+impl Host {
+    /// Set the agent glow's texture and fade target. `image` is `None` while
+    /// its blob is being made; the shell keeps the fade state either way.
+    pub fn set_agent_glow(
+        &self,
+        image: Option<Arc<gpui::RenderImage>>,
+        target: f32,
+        spring: pm_design::motion::Spring,
+        reduced: bool,
+        now: Instant,
+    ) {
+        if image.is_none() && target == 0. {
+            let existed = self.overlay.borrow_mut().agent_glow.take().is_some();
+            if existed {
+                self.repaint();
+            }
+            return;
+        }
+        let glow = self.tokens.agent_glow();
+        let changed = {
+            let mut overlay = self.overlay.borrow_mut();
+            let state = overlay.agent_glow.get_or_insert_with(|| AgentGlowState {
+                image: None,
+                opacity: Animated::unit(0.),
+                start: now,
+                last: now,
+                reduced,
+                glow,
+            });
+            let mut changed = !match (&state.image, &image) {
+                (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                (None, None) => true,
+                _ => false,
+            };
+            state.image = image;
+            if state.reduced != reduced {
+                state.reduced = reduced;
+                changed = true;
+            }
+            if state.glow != glow {
+                state.glow = glow;
+                changed = true;
+            }
+            if state.opacity.target[0] != target || state.opacity.spring != spring {
+                let was_off = state.opacity.target[0] != 1.;
+                state.opacity.to(target, spring);
+                state.last = now;
+                if target == 1. && was_off {
+                    state.start = now;
+                }
+                changed = true;
+            }
+            changed
+        };
+        if changed {
+            self.repaint();
+        }
+    }
+}
+
+/// Disjoint viewer-surround rectangles outside the picture: top and bottom
+/// across the viewer, then the middle side strips. Clipping the glow to these
+/// keeps a transparent picture free of its colour.
+pub(crate) fn surround_strips(
+    outer: crate::layout::Rect,
+    inner: crate::layout::Rect,
+) -> [Option<crate::layout::Rect>; 4] {
+    let outer_right = outer.x + outer.w;
+    let outer_bottom = outer.y + outer.h;
+    let inner_left = inner.x.clamp(outer.x, outer_right);
+    let inner_right = (inner.x + inner.w).clamp(outer.x, outer_right);
+    let inner_top = inner.y.clamp(outer.y, outer_bottom);
+    let inner_bottom = (inner.y + inner.h).clamp(outer.y, outer_bottom);
+    let strip = |x, y, right, bottom| {
+        (right > x && bottom > y).then_some(crate::layout::Rect {
+            x,
+            y,
+            w: right - x,
+            h: bottom - y,
+        })
+    };
+    [
+        strip(outer.x, outer.y, outer_right, inner_top),
+        strip(outer.x, inner_bottom, outer_right, outer_bottom),
+        strip(outer.x, inner_top, inner_left, inner_bottom),
+        strip(inner_right, inner_top, outer_right, inner_bottom),
+    ]
+}
+
+/// The four blob top-lefts in window points. With full motion each corner
+/// follows its own slow Lissajous path inside `sway`; Reduce Motion parks it
+/// exactly in its corner.
+pub(crate) fn agent_glow_corners(
+    rect: crate::layout::Rect,
+    side: f32,
+    elapsed: f32,
+    glow: &AgentGlow,
+    reduced: bool,
+) -> [(f32, f32); 4] {
+    const SIGNS: [(f32, f32); 4] = [(-1., -1.), (1., -1.), (-1., 1.), (1., 1.)];
+    const PERIODS: [f32; 4] = [1.0, 1.23, 0.87, 1.41];
+    let mut out = [(0., 0.); 4];
+    for (index, ((sx, sy), period)) in SIGNS.into_iter().zip(PERIODS).enumerate() {
+        let mut x = if sx < 0. { rect.x } else { rect.x + rect.w } - side / 2.;
+        let mut y = if sy < 0. { rect.y } else { rect.y + rect.h } - side / 2.;
+        if !reduced {
+            let reach = side / 2. * glow.sway;
+            let length = (glow.drift as f32 * period).max(0.1);
+            let corner = index as f32;
+            let wave = |scale: f32, phase: f32| {
+                (std::f32::consts::TAU * (elapsed / (length * scale) + phase)).sin()
+            };
+            x += -sx * reach * wave(0.5, 0.17 * corner);
+            y += -sy * reach * wave(0.37, 0.41 * corner);
+        }
+        out[index] = (x, y);
+    }
+    out
 }
 
 pub struct Playhead {
@@ -559,5 +730,135 @@ fn paint(
             window,
             cx,
         );
+    }
+}
+
+#[cfg(test)]
+mod agent_glow_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn glow() -> AgentGlow {
+        Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default()).agent_glow()
+    }
+
+    fn one_pixel() -> Arc<gpui::RenderImage> {
+        Arc::new(gpui::RenderImage::new([image::Frame::new(
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255])),
+        )]))
+    }
+
+    #[::core::prelude::v1::test]
+    fn reduced_agent_glow_corners_are_exact_and_full_motion_drifts_inside_sway() {
+        let rect = crate::layout::Rect {
+            x: 10.,
+            y: 20.,
+            w: 200.,
+            h: 100.,
+        };
+        let glow = glow();
+        let side = 40.;
+        let exact = agent_glow_corners(rect, side, 3.25, &glow, true);
+        assert_eq!(exact, [(-10., 0.), (190., 0.), (-10., 100.), (190., 100.)]);
+
+        let first = agent_glow_corners(rect, side, 0., &glow, false);
+        let later = agent_glow_corners(rect, side, 1.7, &glow, false);
+        assert_ne!(first, later);
+        let reach = side / 2. * glow.sway;
+        for (index, ((x, y), (base_x, base_y))) in first.iter().zip(exact).enumerate() {
+            let dx = x - base_x;
+            let dy = y - base_y;
+            assert!(
+                dx.abs() <= reach + 0.001 && dy.abs() <= reach + 0.001,
+                "corner {index} escaped sway: {dx}, {dy}"
+            );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn surround_strips_cover_the_surround_without_entering_the_picture() {
+        let outer = crate::layout::Rect {
+            x: 10.,
+            y: 20.,
+            w: 200.,
+            h: 100.,
+        };
+        let inner = crate::layout::Rect {
+            x: 60.,
+            y: 40.,
+            w: 100.,
+            h: 50.,
+        };
+        let strips = surround_strips(outer, inner);
+        assert_eq!(
+            strips[0],
+            Some(crate::layout::Rect {
+                x: 10.,
+                y: 20.,
+                w: 200.,
+                h: 20.
+            })
+        );
+        assert_eq!(
+            strips[1],
+            Some(crate::layout::Rect {
+                x: 10.,
+                y: 90.,
+                w: 200.,
+                h: 30.
+            })
+        );
+        assert_eq!(
+            strips[2],
+            Some(crate::layout::Rect {
+                x: 10.,
+                y: 40.,
+                w: 50.,
+                h: 50.
+            })
+        );
+        assert_eq!(
+            strips[3],
+            Some(crate::layout::Rect {
+                x: 160.,
+                y: 40.,
+                w: 50.,
+                h: 50.
+            })
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn agent_glow_frame_fades_and_drops_its_cache_when_off() {
+        let start = Instant::now();
+        let mut overlay = Overlay::default();
+        let mut opacity = Animated::unit(0.);
+        opacity.to(1., pm_design::motion::Spring::settling(0.1));
+        overlay.agent_glow = Some(AgentGlowState {
+            image: Some(one_pixel()),
+            opacity,
+            start,
+            last: start,
+            reduced: true,
+            glow: glow(),
+        });
+
+        let frame = overlay
+            .agent_glow_frame(start + Duration::from_millis(20))
+            .expect("glow frame");
+        assert!(frame.opacity > 0.);
+        assert!(frame.opacity < 1.);
+        assert!(frame.animate);
+
+        let state = overlay.agent_glow.as_mut().expect("glow state");
+        state.opacity.snap([1.]);
+        state.opacity.to(0., pm_design::motion::Spring::settling(0.2));
+        let _ = overlay.agent_glow_frame(start + Duration::from_millis(220));
+        assert!(
+            overlay
+                .agent_glow_frame(start + Duration::from_millis(500))
+                .is_none()
+        );
+        assert!(overlay.agent_glow.is_none());
     }
 }
