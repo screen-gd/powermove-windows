@@ -314,6 +314,14 @@ impl crate::win::host::Host {
         self.sheet.borrow_mut().take();
         self.repaint();
     }
+    /// Show or hide the row holding control `id` in the live sheet, then
+    /// repaint so the row's height leaves or rejoins the card immediately.
+    pub fn sheet_show_row(&self, id: &str, shown: bool) {
+        if let Some(open) = self.sheet.borrow().as_ref() {
+            open.spec.hidden_rows.borrow_mut().insert(id.into(), !shown);
+            self.repaint();
+        }
+    }
     /// The overlay is host state, not an entity: paint it without waiting
     /// for a `cx.notify` nobody sends. A bare `InvalidateRect` only presents;
     /// the platform's own force-render message rebuilds the element tree too
@@ -402,6 +410,17 @@ fn row_hidden(spec: &Spec, controls: &[Control], lead: &Option<Control>) -> bool
         .any(|id| hidden.get(id).copied().unwrap_or(false))
 }
 
+/// A sheet pop-up's rows, each carrying its flattened index as `pick:N` so
+/// the pop-up surface fulfils the sheet callback rather than sending a host
+/// command named `pick`.
+fn popup_entries(items: &[String]) -> Vec<crate::host_model::MenuEntry> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, label)| crate::host_model::MenuEntry::item(label, format!("pick:{index}")))
+        .collect()
+}
+
 /// The sheet overlay: the scrim, then the card dropping from under the
 /// toolbar. Drawn inside the editor window (`render_workspace`'s last child).
 /// `toolbar` is the toolbar's height (the sheet's top edge rests under it).
@@ -480,7 +499,6 @@ pub fn overlay(
         if let Item::Row { controls, lead, .. } = &item
             && row_hidden(&open.spec, controls, lead)
         {
-            after_title = false;
             continue;
         }
         match &item {
@@ -871,10 +889,7 @@ fn row_element(
                                     }
                                 },
                             ))));
-                        let entries = items
-                            .iter()
-                            .map(|label| crate::host_model::MenuEntry::item(label, "pick"))
-                            .collect();
+                        let entries = popup_entries(&items);
                         let at = e.position();
                         host.borrow_mut().popup_requests.borrow_mut().push(
                             crate::win::popup::Request::MenuPick {
@@ -1057,5 +1072,43 @@ fn parse_hex(s: &str) -> Option<u32> {
         6 => Some(v),
         3 => Some(((v >> 8) & 15) * 0x110000 + ((v >> 4) & 15) * 0x1100 + (v & 15) * 0x11),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `show_row` removes the row itself, not only its contents: an omitted
+    /// row reserves no height in the card.
+    #[::core::prelude::v1::test]
+    fn hidden_sheet_rows_are_omitted_from_layout() {
+        let spec = Spec::default();
+        let control = Control::Popup {
+            id: "masteringPeak".into(),
+            items: vec!["1000 nits".into()],
+            selected: Rc::new(Cell::new(Some(0))),
+            enabled: true,
+        };
+        let controls = vec![control];
+        assert!(!row_hidden(&spec, &controls, &None));
+        spec.hidden_rows
+            .borrow_mut()
+            .insert("masteringPeak".into(), true);
+        assert!(row_hidden(&spec, &controls, &None));
+        spec.hidden_rows
+            .borrow_mut()
+            .insert("masteringPeak".into(), false);
+        assert!(!row_hidden(&spec, &controls, &None));
+    }
+
+    /// A sheet pop-up's menu rows carry their own flattened indices; without
+    /// the index the surface treats `pick` as a host command and the sheet's
+    /// selection cell never changes.
+    #[::core::prelude::v1::test]
+    fn sheet_popup_rows_carry_their_pick_indices() {
+        let entries = popup_entries(&["SDR".into(), "HDR PQ".into(), "HDR HLG".into()]);
+        let commands: Vec<&str> = entries.iter().map(|entry| entry.command.as_str()).collect();
+        assert_eq!(commands, ["pick:0", "pick:1", "pick:2"]);
     }
 }

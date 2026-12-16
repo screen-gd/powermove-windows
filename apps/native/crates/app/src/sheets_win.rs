@@ -404,6 +404,37 @@ pub fn new_project_sheet(
             controls,
         });
     };
+    /// Adds a popup row whose selection cell is shared by the app's registry
+    /// and the overlay control, so reads back see the live menu choice.
+    let choice = |registry: &mut BTreeMap<String, Control>,
+                  spec: &mut pm_shell::sheet::Spec,
+                  id: &str,
+                  label: &str,
+                  items: Vec<String>,
+                  selection: Option<usize>| {
+        let selected = Rc::new(Cell::new(selection));
+        registry.insert(
+            id.into(),
+            Control {
+                selected: selected.clone(),
+                switch: false,
+                on: Rc::new(Cell::new(false)),
+                value: text_cell(""),
+            },
+        );
+        spec.items.push(Item::Row {
+            label: label.into(),
+            notes: Vec::new(),
+            numeric: true,
+            lead: None,
+            controls: vec![sheet::Control::Popup {
+                id: id.into(),
+                items,
+                selected,
+                enabled: on,
+            }],
+        });
+    };
     // Name, resolution pop-up, the `1920 × 1080` pair with its aspect link,
     // rate, duration, the background swatch — `new_project_sheet`'s order.
     let name = text_cell(&form.name);
@@ -428,7 +459,7 @@ pub fn new_project_sheet(
         .collect();
     items.push(CUSTOM_PRESET.into());
     let selected = Rc::new(Cell::new(Some(
-        form.preset.unwrap_or(pm_builtins::RESOLUTIONS.len() + 1),
+        form.preset.unwrap_or(pm_builtins::RESOLUTIONS.len()),
     )));
     sheet.controls.insert(
         "resolution".into(),
@@ -528,6 +559,28 @@ pub fn new_project_sheet(
             value: background,
         }],
     );
+    // Settings › Project › Color's Output, with its Mastering Peak only for HDR.
+    choice(
+        &mut sheet.controls,
+        spec,
+        "output",
+        "Output",
+        ProjectOutput::ALL.iter().map(|o| o.label().to_owned()).collect(),
+        ProjectOutput::ALL.iter().position(|o| *o == form.output),
+    );
+    choice(
+        &mut sheet.controls,
+        spec,
+        "masteringPeak",
+        "Mastering Peak",
+        pm_builtins::MASTERING_PEAKS
+            .iter()
+            .map(|p| format!("{p} nits"))
+            .collect(),
+        pm_builtins::MASTERING_PEAKS
+            .iter()
+            .position(|p| *p == form.mastering_peak),
+    );
     let (label, create, cancel) = form.buttons();
     for (id, label, enabled, default, cancel_key) in [
         ("cancel", "Cancel", cancel, false, true),
@@ -545,5 +598,125 @@ pub fn new_project_sheet(
             key: None,
         });
     }
+    sheet.show_row("masteringPeak", form.output.hdr());
     sheet
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library_surface::form::{Format, NewProjectForm, ProjectOutput};
+
+    fn form() -> NewProjectForm {
+        NewProjectForm::new(
+            "owner".into(),
+            None,
+            &Format {
+                width: 1920,
+                height: 1080,
+                fps: 30.,
+                duration: 10.,
+                background: "#000000".into(),
+            },
+            &[],
+        )
+    }
+
+    fn popup<'a>(
+        sheet: &'a crate::dialogs::sheet_layout::native::Sheet,
+        id: &str,
+    ) -> &'a sheet::Control {
+        sheet
+            .spec
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Row { controls, .. } => Some(controls),
+                _ => None,
+            })
+            .flatten()
+            .find(|control| match control {
+                sheet::Control::Popup { id: control, .. } => control == id,
+                _ => false,
+            })
+            .unwrap_or_else(|| panic!("{id} popup row"))
+    }
+
+    /// New Project lists Output and Mastering Peak in the macOS sheet's
+    /// order, and registry/menu selection cells are one shared live cell.
+    #[test]
+    fn new_project_output_rows_share_their_live_selection_cells() {
+        let form = form();
+        let sheet = new_project_sheet(&form, &Tokens::new(Default::default(), Default::default()));
+        let labels: Vec<&str> = sheet
+            .spec
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Row { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        let background = labels.iter().position(|label| *label == "Background").unwrap();
+        assert_eq!(labels[background + 1], "Output");
+        assert_eq!(labels[background + 2], "Mastering Peak");
+
+        for id in ["resolution", "output", "masteringPeak"] {
+            let sheet::Control::Popup { selected, .. } = popup(&sheet, id) else {
+                panic!("{id} is a popup")
+            };
+            assert!(Rc::ptr_eq(selected, &sheet.controls[id].selected), "{id} selection is shared");
+        }
+        let sheet::Control::Popup { items, selected, .. } = popup(&sheet, "output") else {
+            unreachable!()
+        };
+        let labels_wanted: Vec<String> = ProjectOutput::ALL
+            .iter()
+            .map(|output| output.label().to_owned())
+            .collect();
+        assert_eq!(items, &labels_wanted);
+        assert_eq!(selected.get(), ProjectOutput::ALL.iter().position(|o| *o == ProjectOutput::Sdr));
+        let sheet::Control::Popup { items, selected, .. } = popup(&sheet, "masteringPeak") else {
+            unreachable!()
+        };
+        assert!(items.iter().all(|item| item.ends_with(" nits")));
+        assert_eq!(
+            selected.get(),
+            pm_builtins::MASTERING_PEAKS.iter().position(|peak| *peak == form.mastering_peak)
+        );
+    }
+
+    /// The menu is presets plus Custom, so no preset selects the final row —
+    /// not one past it.
+    #[test]
+    fn new_project_custom_resolution_is_the_actual_final_menu_index() {
+        let mut form = form();
+        form.preset = None;
+        let sheet = new_project_sheet(&form, &Tokens::new(Default::default(), Default::default()));
+        let sheet::Control::Popup { items, selected, .. } = popup(&sheet, "resolution") else {
+            unreachable!()
+        };
+        assert_eq!(items.len(), pm_builtins::RESOLUTIONS.len() + 1);
+        assert_eq!(selected.get(), Some(pm_builtins::RESOLUTIONS.len()));
+    }
+
+    /// SDR hides Mastering Peak before presentation; HDR reveals it, hiding
+    /// again keeps the row state and its selection cell intact.
+    #[test]
+    fn new_project_mastering_peak_hides_reveals_and_retains_selection() {
+        let mut form = form();
+        let sheet = new_project_sheet(&form, &Tokens::new(Default::default(), Default::default()));
+        assert_eq!(sheet.spec.hidden_rows.borrow().get("masteringPeak"), Some(&true));
+
+        sheet.show_row("masteringPeak", true);
+        assert_eq!(sheet.spec.hidden_rows.borrow().get("masteringPeak"), Some(&false));
+        sheet.controls["masteringPeak"].selected.set(Some(1));
+        sheet.show_row("masteringPeak", false);
+        assert_eq!(sheet.spec.hidden_rows.borrow().get("masteringPeak"), Some(&true));
+        assert_eq!(sheet.controls["masteringPeak"].selected.get(), Some(1));
+
+        form.output = ProjectOutput::Pq;
+        let hdr = new_project_sheet(&form, &Tokens::new(Default::default(), Default::default()));
+        assert_eq!(hdr.spec.hidden_rows.borrow().get("masteringPeak"), Some(&false));
+    }
 }
