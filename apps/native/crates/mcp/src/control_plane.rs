@@ -2047,7 +2047,9 @@ fn list_system_fonts() -> Vec<String> {
                 }
                 families
             };
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            let mut names = pm_text::registry::installed_families();
+            #[cfg(not(any(target_os = "macos", windows)))]
             let mut names = vec![
                 "Inter".into(),
                 "SF Pro Display".into(),
@@ -2257,6 +2259,18 @@ pub(crate) fn is_visible_ui_op(op: &str) -> bool {
 #[cfg(test)]
 mod visible_ui_ops {
     use super::{is_visible_ui_op, TimelineChromeState};
+    /// Windows lists the installed families, not fallback placeholders.
+    #[cfg(windows)]
+    #[test]
+    fn windows_fonts_list_includes_installed_families() {
+        let fonts = super::list_system_fonts();
+        assert!(fonts.len() > 5, "{fonts:?}");
+        assert!(fonts.windows(2).all(|p| p[0] < p[1]), "{fonts:?}");
+        assert!(
+            fonts.iter().any(|f| f.eq_ignore_ascii_case("Segoe UI")),
+            "{fonts:?}"
+        );
+    }
     #[test]
     fn timeline_chrome_state_reads_new_styles_and_existing_magnetic_fields() {
         let mut tl = pm_shell::control_plane::TimelineChromeOverride::default();
