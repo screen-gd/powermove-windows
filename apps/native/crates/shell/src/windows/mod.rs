@@ -23,6 +23,7 @@ use crate::{integration, session, theme, view};
 use gpui::{prelude::*, *};
 use pm_design::{Accessibility, Scheme, Tokens};
 use std::{path::PathBuf, rc::Rc};
+use windows::Win32::Foundation::HWND;
 
 pub fn run() -> anyhow::Result<()> {
     run_with_device()
@@ -1250,16 +1251,39 @@ pub fn apply_tabs_mode(tabs: bool) {
         host.borrow().sync_tabs();
     }
 }
+/// The visibility state a held tab group should release with: only the
+/// selected member visible.
+fn held_tab_visibility(active: HWND, members: &[HWND]) -> Vec<(HWND, bool)> {
+    members
+        .iter()
+        .copied()
+        .map(|hwnd| (hwnd, hwnd == active))
+        .collect()
+}
+
 /// Show `window` in its tab group: it comes forward and the group's
 /// strips redraw (the Mac's `setSelectedWindow` + `TAB_SHOWN`).
 pub fn show_in_tab_group(window: &host::NativeWindow) {
     if let Some(host) = host::for_native(window) {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            SW_RESTORE, SetForegroundWindow, ShowWindow,
-        };
-        unsafe {
-            let _ = ShowWindow(window.0, SW_RESTORE);
-            let _ = SetForegroundWindow(window.0);
+        if gpui_windows::window_held(window.0) {
+            let members = host
+                .borrow()
+                .group_members()
+                .into_iter()
+                .map(|member| member.borrow().window.0)
+                .collect::<Vec<_>>();
+            for (hwnd, visible) in held_tab_visibility(window.0, &members) {
+                gpui_windows::set_held_window_visibility(hwnd, visible);
+            }
+            gpui_windows::focus_held_window(window.0);
+        } else {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SW_RESTORE, SetForegroundWindow, ShowWindow,
+            };
+            unsafe {
+                let _ = ShowWindow(window.0, SW_RESTORE);
+                let _ = SetForegroundWindow(window.0);
+            }
         }
         for member in host.borrow().group_members() {
             member.borrow().sync_tabs();
@@ -1734,5 +1758,23 @@ pub fn screen_pixels(
             height,
             origin: (rect.left, rect.top),
         })
+    }
+}
+
+
+#[cfg(test)]
+mod held_windows_tests {
+    use super::held_tab_visibility;
+    use windows::Win32::Foundation::HWND;
+
+    #[::core::prelude::v1::test]
+    fn held_windows_tab_visibility_selects_only_the_active_member() {
+        let members = [HWND(1 as _), HWND(2 as _), HWND(3 as _)];
+        let plan = held_tab_visibility(members[1], &members);
+        assert_eq!(
+            plan.iter().map(|(_, visible)| *visible).collect::<Vec<_>>(),
+            vec![false, true, false]
+        );
+        assert!(plan.iter().all(|(hwnd, _)| members.contains(hwnd)));
     }
 }

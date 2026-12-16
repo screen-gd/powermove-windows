@@ -18,6 +18,34 @@ use std::{rc::Rc, time::Instant};
 pub type OnAction = Rc<dyn Fn(&str, &mut App)>;
 pub type ExtensionSlot = Rc<dyn Fn(&str, &Tokens, &mut Window, &mut App) -> Vec<AnyElement>>;
 
+#[cfg(windows)]
+thread_local! {
+    static ONBOARDING_CLOSE_HOOK: std::cell::RefCell<Option<Rc<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the onboarding close hook. The app uses it to end the onboarding
+/// gate before the Welcome window quits the process.
+#[cfg(windows)]
+pub fn set_onboarding_close_hook(hook: Rc<dyn Fn()>) {
+    ONBOARDING_CLOSE_HOOK.with(|stored| *stored.borrow_mut() = Some(hook));
+}
+
+#[cfg(all(windows, test))]
+fn clear_onboarding_close_hook() {
+    ONBOARDING_CLOSE_HOOK.with(|stored| *stored.borrow_mut() = None);
+}
+
+#[cfg(windows)]
+fn run_onboarding_close_hook() {
+    let hook = ONBOARDING_CLOSE_HOOK.with(|stored| stored.borrow().clone());
+    if let Some(hook) = hook {
+        hook();
+    } else {
+        gpui_windows::release_held_windows();
+    }
+}
+
 pub struct WelcomeView {
     motion: Motion<u64>,
     pub tokens: Tokens,
@@ -2989,6 +3017,8 @@ pub fn open_welcome_window(
             });
             window.on_window_should_close(cx, move |_, cx| {
                 if quits {
+                    #[cfg(windows)]
+                    run_onboarding_close_hook();
                     cx.quit();
                 }
                 true
@@ -3004,4 +3034,23 @@ pub fn open_welcome_window(
             view
         },
     )
+}
+
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::{
+        clear_onboarding_close_hook, run_onboarding_close_hook, set_onboarding_close_hook,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    #[::core::prelude::v1::test]
+    fn welcome_view_held_windows_close_hook_runs_before_quitting() {
+        let called = Rc::new(Cell::new(false));
+        let hook_called = called.clone();
+        set_onboarding_close_hook(Rc::new(move || hook_called.set(true)));
+        run_onboarding_close_hook();
+        clear_onboarding_close_hook();
+        assert!(called.get());
+    }
 }

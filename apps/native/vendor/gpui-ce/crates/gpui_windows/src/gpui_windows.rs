@@ -41,6 +41,9 @@ pub(crate) use wrapper::*;
 pub use directx_renderer::DirectXHeadlessRenderer;
 pub use platform::WindowsPlatform;
 pub use util::register_cursor;
-pub use window::d3d11_adapter_luid;
+pub use window::{
+    d3d11_adapter_luid, focus_held_window, hold_windows, release_held_windows,
+    set_held_window_visibility, window_held,
+};
 
 pub(crate) use windows::Win32::Foundation::HWND;

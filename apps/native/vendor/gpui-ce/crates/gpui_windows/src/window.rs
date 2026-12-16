@@ -87,6 +87,10 @@ pub struct WindowsWindowState {
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
     fullscreen: Cell<Option<StyleAndBounds>>,
     initial_placement: Cell<Option<WindowOpenStatus>>,
+    /// Visibility requested while onboarding is holding this window.
+    held_visible: Cell<bool>,
+    /// Focus requested while onboarding is holding this window.
+    held_focus: Cell<bool>,
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
 }
@@ -181,6 +185,8 @@ impl WindowsWindowState {
             display: Cell::new(display),
             fullscreen: Cell::new(fullscreen),
             initial_placement: Cell::new(initial_placement),
+            held_visible: Cell::new(false),
+            held_focus: Cell::new(false),
             hwnd,
             invalidate_devices,
             draw_coordinator,
@@ -389,6 +395,198 @@ pub(crate) struct Callbacks {
     pub(crate) appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
 }
 
+thread_local! {
+    static HELD: RefCell<Option<Vec<Weak<WindowsWindowInner>>>> = const { RefCell::new(None) };
+}
+
+/// Starts holding newly opened onboarding windows off-screen.
+pub fn hold_windows() {
+    HELD.with(|held| {
+        if held.borrow().is_none() {
+            *held.borrow_mut() = Some(Vec::new());
+        }
+    });
+}
+
+fn live_window(window: &Rc<WindowsWindowInner>) -> bool {
+    unsafe { IsWindow(Some(window.hwnd)) }.as_bool()
+        && window_from_hwnd(window.hwnd).is_some_and(|current| Rc::ptr_eq(&current, window))
+}
+
+fn held_window(hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
+    HELD.with(|held| {
+        held.borrow()
+            .as_ref()?
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|window| window.hwnd == hwnd && live_window(window))
+    })
+}
+
+/// Whether onboarding is holding `hwnd`.
+pub fn window_held(hwnd: HWND) -> bool {
+    held_window(hwnd).is_some()
+}
+
+/// Records whether a held window should become visible when released.
+pub fn set_held_window_visibility(hwnd: HWND, visible: bool) {
+    if let Some(window) = held_window(hwnd) {
+        window.state.held_visible.set(visible);
+    }
+}
+
+/// Records a focus request for a held window without making it visible.
+pub fn focus_held_window(hwnd: HWND) {
+    if let Some(window) = held_window(hwnd) {
+        window.state.held_focus.set(true);
+    }
+}
+
+fn activate_held_window(hwnd: HWND) {
+    if let Some(window) = held_window(hwnd) {
+        window.state.held_visible.set(true);
+        window.state.held_focus.set(true);
+    }
+}
+
+fn hold_window_scope(
+    kind: &WindowKind,
+    show: bool,
+    focus: bool,
+    min_size: bool,
+    parent_held: bool,
+) -> bool {
+    if !show {
+        return false;
+    }
+    match kind {
+        WindowKind::Normal | WindowKind::Floating => true,
+        WindowKind::PopUp => focus && min_size && parent_held,
+        _ => false,
+    }
+}
+
+fn should_hold_window(params: &WindowParams, parent_hwnd: Option<HWND>) -> bool {
+    hold_window_scope(
+        &params.kind,
+        params.show,
+        params.focus,
+        params.window_min_size.is_some(),
+        parent_hwnd.is_some_and(window_held),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldRelease {
+    Hidden,
+    ShowNoActivate,
+    ShowAndFocus,
+}
+
+fn release_plan(requests: &[(bool, bool)]) -> Vec<HeldRelease> {
+    let focus = requests
+        .iter()
+        .rposition(|&(visible, focus)| visible && focus);
+    requests
+        .iter()
+        .enumerate()
+        .map(|(index, &(visible, _))| {
+            if !visible {
+                HeldRelease::Hidden
+            } else if Some(index) == focus {
+                HeldRelease::ShowAndFocus
+            } else {
+                HeldRelease::ShowNoActivate
+            }
+        })
+        .collect()
+}
+
+fn register_held_window(
+    window: &Rc<WindowsWindowInner>,
+    params: &WindowParams,
+    parent_hwnd: Option<HWND>,
+) -> bool {
+    if !should_hold_window(params, parent_hwnd) {
+        return false;
+    }
+    HELD.with(|held| {
+        let mut held = held.borrow_mut();
+        let Some(list) = held.as_mut() else {
+            return false;
+        };
+        window.state.held_visible.set(params.show);
+        window
+            .state
+            .held_focus
+            .set(params.focus && matches!(&params.kind, WindowKind::Normal | WindowKind::Floating));
+        list.push(Rc::downgrade(window));
+        true
+    })
+}
+
+/// Releases every live window collected since [`hold_windows`].
+pub fn release_held_windows() {
+    let held = HELD.with(|held| held.borrow_mut().take());
+    let Some(held) = held else {
+        return;
+    };
+    let windows = held
+        .into_iter()
+        .filter_map(|window| window.upgrade())
+        .filter(live_window)
+        .collect::<Vec<_>>();
+    let requests = windows
+        .iter()
+        .map(|window| {
+            (
+                window.state.held_visible.get(),
+                window.state.held_focus.get(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let plan = release_plan(&requests);
+    let focus_window = windows
+        .iter()
+        .zip(&plan)
+        .find_map(|(window, release)| {
+            (*release == HeldRelease::ShowAndFocus).then_some(Rc::downgrade(window))
+        });
+
+    for (window, release) in windows.into_iter().zip(plan) {
+        if release == HeldRelease::Hidden
+            || !live_window(&window)
+            || !window.state.held_visible.get()
+        {
+            continue;
+        }
+        if let Some(mut status) = window.state.initial_placement.take() {
+            status.placement.showCmd = if release == HeldRelease::ShowAndFocus {
+                SW_SHOWNORMAL.0 as u32
+            } else {
+                SW_SHOWNOACTIVATE.0 as u32
+            };
+            window.state.initial_placement.set(Some(status));
+        }
+        if window.set_window_placement().log_err().is_none() && live_window(&window) {
+            unsafe {
+                ShowWindow(window.hwnd, SW_SHOWNOACTIVATE).as_bool();
+            }
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(window.hwnd), None, false);
+        }
+    }
+    if let Some(window) = focus_window
+        .and_then(|window| window.upgrade())
+        .filter(|window| live_window(window) && window.state.held_visible.get())
+    {
+        unsafe {
+            SetForegroundWindow(window.hwnd).as_bool();
+        }
+    }
+}
+
 struct WindowCreateContext {
     inner: Option<Result<Rc<WindowsWindowInner>>>,
     handle: AnyWindowHandle,
@@ -568,7 +766,16 @@ impl WindowsWindow {
         this.state.border_offset.update(hwnd)?;
         let placement =
             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
-        if params.show {
+        if register_held_window(&this, &params, parent_hwnd) {
+            let mut placement = placement;
+            if !params.focus {
+                placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+            }
+            this.state.initial_placement.set(Some(WindowOpenStatus {
+                placement,
+                state: WindowOpenState::Windowed,
+            }));
+        } else if params.show {
             let mut placement = placement;
             if !params.focus {
                 placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
@@ -603,6 +810,8 @@ impl rwh::HasDisplayHandle for WindowsWindow {
 
 impl Drop for WindowsWindow {
     fn drop(&mut self) {
+        self.0.state.held_visible.set(false);
+        self.0.state.held_focus.set(false);
         // clone this `Rc` to prevent early release of the pointer
         let this = self.0.clone();
         self.0
@@ -839,6 +1048,10 @@ impl PlatformWindow for WindowsWindow {
             return false;
         }
         let hwnd = self.0.hwnd;
+        if window_held(hwnd) {
+            activate_held_window(hwnd);
+            return true;
+        }
         let this = self.0.clone();
         self.0
             .executor
@@ -964,6 +1177,10 @@ impl PlatformWindow for WindowsWindow {
 
     fn set_visible(&self, visible: bool) {
         let hwnd = self.0.hwnd;
+        if window_held(hwnd) {
+            set_held_window_visibility(hwnd, visible);
+            return;
+        }
         let this = self.0.clone();
         self.0
             .executor
@@ -988,11 +1205,15 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn minimize(&self) {
+        if window_held(self.0.hwnd) {
+            return;
+        }
         unsafe { ShowWindowAsync(self.0.hwnd, SW_MINIMIZE).ok().log_err() };
     }
 
     fn zoom(&self) {
-        let is_visible = unsafe { IsWindowVisible(self.0.hwnd).as_bool() };
+        let is_visible =
+            !window_held(self.0.hwnd) && unsafe { IsWindowVisible(self.0.hwnd).as_bool() };
         if !is_visible {
             if let Some(mut status) = self.state.initial_placement.take() {
                 status.state = WindowOpenState::Maximized;
@@ -1833,11 +2054,45 @@ fn character_palette_inputs(held_modifiers: &[VIRTUAL_KEY], win_held: bool) -> V
 
 #[cfg(test)]
 mod tests {
-    use super::{ClickState, character_palette_inputs};
-    use gpui::{DevicePixels, MouseButton, point};
+    use super::{
+        ClickState, HeldRelease, character_palette_inputs, hold_window_scope, release_plan,
+    };
+    use gpui::{DevicePixels, MouseButton, WindowKind, point};
     use std::time::Duration;
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
+
+    #[test]
+    fn held_windows_capture_only_editor_and_agent_scope() {
+        assert!(hold_window_scope(&WindowKind::Normal, true, true, false, false));
+        assert!(hold_window_scope(&WindowKind::Floating, true, false, false, false));
+        assert!(!hold_window_scope(&WindowKind::Normal, false, true, false, false));
+        assert!(!hold_window_scope(&WindowKind::Dialog, true, true, true, true));
+        assert!(!hold_window_scope(&WindowKind::PopUp, true, true, false, true));
+        assert!(!hold_window_scope(&WindowKind::PopUp, true, true, true, false));
+        assert!(hold_window_scope(&WindowKind::PopUp, true, true, true, true));
+    }
+
+    #[test]
+    fn held_windows_release_hides_unrequested_tabs_and_focuses_the_last_request() {
+        assert_eq!(
+            release_plan(&[(true, false), (false, true), (true, true), (true, false)]),
+            vec![
+                HeldRelease::ShowNoActivate,
+                HeldRelease::Hidden,
+                HeldRelease::ShowAndFocus,
+                HeldRelease::ShowNoActivate,
+            ]
+        );
+        assert_eq!(
+            release_plan(&[(true, false), (true, false)]),
+            vec![HeldRelease::ShowNoActivate, HeldRelease::ShowNoActivate]
+        );
+        assert_eq!(
+            release_plan(&[(false, true)]),
+            vec![HeldRelease::Hidden]
+        );
+    }
     #[test]
     fn character_palette_preserves_held_modifiers() {
         let inputs = character_palette_inputs(&[VK_LCONTROL, VK_RSHIFT], false);

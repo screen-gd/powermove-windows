@@ -2195,6 +2195,13 @@ static ONBOARDING_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 pub(crate) fn onboarding_up() -> bool {
     ONBOARDING_UP.load(std::sync::atomic::Ordering::Acquire)
 }
+
+/// Ends onboarding's window hold when the flow closes or quits before it can finish.
+#[cfg(windows)]
+pub(crate) fn end_onboarding_hold() {
+    ONBOARDING_UP.store(false, std::sync::atomic::Ordering::Release);
+    gpui_windows::release_held_windows();
+}
 type AgentWindow = Box<dyn Fn(&gpui::App) -> Option<gpui::AnyWindowHandle>>;
 thread_local! {
     /// Where the window that took the interface request keeps its Agent
@@ -2214,6 +2221,11 @@ pub fn gate(
     server: Server,
 ) -> pm_shell::Gate {
     Box::new(move |finish, cx| {
+        #[cfg(windows)]
+        {
+            let hook: Rc<dyn Fn()> = Rc::new(end_onboarding_hold);
+            pm_shell::welcome_view::set_onboarding_close_hook(hook);
+        }
         let (tx, rx) = async_channel::unbounded();
         let driver = Driver {
             started: Default::default(),
@@ -2289,6 +2301,14 @@ enum GateWindow {
     Stage(crate::first_run_stage::StageWindow),
 }
 impl GateWindow {
+    #[cfg(windows)]
+    fn is_open(&self, cx: &mut gpui::App) -> bool {
+        match self {
+            Self::Welcome(h) => h.update(cx, |_, _, _| ()).is_ok(),
+            Self::Stage(s) => s.is_open(cx),
+        }
+    }
+
     fn activate(&self, cx: &mut gpui::App) {
         let _ = match self {
             Self::Welcome(h) => h.update(cx, |_, window, _| window.activate()),
@@ -2580,7 +2600,11 @@ impl Driver {
                         spawn_watch(config.electron_profile.clone(), self.tx.clone());
                     }
                 }
-                Effect::Quit => cx.quit(),
+                Effect::Quit => {
+                    #[cfg(windows)]
+                    end_onboarding_hold();
+                    cx.quit()
+                }
                 Effect::ShowReport => {
                     crate::migration_report::open(self.library.plan.profile.clone(), cx)
                 }
@@ -2676,15 +2700,25 @@ impl Driver {
             let result = work.await;
             cx.update(|cx| match result {
                 Ok(_) => {
-                    if driver.started.replace(true) {
+                    if driver.started.get() {
                         return;
                     }
+                    #[cfg(windows)]
+                    {
+                        let gate = driver.window.borrow().clone();
+                        if !gate.as_ref().is_some_and(|window| window.is_open(cx)) {
+                            return;
+                        }
+                    }
+                    driver.started.replace(true);
                     ONBOARDING_UP.store(true, std::sync::atomic::Ordering::Release);
                     crate::first_run_mash::note_request(Some(record));
                     // The app's windows open unseen: off every display,
                     // drawing, never taking the keys, until setup ends.
                     #[cfg(target_os = "macos")]
                     gpui_macos::hold_windows();
+                    #[cfg(windows)]
+                    gpui_windows::hold_windows();
                     (driver.finish)(cx);
                     driver.watch_feed(cx);
                     driver.watch_agent(cx);
@@ -2707,6 +2741,7 @@ impl Driver {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(160))
                     .await;
+                #[cfg(target_os = "macos")]
                 let window = cx.update(|cx| {
                     let handle = AGENT_WINDOW.with(|w| w.borrow().as_ref().and_then(|f| f(cx)))?;
                     handle
@@ -2717,20 +2752,42 @@ impl Driver {
                         .ok()
                         .flatten()
                 });
-                let Some((number, scale)) = window else {
+                #[cfg(windows)]
+                let window = cx.update(|cx| {
+                    let handle = AGENT_WINDOW.with(|w| w.borrow().as_ref().and_then(|f| f(cx)))?;
+                    handle
+                        .update(cx, |_, window, _| {
+                            window
+                                .render_to_image()
+                                .ok()
+                                .map(|frame| (frame, window.scale_factor()))
+                        })
+                        .ok()
+                        .flatten()
+                });
+                let Some((capture, scale)) = window else {
                     continue;
                 };
                 let image = cx
                     .background_executor()
                     .spawn(async move {
-                        let mut rgba = crate::platform::capture_window(number)?;
+                        #[cfg(target_os = "macos")]
+                        let mut rgba = crate::platform::capture_window(capture)?;
+                        #[cfg(windows)]
+                        let mut rgba = capture;
                         // GPUI's sprites are BGRA.
                         for p in rgba.pixels_mut() {
                             p.0.swap(0, 2);
                         }
-                        Some(std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(rgba)])))
+                        Some(std::sync::Arc::new(gpui::RenderImage::new([
+                            image::Frame::new(rgba),
+                        ])))
                     })
                     .await;
+                #[cfg(windows)]
+                if !ONBOARDING_UP.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
                 if let Some(image) = image {
                     let live = pm_shell::welcome::LiveImage(image, scale);
                     cx.update(|cx| driver.step(|flow| flow.message(Message::Live(live)), cx));
@@ -2799,6 +2856,8 @@ impl Driver {
             // forward as they leave.
             #[cfg(target_os = "macos")]
             gpui_macos::release_held_windows();
+            #[cfg(windows)]
+            gpui_windows::release_held_windows();
         }
         if !early {
             crate::first_run_mash::note_request(opened.mash);

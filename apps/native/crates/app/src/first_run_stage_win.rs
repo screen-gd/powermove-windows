@@ -19,6 +19,10 @@ pub struct StageWindow {
     handed_off: Rc<Cell<bool>>,
 }
 impl StageWindow {
+    /// Whether the Welcome window is still open.
+    pub fn is_open(&self, cx: &mut gpui::App) -> bool {
+        self.window.update(cx, |_, _, _| ()).is_ok()
+    }
     /// Bring the Welcome window in front.
     pub fn activate(&self, cx: &mut gpui::App) {
         let _ = self.window.update(cx, |_, window, _| window.activate());
@@ -116,6 +120,7 @@ pub fn open(
             view.update(cx, |view, cx| view.hold_focus(window, cx));
             window.on_window_should_close(cx, move |_, cx| {
                 if quits {
+                    crate::first_run::end_onboarding_hold();
                     cx.quit();
                 } else if let Some(stage) = closing.borrow().clone() {
                     // The close itself is already in progress; `hand_off` only

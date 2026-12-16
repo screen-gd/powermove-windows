@@ -865,6 +865,56 @@ fn an_unread_report_stops_on_the_summary_and_says_so() {
     assert!(frame.rows[0].text.contains("couldn’t be read"));
     assert!(frame.buttons.iter().any(|b| b.id == "show_report"));
 }
+
+#[cfg(windows)]
+#[test]
+fn held_windows_failure_retry_close_and_reentry() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ONBOARDING_UP.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let _reset = Reset;
+
+    for _ in 0..2 {
+        gpui_windows::hold_windows();
+        gpui_windows::hold_windows();
+        ONBOARDING_UP.store(true, std::sync::atomic::Ordering::Release);
+        end_onboarding_hold();
+        assert!(!onboarding_up());
+        end_onboarding_hold();
+        assert!(!onboarding_up());
+    }
+
+    let (_temp, home) = home();
+    let mut flow = Flow::new(plan(&home));
+    flow.start();
+    flow.action("begin");
+    flow.action("continue");
+    flow.action("not_now");
+    flow.action("choose:claude");
+    flow.action("continue");
+    flow.action("skip");
+    flow.action("continue");
+    let effects = flow.action("continue");
+    let [Effect::Enter(Some(chosen))] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+
+    ONBOARDING_UP.store(true, std::sync::atomic::Ordering::Release);
+    assert!(flow.enter_failed("locked".into()).is_empty());
+    assert!(onboarding_up());
+    assert_eq!(
+        flow.action("try_again"),
+        vec![Effect::Enter(Some(chosen.clone()))]
+    );
+    assert!(onboarding_up());
+
+    end_onboarding_hold();
+    assert!(!onboarding_up());
+}
+
 #[test]
 fn a_failed_library_stays_on_a_gate_and_retries_with_the_same_choices() {
     let (_temp, home) = home();

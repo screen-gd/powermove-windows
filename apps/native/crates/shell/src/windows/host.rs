@@ -556,12 +556,38 @@ fn route_command(id: u64, name: &str) {
         host.borrow().forward(name, vec![]);
     }
 }
+/// Shows or hides an editor window, recording the request instead when
+/// onboarding is holding it.
+fn show_editor_window(
+    hwnd: HWND,
+    command: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
+    visible: bool,
+) {
+    if gpui_windows::window_held(hwnd) {
+        gpui_windows::set_held_window_visibility(hwnd, visible);
+    } else {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd, command);
+        }
+    }
+}
+
+/// Focuses an editor window, recording the request instead when onboarding
+/// is holding it.
+fn focus_editor_window(hwnd: HWND) {
+    if gpui_windows::window_held(hwnd) {
+        gpui_windows::focus_held_window(hwnd);
+    } else {
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
 /// Brings a host's window forward (`selectTab`'s raise). Its tab group's
 /// other members hide, as the Mac's tab bar shows one window at a time.
 fn activate_host(host: &Rc<RefCell<Host>>) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        ShowWindow, SW_HIDE, SW_RESTORE, SetForegroundWindow,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_RESTORE};
     let hwnd = host.borrow().hwnd;
     let others: Vec<HWND> = host
         .borrow()
@@ -572,13 +598,11 @@ fn activate_host(host: &Rc<RefCell<Host>>) {
             (hwnd != host.borrow().hwnd).then_some(hwnd)
         })
         .collect();
-    unsafe {
-        for hwnd in others {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
-        let _ = ShowWindow(hwnd, SW_RESTORE);
-        let _ = SetForegroundWindow(hwnd);
+    for other in others {
+        show_editor_window(other, SW_HIDE, false);
     }
+    show_editor_window(hwnd, SW_RESTORE, true);
+    focus_editor_window(hwnd);
 }
 /// `activate_host` by session id.
 pub(crate) fn activate_window_id(id: u64) {
@@ -1085,9 +1109,7 @@ impl Host {
     }
 
     pub fn focus(&self) {
-        unsafe {
-            let _ = SetForegroundWindow(self.hwnd);
-        }
+        focus_editor_window(self.hwnd);
     }
 
     pub fn is_key(&self) -> bool {
@@ -1865,12 +1887,11 @@ impl Host {
         for member in self.group_members() {
             let hwnd = member.borrow().hwnd;
             if hwnd != self.hwnd {
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                        hwnd,
-                        windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
-                    );
-                }
+                show_editor_window(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                    false,
+                );
             }
         }
     }
@@ -1893,12 +1914,11 @@ impl Host {
             member.borrow().sync_tabs();
         }
         // Back to a window of its own: it was hidden while a member.
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                self.hwnd,
-                windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-            );
-        }
+        show_editor_window(
+            self.hwnd,
+            windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+            true,
+        );
     }
 
     /// Window ▸ Merge All Windows: every editor window joins this window's
@@ -2166,25 +2186,23 @@ impl NativeWindow {
     }
     /// Make this the key window.
     pub fn makeKeyWindow(&self) {
-        unsafe { let _ = SetForegroundWindow(self.0); }
+        focus_editor_window(self.0);
     }
     /// Show the window and make it key.
     pub fn makeKeyAndOrderFront(&self, _sender: Option<()>) {
-        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOW, ShowWindow};
-        unsafe {
-            let _ = ShowWindow(self.0, SW_SHOW);
-            let _ = SetForegroundWindow(self.0);
-        }
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+        show_editor_window(self.0, SW_SHOW, true);
+        focus_editor_window(self.0);
     }
     /// Restore the window if minimized.
     pub fn deminiaturize(&self, _sender: Option<()>) {
-        use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindow};
-        unsafe { let _ = ShowWindow(self.0, SW_RESTORE); }
+        use windows::Win32::UI::WindowsAndMessaging::SW_RESTORE;
+        show_editor_window(self.0, SW_RESTORE, true);
     }
     /// Hide the window.
     pub fn orderOut(&self, _sender: Option<()>) {
-        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
-        unsafe { let _ = ShowWindow(self.0, SW_HIDE); }
+        use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+        show_editor_window(self.0, SW_HIDE, false);
     }
     /// Detach a child window; owned windows are implicit on Windows — an
     /// owned window dies with its owner, so there is nothing to detach.
@@ -2448,12 +2466,11 @@ impl Host {
         *self.strip_targets.borrow_mut() = targets;
         // Its leader gone, a hidden member is a lone window again.
         if members.len() <= 1 && !self.window.isVisible() {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    self.hwnd,
-                    windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                );
-            }
+            show_editor_window(
+                self.hwnd,
+                windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                true,
+            );
         }
         self.repaint();
     }
