@@ -8,9 +8,6 @@ use crate::session::Controller;
 use gpui::*;
 use serde_json::{Value, json};
 
-#[cfg(windows)]
-const MAX_CAPTURE_EDGE: u32 = 2048;
-#[cfg(target_os = "macos")]
 const MAX_CAPTURE_EDGE: u32 = pm_shell::region_pick::MAX_EDGE;
 type CapturePixels = (String, u32, u32, Vec<u8>);
 
@@ -263,7 +260,7 @@ impl Controller {
     /// Attaches the frozen picture to the visible thread, told what the
     /// area held when it was chosen (errors are told in the Agent's own
     /// place).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn attach_region(
         &mut self,
         moment: RegionMoment,
@@ -323,7 +320,7 @@ impl Controller {
 
 #[cfg(windows)]
 #[path = "region_attach_win.rs"]
-mod windows;
+pub(crate) mod windows;
 
 #[cfg(test)]
 mod tests {

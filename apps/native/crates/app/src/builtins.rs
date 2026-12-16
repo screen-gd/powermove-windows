@@ -4655,7 +4655,15 @@ impl Controller {
                                 editor.makeKeyWindow();
                             }
                         }
-                        #[cfg(target_os = "macos")]
+                        #[cfg(windows)]
+                        if let Some(popover) = &popover {
+                            // The popover gives way to the crosshair, as the
+                            // Mac's orderOut; it comes back only at the end.
+                            unsafe {
+                                use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+                                let _ = ShowWindow(popover.0, SW_HIDE);
+                            }
+                        }
                         {
                             use pm_shell::region_pick::Picked;
                             let answers = pm_shell::region_pick::pick(&editor, &tokens);
@@ -4665,8 +4673,12 @@ impl Controller {
                             while let Ok(answer) = answers.recv().await {
                                 match answer {
                                     Picked::Chosen { rect, whole } => {
-                                        moment = editor_handle
+                                        let updated = editor_handle
                                             .update(cx, |_, window, cx| {
+                                                #[cfg(windows)]
+                                                crate::region_attach::windows::freeze(
+                                                    &editor, &answers, window,
+                                                );
                                                 this.update(cx, |v, cx| {
                                                     v.region_moment(rect, whole, window, cx)
                                                 })
@@ -4674,6 +4686,11 @@ impl Controller {
                                             })
                                             .ok()
                                             .flatten();
+                                        #[cfg(windows)]
+                                        if updated.is_none() {
+                                            pm_shell::region_pick::cancel_for(&editor, &answers);
+                                        }
+                                        moment = updated;
                                     }
                                     Picked::Attached(selection) => {
                                         let _ = this.update(cx, |v, cx| {
@@ -4696,35 +4713,6 @@ impl Controller {
                                 }
                             }
                         }
-                        #[cfg(windows)]
-                        let picked = {
-                            use windows::Win32::UI::WindowsAndMessaging::{
-                                SW_HIDE, SW_SHOW, ShowWindow,
-                            };
-                            // The popover gives way to the crosshair, as the
-                            // Mac's orderOut; it comes back after.
-                            if let Some(popover) = &popover {
-                                unsafe { let _ = ShowWindow(popover.0, SW_HIDE); }
-                            }
-                            let picked =
-                                pm_shell::region_pick::pick(&editor).recv().await.ok().flatten();
-                            if let Some(popover) = &popover {
-                                unsafe { let _ = ShowWindow(popover.0, SW_SHOW); }
-                            }
-                            picked
-                        };
-                        #[cfg(windows)]
-                        if let Some(rect) = picked {
-                            let _ = editor_handle.update(cx, |_, window, cx| {
-                                let _ = this.update(cx, |v, cx| {
-                                    let now = v.session.as_ref().map(|s| s.project.clone())
-                                        .zip(v.published.as_ref().map(|p| p.snapshot.doc_id));
-                                    if document.is_some() && now == document {
-                                        v.attach_region(rect, project, thread, window, cx)
-                                    }
-                                });
-                            });
-                        }
                         // The editor update flushes its deferred capture before
                         // the popover is ordered back in.
                         let restore = this.update(cx, |v, _| {
@@ -4737,6 +4725,13 @@ impl Controller {
                             let key = editor.isKeyWindow();
                             gpui_macos::child_window::attach(&popover, &editor);
                             gpui_macos::child_window::show(&popover, key);
+                        }
+                        #[cfg(windows)]
+                        if restore && let Some(popover) = popover {
+                            unsafe {
+                                use windows::Win32::UI::WindowsAndMessaging::{SW_SHOW, ShowWindow};
+                                let _ = ShowWindow(popover.0, SW_SHOW);
+                            }
                         }
                     })
                     .detach();
