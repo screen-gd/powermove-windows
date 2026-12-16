@@ -610,6 +610,8 @@ impl HandleDelta {
 pub(crate) struct HandleMotion {
     #[cfg(all(target_os = "macos", not(test)))]
     lock: Option<macos::HandleLock>,
+    #[cfg(all(windows, not(test)))]
+    lock: PointerLock,
     delta: std::rc::Rc<HandleDelta>,
     position: gpui::Point<gpui::Pixels>,
     #[cfg(test)]
@@ -622,6 +624,12 @@ impl HandleMotion {
         Self {
             #[cfg(all(target_os = "macos", not(test)))]
             lock: macos::HandleLock::engage(delta.clone()),
+            #[cfg(all(windows, not(test)))]
+            lock: {
+                let mut lock = PointerLock::new();
+                lock.engage(None);
+                lock
+            },
             delta,
             position: at,
             #[cfg(test)]
@@ -632,9 +640,16 @@ impl HandleMotion {
     pub(crate) fn sample(&mut self, at: gpui::Point<gpui::Pixels>) -> gpui::Point<gpui::Pixels> {
         #[cfg(all(target_os = "macos", not(test)))]
         let locked = self.lock.is_some();
+        #[cfg(all(windows, not(test)))]
+        let locked = {
+            if let Some((dx, dy)) = self.lock.take_delta() {
+                self.delta.push(dx, dy);
+            }
+            self.lock.is_locked()
+        };
         #[cfg(test)]
         let locked = self.simulated.get();
-        #[cfg(all(not(target_os = "macos"), not(test)))]
+        #[cfg(all(not(any(target_os = "macos", windows)), not(test)))]
         let locked = false;
         if !locked {
             return at;
@@ -688,5 +703,35 @@ mod tests {
         assert_eq!(dedup_delta(&last, Some((s1, (5.0, -3.0))), (0.0, 0.0)), (0.0, 0.0));
         let s2 = stamp(2.016, 21, 0x3000);
         assert_eq!(dedup_delta(&last, Some((s2, (0.0, 1.5))), (0.0, 0.0)), (0.0, 1.5));
+    }
+
+    #[test]
+    fn locked_handle_motion_accumulates_past_the_screen_edge() {
+        let mut motion = HandleMotion::begin(gpui::point(gpui::px(100.), gpui::px(80.)));
+        motion.push_delta(2400., -160.);
+        let point = motion.sample(gpui::point(gpui::px(20.), gpui::px(20.)));
+        assert_eq!(f32::from(point.x), 2500.);
+        assert_eq!(f32::from(point.y), -80.);
+        motion.push_delta(3., 2.);
+        let point = motion.sample(gpui::point(gpui::px(20.), gpui::px(20.)));
+        assert_eq!(f32::from(point.x), 2503.);
+        assert_eq!(f32::from(point.y), -78.);
+    }
+
+    #[test]
+    fn a_zero_warp_is_not_a_handle_delta() {
+        let mut motion = HandleMotion::begin(gpui::point(gpui::px(100.), gpui::px(80.)));
+        motion.push_delta(0., 0.);
+        let point = motion.sample(gpui::point(gpui::px(20.), gpui::px(20.)));
+        assert_eq!(f32::from(point.x), 100.);
+        assert_eq!(f32::from(point.y), 80.);
+    }
+
+    #[test]
+    fn an_unlocked_handle_drag_uses_the_ordinary_pointer_position() {
+        let mut motion = HandleMotion::begin(gpui::point(gpui::px(100.), gpui::px(80.)));
+        let point = motion.sample(gpui::point(gpui::px(20.), gpui::px(25.)));
+        assert_eq!(f32::from(point.x), 20.);
+        assert_eq!(f32::from(point.y), 25.);
     }
 }

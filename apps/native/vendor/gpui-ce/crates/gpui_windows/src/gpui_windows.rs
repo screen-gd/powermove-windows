@@ -40,6 +40,7 @@ pub(crate) use wrapper::*;
 #[cfg(any(test, feature = "headless-support", feature = "frame-capture"))]
 pub use directx_renderer::DirectXHeadlessRenderer;
 pub use platform::WindowsPlatform;
+pub use util::register_cursor;
 pub use window::d3d11_adapter_luid;
 
 pub(crate) use windows::Win32::Foundation::HWND;

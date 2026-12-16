@@ -707,11 +707,71 @@ pub(crate) fn rotate_cursor(degrees: f64) -> CursorStyle {
         ))
     })
 }
-/// Windows has no custom rotating cursor registration in GPUI yet; use the
-/// crosshair fallback until the Windows cursor plane lands.
+/// The Windows turn cursor, at the foreground window's DPI. Its id carries
+/// both the 15° step and bitmap side so a DPI change registers its own image.
 #[cfg(windows)]
-pub(crate) fn rotate_cursor(_degrees: f64) -> CursorStyle {
-    CursorStyle::Crosshair
+pub(crate) fn rotate_cursor(degrees: f64) -> CursorStyle {
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let step = ((degrees / 15.).round() as i64).rem_euclid(24) as u64;
+    let foreground = unsafe { GetForegroundWindow() };
+    let dpi = if foreground.0.is_null() {
+        96
+    } else {
+        match unsafe { GetDpiForWindow(foreground) } {
+            0 => 96,
+            dpi => dpi,
+        }
+    };
+    let side = (24 * dpi + 48) / 96;
+    gpui_windows::register_cursor((1 << 40) | (u64::from(side) << 8) | step, || {
+        let png = pm_shell::icons::rotate_cursor_png(step as f32 * 15.)?;
+        let rgba = image::load_from_memory(&png).ok()?.to_rgba8();
+        Some(image::imageops::resize(
+            &rgba,
+            side,
+            side,
+            image::imageops::FilterType::Triangle,
+        ))
+    })
+}
+
+#[cfg(all(test, windows))]
+mod rotate_cursor_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn artwork() -> Option<image::RgbaImage> {
+        let png = pm_shell::icons::rotate_cursor_png(0.)?;
+        image::load_from_memory(&png).ok().map(|image| image.to_rgba8())
+    }
+
+    #[::core::prelude::v1::test]
+    fn windows_rotate_cursor_quantizes_wraps_and_changes_with_angle() {
+        let top_right = rotate_cursor(-45.);
+        assert!(matches!(top_right, CursorStyle::Custom(_)));
+        assert_eq!(rotate_cursor(-45.), top_right);
+        assert_eq!(rotate_cursor(315.), top_right);
+        assert_ne!(rotate_cursor(45.), top_right);
+        if let CursorStyle::Custom(id) = top_right {
+            assert_eq!(id & 0xff, 21);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn windows_custom_cursor_registration_is_cached() {
+        let calls = Cell::new(0);
+        let id = (1u64 << 63) | 77;
+        let register = || {
+            gpui_windows::register_cursor(id, || {
+                calls.set(calls.get() + 1);
+                artwork()
+            })
+        };
+        assert!(matches!(register(), CursorStyle::Custom(_)));
+        assert!(matches!(register(), CursorStyle::Custom(_)));
+        assert_eq!(calls.get(), 1);
+    }
 }
 
 /// The Anchor tool grabs only near the anchor (viewer.ts startAnchorTool).
