@@ -296,6 +296,12 @@ fn curl(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Windows curl needs SystemRoot for its socket layer even when every
+    // credential-bearing variable is cleared.
+    #[cfg(windows)]
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", system_root);
+    }
     let mut child = command
         .spawn()
         .map_err(|e| format!("The upload couldn’t start: {e}"))?;

@@ -40,11 +40,16 @@ fn read_wav(path: &PathBuf) -> Vec<f32> {
         .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.)
         .collect()
 }
+#[cfg(unix)]
 fn peak_rss_mb() -> f64 {
     // SAFETY: getrusage fills a zeroed struct.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
     usage.ru_maxrss as f64 / (1024. * 1024.) // bytes on macOS
+}
+#[cfg(windows)]
+fn peak_rss_mb() -> Option<f64> {
+    None
 }
 fn main() {
     let args: Vec<String> = std::env::args().collect();

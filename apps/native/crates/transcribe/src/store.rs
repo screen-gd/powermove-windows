@@ -1244,7 +1244,12 @@ mod tests {
         model
     }
     fn wait(store: &Store, id: &str) {
-        for _ in 0..500 {
+        // Windows curl can spend several seconds starting a large local copy.
+        #[cfg(windows)]
+        let attempts = 3000;
+        #[cfg(not(windows))]
+        let attempts = 500;
+        for _ in 0..attempts {
             if store.status()["models"][0]["state"] != "downloading" {
                 return;
             }
@@ -1715,6 +1720,9 @@ mod tests {
     }
     fn hex_home(root: &Path, model: &Model, bytes: &[u8]) -> (PathBuf, PathBuf) {
         let home = root.join("home");
+        #[cfg(windows)]
+        let folder = home.join("AppData/Roaming/hex/models");
+        #[cfg(not(windows))]
         let folder = home.join("Library/Application Support/hex/models");
         std::fs::create_dir_all(&folder).unwrap();
         let theirs = folder.join(&model.files[0].name);
@@ -1723,7 +1731,10 @@ mod tests {
     }
     fn places_in(home: &Path) -> Option<Places> {
         let home = home.to_owned();
-        Places::with_env(move |name| (name == "HOME").then(|| home.clone().into()))
+        Places::with_env(move |name| {
+            (name == "HOME" || (cfg!(windows) && name == "USERPROFILE"))
+                .then(|| home.clone().into())
+        })
     }
     fn wait_found(store: &Store) -> Value {
         for _ in 0..500 {

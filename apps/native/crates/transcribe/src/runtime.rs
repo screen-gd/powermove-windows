@@ -606,4 +606,12 @@ mod tests {
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
+    /// The pinned Windows runtime loads with every checked struct size.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires PM_TRANSCRIBE_RUNTIME from fetch-transcribe-windows.ps1"]
+    fn loads_pinned_windows_runtime() {
+        let dir = std::env::var_os("PM_TRANSCRIBE_RUNTIME").expect("set PM_TRANSCRIBE_RUNTIME");
+        Runtime::load(Path::new(&dir)).unwrap();
+    }
 }

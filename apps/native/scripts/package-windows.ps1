@@ -132,6 +132,8 @@ Copy-Item "$native\bundle\little-victory-deep.wav" $stage
 Copy-Item "$windows\powermove.ico", "$windows\document.ico" $stage
 $transcribe = if ($env:PM_TRANSCRIBE_RUNTIME) { $env:PM_TRANSCRIBE_RUNTIME } else { Join-Path $cache 'transcribe' }
 if (Test-Path "$transcribe\contract.json") {
+    $contract = Get-Content -Raw "$transcribe\contract.json" | ConvertFrom-Json
+    if ($contract.version -ne '0.6.0' -or $contract.header_hash -cne 'bbf5386cbd965136') { Fail 'Expected transcribe.cpp 0.6.0 (bbf5386cbd965136); run apps/native/scripts/fetch-transcribe-windows.ps1' }
     New-Item -ItemType Directory "$stage\transcribe" | Out-Null
     Copy-Item "$transcribe\contract.json" "$stage\transcribe"
     $transcribeDlls = Get-ChildItem "$transcribe\*.dll"

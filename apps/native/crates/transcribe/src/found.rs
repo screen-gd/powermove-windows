@@ -9,8 +9,8 @@
 //!          (`$HF_HUB_CACHE`, else `$HF_HOME/hub`, else `~/.cache/huggingface/hub`):
 //!          `models--handy-computer--<id>-gguf/snapshots/<commit>/<file>`, a
 //!          symlink to `../../blobs/<sha256>`; and its mirror fallback,
-//!          `~/Library/Application Support/com.pais.handy/models/<file>`
-//!   Hex    `~/Library/Application Support/hex/models/<file>`, flat
+//!          `<application support>/com.pais.handy/models/<file>`
+//!   Hex    `<application support>/hex/models/<file>`, flat
 //!
 //! Both publish the same GGUF files our catalog pins (`handy-computer/*-gguf`
 //! at the same commits), so a file there with our name and size is offered.
@@ -38,23 +38,38 @@ pub struct Found {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Places {
     home: PathBuf,
+    support: PathBuf,
     hf_hub_cache: Option<PathBuf>,
     hf_home: Option<PathBuf>,
 }
-const HANDY_SUPPORT: &str = "Library/Application Support/com.pais.handy";
-const HEX_MODELS: &str = "Library/Application Support/hex/models";
+const HANDY_SUPPORT: &str = "com.pais.handy";
+const HEX_MODELS: &str = "hex/models";
 
 impl Places {
-    /// This user's places: `HOME`, `HF_HUB_CACHE` and `HF_HOME`.
+    /// This user's places: the home and application-support folders, plus
+    /// `HF_HUB_CACHE` and `HF_HOME`.
     pub fn from_env() -> Option<Self> {
         Self::with_env(|name| std::env::var_os(name))
     }
     /// As [`Self::from_env`] with the variables `env` gives (tests pass a
-    /// scratch HOME and never see the real one).
+    /// scratch home and never see the real one).
     pub fn with_env(env: impl Fn(&str) -> Option<OsString>) -> Option<Self> {
         let var = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        #[cfg(windows)]
+        let home = var("USERPROFILE")
+            .filter(|h| h.is_absolute())
+            .or_else(|| var("HOME").filter(|h| h.is_absolute()))?;
+        #[cfg(not(windows))]
+        let home = var("HOME").filter(|h| h.is_absolute())?;
+        #[cfg(windows)]
+        let support = var("APPDATA")
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join("AppData/Roaming"));
+        #[cfg(not(windows))]
+        let support = home.join("Library/Application Support");
         Some(Self {
-            home: var("HOME").filter(|h| h.is_absolute())?,
+            home,
+            support,
             hf_hub_cache: var("HF_HUB_CACHE"),
             hf_home: var("HF_HOME"),
         })
@@ -73,7 +88,7 @@ impl Places {
         hubs
     }
     fn handy(&self) -> bool {
-        self.home.join(HANDY_SUPPORT).is_dir()
+        self.support.join(HANDY_SUPPORT).is_dir()
     }
     /// A copy of `file` with its name and size, or `None`. `skip` holds copies
     /// that already failed verification. Unreadable places are passed over
@@ -117,12 +132,12 @@ impl Places {
         }
         candidates.push((
             "Handy",
-            self.home
+            self.support
                 .join(HANDY_SUPPORT)
                 .join("models")
                 .join(&file.name),
         ));
-        candidates.push(("Hex", self.home.join(HEX_MODELS).join(&file.name)));
+        candidates.push(("Hex", self.support.join(HEX_MODELS).join(&file.name)));
         candidates
             .into_iter()
             .find(|(_, path)| usable(path))
@@ -229,7 +244,11 @@ mod tests {
     }
     fn places(home: &Path) -> Places {
         let home = home.to_owned();
-        Places::with_env(move |name| (name == "HOME").then(|| home.clone().into())).unwrap()
+        Places::with_env(move |name| {
+            (name == "HOME" || (cfg!(windows) && name == "USERPROFILE"))
+                .then(|| home.clone().into())
+        })
+        .unwrap()
     }
     fn file(bytes: &[u8]) -> File {
         File {
@@ -246,15 +265,55 @@ mod tests {
         let snapshot = repo.join("snapshots/7e948f21b7bdbac698d3318db9d350f1096f3b6c");
         std::fs::create_dir_all(repo.join("blobs")).unwrap();
         std::fs::create_dir_all(&snapshot).unwrap();
-        std::fs::write(repo.join("blobs").join(&file.sha256), bytes).unwrap();
+        let blob = repo.join("blobs").join(&file.sha256);
+        std::fs::write(&blob, bytes).unwrap();
         let target = format!("../../blobs/{}", file.sha256);
         let link = snapshot.join(&file.name);
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target, &link).unwrap();
         #[cfg(windows)]
-        std::os::windows::fs::symlink_file(&target, &link).unwrap();
-        std::fs::create_dir_all(home.join(HANDY_SUPPORT)).unwrap();
+        match std::os::windows::fs::symlink_file(&target, &link) {
+            Ok(()) => {}
+            // CI and some Windows users lack SeCreateSymbolicLinkPrivilege;
+            // a hard link still exercises discovery of the snapshot file.
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                std::fs::hard_link(&blob, &link).unwrap();
+            }
+            Err(e) => panic!("symlink hub fixture: {e}"),
+        }
+        std::fs::create_dir_all(places(home).support.join(HANDY_SUPPORT)).unwrap();
         snapshot.join(&file.name)
+    }
+    /// Windows application data is APPDATA, separate from the profile home.
+    #[cfg(windows)]
+    #[test]
+    fn windows_support_comes_from_appdata() {
+        let bytes = [9u8; 4096];
+        let file = file(&bytes);
+        let home = scratch("windows-home");
+        let support = scratch("windows-support");
+        let folder = support.join(HANDY_SUPPORT).join("models");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mirror = folder.join(&file.name);
+        std::fs::write(&mirror, bytes).unwrap();
+        let (h, s) = (home.clone(), support.clone());
+        let places = Places::with_env(move |name| match name {
+            "USERPROFILE" => Some(h.clone().into()),
+            "APPDATA" => Some(s.clone().into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(places.home, home);
+        assert_eq!(places.support, support);
+        assert_eq!(
+            places.find(&file, &BTreeSet::new()),
+            Some(Found {
+                app: "Handy",
+                path: mirror
+            })
+        );
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(support).unwrap();
     }
     #[test]
     fn finds_handys_hub_cache_handys_folder_and_hexs_folder() {
@@ -272,7 +331,7 @@ mod tests {
             })
         );
         // Without Handy's own folder, the same cache is the hub's.
-        std::fs::remove_dir_all(home.join(HANDY_SUPPORT)).unwrap();
+        std::fs::remove_dir_all(places(&home).support.join(HANDY_SUPPORT)).unwrap();
         assert_eq!(
             places(&home).find(&file, &none).unwrap().app,
             "Hugging Face"
@@ -285,12 +344,13 @@ mod tests {
             ("Hex", HEX_MODELS.into()),
         ] {
             let home = scratch(app);
-            std::fs::create_dir_all(home.join(&folder)).unwrap();
-            std::fs::write(home.join(&folder).join(&file.name), bytes).unwrap();
+            let support = places(&home).support;
+            std::fs::create_dir_all(support.join(&folder)).unwrap();
+            std::fs::write(support.join(&folder).join(&file.name), bytes).unwrap();
             let found = places(&home).find(&file, &none).unwrap();
             assert_eq!(
                 (found.app, found.path),
-                (app, home.join(&folder).join(&file.name))
+                (app, support.join(&folder).join(&file.name))
             );
             std::fs::remove_dir_all(home).unwrap();
         }
@@ -302,16 +362,19 @@ mod tests {
         let file = file(&bytes);
         let none = BTreeSet::new();
         let home = scratch("mismatch");
-        std::fs::create_dir_all(home.join(HEX_MODELS)).unwrap();
-        std::fs::write(home.join(HEX_MODELS).join(&file.name), [9u8; 4095]).unwrap();
+        let hex = places(&home).support.join(HEX_MODELS);
+        std::fs::create_dir_all(&hex).unwrap();
+        std::fs::write(hex.join(&file.name), [9u8; 4095]).unwrap();
         assert_eq!(places(&home).find(&file, &none), None);
         // A hub snapshot whose blob is another file of the same size.
         let other = File {
             sha256: "0".repeat(64),
             ..file.clone()
         };
-        handy_hub(&home, &other, &bytes);
-        assert_eq!(places(&home).find(&file, &none), None);
+        let wrong = handy_hub(&home, &other, &bytes);
+        if wrong.is_symlink() {
+            assert_eq!(places(&home).find(&file, &none), None);
+        }
         // Nothing at all: no folders.
         assert_eq!(places(&scratch("empty")).find(&file, &none), None);
         std::fs::remove_dir_all(home).unwrap();

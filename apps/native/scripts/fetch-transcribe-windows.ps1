@@ -18,8 +18,8 @@ $ErrorActionPreference = 'Stop'
 
 function Fail([string]$message) { Write-Error "fetch-transcribe-windows: $message"; exit 1 }
 
-$spec = '@transcribe-cpp/win32-x64-cpu-vulkan@0.3.1'
-$integrity = 'sha512-h2ND0lEFvQAk3ljKQg3TNu2Hc5KxXqDLUf0X3uzjg/2JTuI7rRhGW+pg+SnvjFIHYFQcAv0mFV6+pHCgjK63oQ=='
+$spec = '@transcribe-cpp/win32-x64-cpu-vulkan@0.6.0'
+$integrity = 'sha512-G9em/adZI7z/vvYcU1253b3qe2QaXvbKC9qqJCrAtXMFAEtAY/PFRdA64jIkiMETWamQ69FDDjhf9bfb9fQ51g=='
 
 if (Test-Path $OutDir) {
     if (-not (Test-Path $OutDir -PathType Container)) { Fail "$OutDir is not a folder" }
@@ -47,7 +47,7 @@ try {
             $stream.Dispose()
             $sha.Dispose()
         }
-        if ($actual -ne $integrity) { Fail "$spec does not match its pinned digest" }
+        if ($actual -cne $integrity) { Fail "$spec does not match its pinned digest" }
 
         & tar -xzf $tgz -C $temp
         if ($LASTEXITCODE -ne 0) { Fail 'the transcribe runtime archive did not unpack' }
@@ -55,9 +55,7 @@ try {
         $contractPath = Join-Path $package 'contract.json'
         if (-not (Test-Path $contractPath -PathType Leaf)) { Fail 'the transcribe runtime has no contract.json' }
         $contract = Get-Content -Raw $contractPath | ConvertFrom-Json
-        if ($contract.version -ne '0.3.1' -or $contract.header_hash -ne '57b1af43650f195d') {
-            Fail 'the transcribe runtime contract does not match this binding'
-        }
+        if ($contract.version -ne '0.6.0' -or $contract.header_hash -cne 'bbf5386cbd965136') { Fail 'Expected transcribe.cpp 0.6.0 (bbf5386cbd965136); run apps/native/scripts/fetch-transcribe-windows.ps1' }
         if (-not (Test-Path (Join-Path $package 'transcribe.dll') -PathType Leaf)) {
             Fail 'the transcribe runtime has no transcribe.dll'
         }
