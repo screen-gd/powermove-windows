@@ -268,8 +268,8 @@ pub fn drawing(
 type SharedGizmo = Arc<Mutex<Option<Vec<(Look, Vec<Draw>)>>>>;
 
 /// The on-canvas gizmo "layer": a thread-safe draw list mirrored into the
-/// window overlay. Unlike the overlay itself this is `Send`, so the render
-/// thread can publish a drawing inside the frame's present callback.
+/// window overlay. Unlike the overlay itself this is `Send`, so the
+/// frame-install path can publish a drawing with the frame it matches.
 pub struct GizmoLayer {
     shared: SharedGizmo,
 }
@@ -333,7 +333,7 @@ struct Waiting {
 }
 /// Drawings of revisions whose picture is not on screen yet wait here; the
 /// viewer's present sync puts each on screen with the first picture of its
-/// revision (`presented`, on the render thread). The newest drawing wins:
+/// revision (`presented`, at the frame-install boundary). The newest drawing wins:
 /// older ones waiting for a later picture are dropped.
 #[derive(Clone, Default)]
 pub struct Lock(Arc<Mutex<Locked>>);
@@ -453,7 +453,7 @@ impl Lock {
         l.waiting
             .retain(|w| w.revision.is_some() || w.step.is_none_or(|s| s > step));
     }
-    /// Render thread, while presenting a picture of `revision`: the newest
+    /// Frame-install boundary for a picture of `revision`: the newest
     /// drawing of that revision or an earlier one.
     pub fn presented(&self, revision: u64) {
         self.0.lock().unwrap().show_through(Some(revision), "present");
@@ -467,7 +467,7 @@ impl Lock {
         l.show_through(finished, "retired");
     }
     /// For the viewer's present sync: holds the lock weakly, so a retired
-    /// viewer's last frame never keeps the overlay alive off the main thread.
+    /// viewer's last frame never keeps the overlay alive.
     pub fn sync(&self) -> pm_engine_service::PresentSync {
         let lock: Weak<Mutex<Locked>> = Arc::downgrade(&self.0);
         Arc::new(move |stamp| {

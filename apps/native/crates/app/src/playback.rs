@@ -1176,6 +1176,37 @@ impl FrameOutline {
     }
 }
 
+/// The shell's copy of one shared GPU frame: same handles and fence value,
+/// with its device-pixel size in GPUI's shape.
+#[cfg(windows)]
+fn capture_gpu_frame(shared: &pm_engine_service::SharedPresented) -> gpui::WindowsSharedFrame {
+    gpui::WindowsSharedFrame {
+        texture: shared.texture,
+        fence: shared.fence,
+        value: shared.value,
+        generation: shared.generation,
+        size: gpui::size(
+            gpui::DevicePixels(shared.width as i32),
+            gpui::DevicePixels(shared.height as i32),
+        ),
+    }
+}
+
+/// The shell's GPUI image of one CPU frame: premultiplied sRGB8, with the
+/// engine's RGBA bytes swapped into GPUI's BGRA order.
+#[cfg(windows)]
+fn capture_cpu_frame(
+    frame: &pm_engine_service::PresentedFrame,
+) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    let mut bgra = frame.rgba.clone();
+    for p in bgra.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    image::RgbaImage::from_raw(frame.width, frame.height, bgra).map(|raw| {
+        std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(raw)]))
+    })
+}
+
 /// One viewer status tick: pumps the engine, keeps the presented frame for
 /// the shell view (shared GPU handles when `presented_gpu` is reported —
 /// the engine then skips its CPU readback — the `RenderImage` otherwise),
@@ -1194,53 +1225,40 @@ fn tick(v: &mut Controller, cx: &mut Context<Controller>, feed: &mut FeedLoop) -
         }
         return false;
     };
-    let (status, _) = viewer.tick_and_status(None);
+    let Some(mut sample) = viewer.try_playback_tick(None) else {
+        return feed.armed;
+    };
+    let host = v.host.clone();
+    let shown = sample.present_synced(|frame| {
+        if let Some(shared) = frame.presented_gpu.as_deref() {
+            let host = host.borrow();
+            host.presented_gpu.replace(Some(capture_gpu_frame(shared)));
+            // A GPU frame replaces the CPU fallback, just as CPU replaces GPU.
+            host.presented_frame.replace(None);
+            return true;
+        }
+        if let Some(image) = frame
+            .presented
+            .as_deref()
+            .and_then(|frame| capture_cpu_frame(frame))
+        {
+            let host = host.borrow();
+            host.presented_frame.replace(Some(image));
+            // A CPU frame reporting means the shared ring is off again:
+            // the stale GPU frame must not keep painting over it.
+            host.presented_gpu.replace(None);
+            return true;
+        }
+        false
+    });
+    v.tell_presented(shown);
+    v.settle_gizmos(shown);
+    v.watch_still(shown, cx);
+    let status = sample.status;
     let playing = status
         .clock
         .as_ref()
         .is_some_and(|c| c.rate != pm_protocol::common::PlaybackRate::STOPPED);
-    if let Some(shared) = status
-        .frame
-        .as_ref()
-        .and_then(|f| f.presented_gpu.clone())
-    {
-        v.host
-            .borrow()
-            .presented_gpu
-            .replace(Some(gpui::WindowsSharedFrame {
-                texture: shared.texture,
-                fence: shared.fence,
-                value: shared.value,
-                generation: shared.generation,
-                size: gpui::size(
-                    gpui::DevicePixels(shared.width as i32),
-                    gpui::DevicePixels(shared.height as i32),
-                ),
-            }));
-    } else if let Some(frame) = status
-        .frame
-        .as_ref()
-        .and_then(|f| f.presented.clone())
-    {
-        // The engine's presented CPU frame (the GPU path's fallback):
-        // premultiplied sRGB8 RGBA, tightly packed, top-down. GPUI
-        // RenderImage wants BGRA.
-        let mut bgra = frame.rgba.clone();
-        for p in bgra.chunks_exact_mut(4) {
-            p.swap(0, 2);
-        }
-        if let Some(raw) = image::RgbaImage::from_raw(frame.width, frame.height, bgra) {
-            let host = v.host.borrow();
-            host.presented_frame.replace(Some(std::sync::Arc::new(
-                gpui::RenderImage::new(vec![image::Frame::new(raw)]),
-            )));
-            // A CPU frame reporting means the shared ring is off again:
-            // the stale GPU frame must not keep painting over it.
-            host.presented_gpu.replace(None);
-        }
-    }
-    v.tell_presented(status.frame.as_ref());
-    v.watch_still(status.frame.as_ref(), cx);
     // The overlays: playhead (with trail and graph marks) and skimmer live
     // in the window's shared overlay state the shell view paints, as the
     // CALayers of the macOS feed do. Playing, the head shows the time at
@@ -1433,7 +1451,7 @@ fn timecode_overlay(
 
 #[cfg(all(test, windows))]
 mod timecode_overlay_tests {
-    use super::{Slot, timecode_label, timecode_overlay};
+    use super::{Slot, capture_cpu_frame, capture_gpu_frame, timecode_label, timecode_overlay};
     use pm_time::Rate;
 
     /// The label is the macOS layer's: non-drop at whole rates, drop-frame
@@ -1463,6 +1481,50 @@ mod timecode_overlay_tests {
         assert_eq!(tc.text_size, t.typography.timecode);
         assert_eq!(tc.weight, t.typography.medium_weight);
         assert_eq!(tc.ink, t.colors.text);
+    }
+
+    /// The capture handoff preserves GPU handles and converts the CPU fallback
+    /// from the engine's RGBA into GPUI's BGRA.
+    #[test]
+    fn windows_capture_converts_gpu_and_cpu_frames() {
+        let shared = pm_engine_service::SharedPresented {
+            texture: 11,
+            fence: 12,
+            value: 13,
+            generation: 14,
+            width: 320,
+            height: 180,
+            adapter_luid: 15,
+        };
+        let gpu = capture_gpu_frame(&shared);
+        assert_eq!(gpu.texture, 11);
+        assert_eq!(gpu.fence, 12);
+        assert_eq!(gpu.value, 13);
+        assert_eq!(gpu.generation, 14);
+        assert_eq!(
+            gpu.size,
+            gpui::size(gpui::DevicePixels(320), gpui::DevicePixels(180))
+        );
+
+        let cpu = pm_engine_service::PresentedFrame {
+            width: 1,
+            height: 1,
+            rgba: vec![1, 2, 3, 4],
+        };
+        let image = capture_cpu_frame(&cpu).unwrap();
+        assert_eq!(image.as_bytes(0).unwrap(), &[3, 2, 1, 4]);
+        assert_eq!(
+            image.size(0),
+            gpui::size(gpui::DevicePixels(1), gpui::DevicePixels(1))
+        );
+        assert!(
+            capture_cpu_frame(&pm_engine_service::PresentedFrame {
+                width: 2,
+                height: 1,
+                rgba: vec![1, 2, 3, 4],
+            })
+            .is_none()
+        );
     }
 }
 

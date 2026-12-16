@@ -4152,10 +4152,11 @@ impl Submission {
     pub fn submit_notifying(&self, due: Option<f64>, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
         self.submit_synced(due, wake, false);
     }
-    /// Commits the frame. With `synced`, its drawable is not presented by
-    /// the commit: the caller then calls [`Self::present_synced`]. The two
-    /// are separate so that the viewer can commit under its state lock and
-    /// wait for the GPU outside it.
+    /// Commits the frame. On macOS with `synced`, its drawable is not
+    /// presented by the commit: the caller then calls `Self::present_synced`.
+    /// The two are separate so that the viewer can commit under its state lock
+    /// and wait for the GPU outside it. Windows presentation is accepted in
+    /// the app's frame-install path instead.
     pub fn submit_synced(
         &self,
         due: Option<f64>,
@@ -4193,11 +4194,6 @@ impl Submission {
             // change opened here would hold the one above until it ends.
             objc2_quartz_core::CATransaction::flush();
         });
-    }
-    /// Direct3D submits the drawable with its frame, without a Core Animation transaction.
-    #[cfg(windows)]
-    pub fn present_synced(&self, sync: impl FnOnce()) {
-        sync();
     }
     #[cfg(target_os = "macos")]
     fn submit_inner(
@@ -4402,9 +4398,9 @@ impl Submission {
                     let mut t = trace.lock().unwrap();
                     t.completed = now();
                     t.gpu_ok = true;
-                    // Completion is the Windows present signal: the CPU frame
-                    // is ready for the app to paint (phase 1; real display
-                    // timing comes with swapchain presentation).
+                    // Completion means the CPU frame is ready for the app's
+                    // frame-install path; the app accepts it and invokes the
+                    // matching presentation sync in the same GPUI update.
                     t.display = Some(t.completed);
                     t.display_callback = now();
                 }
