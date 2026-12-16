@@ -362,10 +362,17 @@ pub fn classify_prose_link(href: &str) -> Option<ProseLink> {
     if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains(['\r', '\n']) {
         return None;
     }
+    #[cfg(windows)]
+    if crate::platform::resolve_local_link_path(trimmed, Some(std::path::Path::new(r"C:\")))
+        .is_some()
+    {
+        return Some(ProseLink::LocalFile(trimmed.to_owned()));
+    }
     if let Ok(parsed) = url::Url::parse(trimmed) {
         return match parsed.scheme() {
             "https" | "http" => parsed.host_str().map(|_| ProseLink::Web(parsed.to_string())),
             "mailto" => (!parsed.path().is_empty()).then(|| ProseLink::Web(parsed.to_string())),
+            #[cfg(not(windows))]
             "file" => parsed
                 .to_file_path()
                 .ok()
@@ -373,6 +380,7 @@ pub fn classify_prose_link(href: &str) -> Option<ProseLink> {
             _ => None,
         };
     }
+    #[cfg(not(windows))]
     if (trimmed.starts_with('/') && !trimmed.starts_with("//")) || trimmed.starts_with("~/") {
         return Some(ProseLink::LocalFile(trimmed.to_owned()));
     }
@@ -397,16 +405,47 @@ fn prose_links_classify_web_mail_and_local_paths_safely() {
         classify_prose_link("mailto:help@example.com"),
         Some(ProseLink::Web("mailto:help@example.com".into()))
     );
-    assert_eq!(
-        classify_prose_link("file:///Users/test/export.mp4"),
-        Some(ProseLink::LocalFile("file:///Users/test/export.mp4".into()))
-    );
-    assert_eq!(
-        classify_prose_link("/Users/test/Application Support/clip.mp4"),
-        Some(ProseLink::LocalFile(
-            "/Users/test/Application Support/clip.mp4".into()
-        ))
-    );
+    #[cfg(not(windows))]
+    {
+        assert_eq!(
+            classify_prose_link("file:///Users/test/export.mp4"),
+            Some(ProseLink::LocalFile("file:///Users/test/export.mp4".into()))
+        );
+        assert_eq!(
+            classify_prose_link("/Users/test/Application Support/clip.mp4"),
+            Some(ProseLink::LocalFile(
+                "/Users/test/Application Support/clip.mp4".into()
+            ))
+        );
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            classify_prose_link("file:///C:/Users/test/export.mp4"),
+            Some(ProseLink::LocalFile(
+                "file:///C:/Users/test/export.mp4".into()
+            ))
+        );
+        assert_eq!(
+            classify_prose_link(r"C:\Users\test\Application Support\clip.mp4"),
+            Some(ProseLink::LocalFile(
+                r"C:\Users\test\Application Support\clip.mp4".into()
+            ))
+        );
+        assert_eq!(
+            classify_prose_link(r"C:\Users\test\notes.md:42"),
+            Some(ProseLink::LocalFile(r"C:\Users\test\notes.md:42".into()))
+        );
+        for bad in [
+            r"C:relative.txt",
+            r"\\server\share\file.txt",
+            r"\\?\C:\file.txt",
+            r"C:\file.txt:stream",
+            r"C:\CON.txt",
+        ] {
+            assert!(!safe_prose_link(bad), "expected {bad} to be rejected");
+        }
+    }
     assert_eq!(
         classify_prose_link("~/Powermove/notes.md:42"),
         Some(ProseLink::LocalFile("~/Powermove/notes.md:42".into()))

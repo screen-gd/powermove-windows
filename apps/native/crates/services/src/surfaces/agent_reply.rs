@@ -37,6 +37,94 @@ pub fn media_type(path: &Path) -> Option<(MediaKind, &'static str)> {
 pub fn local_media(raw: &str, home: &Path) -> Option<PathBuf> {
     local_path(raw, home).filter(|path| media_type(path).is_some())
 }
+#[cfg(windows)]
+fn local_path(raw: &str, home: &Path) -> Option<PathBuf> {
+    windows_local_path(raw, Some(home))
+}
+
+/// True when `path` is an ordinary absolute disk path Windows can open.
+#[cfg(windows)]
+pub fn valid_windows_path(path: &Path) -> bool {
+    use std::path::Prefix;
+    path.is_absolute()
+        && matches!(
+            path.components().next(),
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_))
+        )
+        && path.components().all(|c| match c {
+            Component::ParentDir => false,
+            Component::Normal(s) => s.to_str().is_some_and(|part| {
+                if part.ends_with([' ', '.'])
+                    || part
+                        .chars()
+                        .any(|c| c.is_control() || "<>:\"|?*".contains(c))
+                {
+                    return false;
+                }
+                let stem = part
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end()
+                    .to_ascii_uppercase();
+                if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+                    return false;
+                }
+                !(stem.len() == 4
+                    && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                    && stem.as_bytes()[3].is_ascii_digit()
+                    && stem.as_bytes()[3] != b'0')
+            }),
+            _ => true,
+        })
+}
+
+/// Parses one local disk path, `~/` path, or local `file://` URL on Windows.
+#[cfg(windows)]
+pub fn windows_local_path(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let value = raw.trim();
+    let value = if value
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+    {
+        let (host, rest) = value[7..].split_once('/')?;
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        if !Path::new(rest).is_absolute() {
+            return None;
+        }
+        rest.split('#').next()?
+    } else {
+        value
+    };
+    let decoded = percent_decode_str(value).decode_utf8().ok()?;
+    let path = if let Some(relative) = decoded
+        .strip_prefix("~/")
+        .filter(|_| value.starts_with("~/"))
+    {
+        if Path::new(relative).has_root()
+            || matches!(
+                Path::new(relative).components().next(),
+                Some(Component::Prefix(_))
+            )
+        {
+            return None;
+        }
+        home?.join(relative)
+    } else {
+        if !Path::new(value).is_absolute() {
+            return None;
+        }
+        PathBuf::from(decoded.as_ref())
+    };
+    valid_windows_path(&path).then(|| path.components().collect())
+}
+
+#[cfg(not(windows))]
 fn local_path(raw: &str, home: &Path) -> Option<PathBuf> {
     let value = raw.trim();
     if value.contains('\0') {
@@ -110,9 +198,20 @@ fn media_at(target: &str, alt: &str, image: bool, home: &Path) -> Option<ReplyMe
     };
     if let Some(local) = local_media(target, home) {
         let path = local.to_string_lossy().into_owned();
+        #[cfg(windows)]
+        let media_name = if alt.is_empty() {
+            local
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone())
+        } else {
+            alt.to_owned()
+        };
+        #[cfg(not(windows))]
+        let media_name = name(&path);
         return Some(ReplyMedia {
             kind: media_type(&local)?.0,
-            name: name(&path),
+            name: media_name,
             path,
             remote: false,
         });
@@ -153,9 +252,19 @@ pub fn reply_targets(text: &str, home: &Path) -> (Vec<ReplyMedia>, Vec<PathBuf>)
         LazyLock::new(|| Regex::new(r#"(?i)^<img\s[^<>]*?src=["']([^"']+)["'][^<>]*>"#).unwrap());
     static ALT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"(?i)alt=["']([^"']*)["']"#).unwrap());
+    #[cfg(windows)]
+    static BARE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)^(?:~/|[A-Za-z]:[\\/]|file://(?:localhost)?/[a-z]:/)[^\s<>()\[\]`'"]*\.(?:png|jpe?g|gif|webp|avif|svg|bmp|mp4|m4v|mov|webm|mp3|m4a|wav|aac|ogg|flac)"#).unwrap()
+    });
+    #[cfg(not(windows))]
     static BARE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)^(?:~/|/)[^\s<>()\[\]`'"]*\.(?:png|jpe?g|gif|webp|avif|svg|bmp|mp4|m4v|mov|webm|mp3|m4a|wav|aac|ogg|flac)"#).unwrap()
     });
+    #[cfg(windows)]
+    static DIRECTORY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)^((?:~/|[A-Za-z]:[\\/]|file://(?:localhost)?/[a-z]:/)[^\s<>()\[\]\x60'"]+[\\/])(?:[,.!?;:]?(?:\s|$)|[)\]"'])"#).unwrap()
+    });
+    #[cfg(not(windows))]
     static DIRECTORY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"^((?:~/|/)[^\s<>()\[\]\x60'"]+/)(?:[,.!?;:]?(?:\s|$)|[)\]"'])"#).unwrap()
     });
@@ -358,6 +467,7 @@ impl RemoteMedia {
 mod tests {
     use super::*;
 
+    #[cfg(not(windows))]
     #[test]
     fn reply_media_finds_what_main_rendered_in_reading_order_once() {
         let home = Path::new("/Users/p");
@@ -399,6 +509,139 @@ mod tests {
             ]
         );
     }
+    #[cfg(windows)]
+    #[test]
+    fn windows_reply_media_finds_local_media_in_reading_order_once() {
+        let home = Path::new(r"C:\Users\p");
+        let text = r#"Before ![before](C:\Clips\before.png) and `~/out/render.mov`.
+            See C:\Clips\clip.mp3, [the take](file:///C:/Clips/take%201.wav) and C:\Clips\take%201.wav and
+            ![remote](https://example.com/a.webp?x=1) and
+            <img src="C:\Clips\i.gif" alt="Logo">. Again C:\Clips\before.png.
+            ```
+            C:\Clips\in-code.png
+            ```
+            Not media: [web](https://example.com/b.png), C:\Clips\notes.txt, ..\x.png"#;
+        let found: Vec<_> = reply_media(text, home)
+            .into_iter()
+            .map(|m| (m.kind_name(), m.path, m.name, m.remote))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    "image",
+                    r"C:\Clips\before.png".into(),
+                    "before".into(),
+                    false
+                ),
+                (
+                    "video",
+                    r"C:\Users\p\out\render.mov".into(),
+                    "render.mov".into(),
+                    false
+                ),
+                (
+                    "audio",
+                    r"C:\Clips\clip.mp3".into(),
+                    "clip.mp3".into(),
+                    false
+                ),
+                (
+                    "audio",
+                    r"C:\Clips\take 1.wav".into(),
+                    "take 1.wav".into(),
+                    false
+                ),
+                (
+                    "image",
+                    "https://example.com/a.webp?x=1".into(),
+                    "remote".into(),
+                    true
+                ),
+                (
+                    "image",
+                    r"C:\Clips\i.gif".into(),
+                    "Logo".into(),
+                    false
+                ),
+            ]
+        );
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_reply_media_decodes_exports_once_before_naming_and_deduplicating() {
+        let home = Path::new(r"C:\Users\p");
+        let text = r#"[First](~/My%20Exports/01%20-%20A%2BB.mp4)
+            [Same](file:///C:/Users/p/My%20Exports/01%20-%20A%2BB.mp4)
+            C:\Clips\02%20-%20Caf%C3%A9%20%232.mp4
+            `C:\Clips\03%20-%20literal%2520.mp4`
+            ![](https://example.com/clip%201.mp4?token=a%2Bb)"#;
+        let found = reply_media(text, home);
+        assert_eq!(found.len(), 4);
+        assert_eq!(found[0].path, r"C:\Users\p\My Exports\01 - A+B.mp4");
+        assert_eq!(found[0].name, "01 - A+B.mp4");
+        assert_eq!(found[1].name, "02 - Café #2.mp4");
+        assert_eq!(found[2].path, r"C:\Clips\03 - literal%20.mp4");
+        assert_eq!(
+            found[3].path,
+            "https://example.com/clip%201.mp4?token=a%2Bb"
+        );
+        assert!(found[3].remote);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_paths_decode_once_and_reject_unsafe_forms() {
+        let home = Path::new(r"C:\Users\p");
+        let clips = Path::new(r"C:\Clips");
+        assert_eq!(
+            windows_local_path("file:///C:/Clips/take%201.wav", Some(home)),
+            Some(clips.join("take 1.wav"))
+        );
+        assert_eq!(
+            windows_local_path("file://localhost/C:/Clips/take%201.wav", Some(home)),
+            Some(clips.join("take 1.wav"))
+        );
+        assert_eq!(
+            windows_local_path(r"C:\Clips\take%201.wav", Some(home)),
+            Some(clips.join("take 1.wav"))
+        );
+        assert_eq!(
+            windows_local_path("~/Nested/Caf%C3%A9.mp4", Some(home)),
+            Some(home.join("Nested").join("Café.mp4"))
+        );
+        assert_eq!(
+            windows_local_path(r"C:\Clips\literal%2520.mp4", Some(home)),
+            Some(clips.join("literal%20.mp4"))
+        );
+        assert_eq!(
+            windows_local_path(r"C:\Clips\ünïcode.mp4", Some(home)),
+            Some(clips.join("ünïcode.mp4"))
+        );
+        for raw in [
+            "file://other.example/C:/clip.mp4",
+            "file:///C:/clip.mp4?x=1",
+            "file:///~/clip.mp4",
+            r"C:Clips\clip.mp4",
+            r"\\server\share\clip.mp4",
+            r"\\?\C:\Clips\clip.mp4",
+            r"C:\Clips\clip.mp4:stream",
+            r"C:\Clips\CON.mp4",
+            r"C:\Clips\COM1.mp4",
+            r"C:\Clips\LPT9.mp4",
+            r"C:\Clips\trailing.\clip.mp4",
+            "~/../clip.mp4",
+            "~/%2E%2E/clip.mp4",
+            r"C:\Clips\..\clip.mp4",
+            r"C:\Clips\%2E%2E\clip.mp4",
+            r"C:\Clips\clip%00.mp4",
+            "file:///C:/Clips/clip%00.mp4",
+            "~/%2Fclip.mp4",
+            "/Clips/clip.mp4",
+        ] {
+            assert_eq!(windows_local_path(raw, Some(home)), None, "{raw}");
+        }
+    }
+    #[cfg(not(windows))]
     #[test]
     fn reply_media_decodes_local_exports_once_before_naming_and_deduplicating() {
         let home = Path::new("/Users/p");
@@ -485,6 +728,9 @@ mod tests {
     }
     #[test]
     fn folders_are_explicit_and_never_inferred_from_a_file_name() {
+        #[cfg(windows)]
+        let home = Path::new(r"C:\Users\test");
+        #[cfg(not(windows))]
         let home = Path::new("/Users/test");
         let (files, folders) = reply_targets(
             "In ~/Clips/, [Final](~/Final%20cuts/) and `~/Final cuts`\n\

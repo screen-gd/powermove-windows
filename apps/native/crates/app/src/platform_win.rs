@@ -851,6 +851,84 @@ pub fn ext_save_dialog(
     rx
 }
 
+const MEDIA_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico", "svg", "tif", "tiff",
+    "heic", "heif", "exr", "dpx", "tga", "psd", "wav", "mp3", "m4a", "aac", "ogg",
+    "oga", "opus", "weba", "flac", "aif", "aiff", "aifc", "caf", "mp4", "mov", "m4v",
+    "webm", "mkv", "avi", "wmv", "asf", "flv", "mpg", "mpeg", "m2v", "mts", "m2ts",
+    "ts", "3gp", "3g2", "mxf", "ogv", "dv", "vob",
+];
+const DOCUMENT_EXTENSIONS: &[&str] = &["txt", "md", "pdf", "csv", "json", "log"];
+
+fn has_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    metadata.file_attributes()
+        & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
+        != 0
+}
+
+/// Whether `metadata` is a symlink or junction rather than another kind of
+/// reparse point (OneDrive's cloud-backed files use those too).
+fn is_symlink_or_junction(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+    if !has_reparse_point(metadata) {
+        return false;
+    }
+    let file_type = metadata.file_type();
+    file_type.is_symlink() || file_type.is_symlink_dir() || file_type.is_symlink_file()
+}
+
+fn path_has_symlink_or_junction(path: &std::path::Path) -> bool {
+    let mut ancestors: Vec<_> = path.ancestors().collect();
+    ancestors.reverse();
+    ancestors.into_iter().any(|part| {
+        part.symlink_metadata()
+            .map(|metadata| is_symlink_or_junction(&metadata))
+            .unwrap_or(false)
+    })
+}
+
+/// Converts a canonical `\\?\C:\…` path to the disk form trusted shell APIs use.
+fn trusted_shell_path(path: &std::path::Path) -> Option<PathBuf> {
+    use pm_services::surfaces::agent_reply::valid_windows_path;
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    let prefix = components.next()?;
+    let drive = match prefix {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::Disk(_) => {
+                return valid_windows_path(path).then(|| path.components().collect());
+            }
+            Prefix::VerbatimDisk(drive) => drive,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return None;
+    }
+    let mut out = PathBuf::from(format!("{}:\\", char::from(drive)));
+    for component in components {
+        match component {
+            Component::Normal(part) => out.push(part),
+            _ => return None,
+        }
+    }
+    valid_windows_path(&out).then_some(out)
+}
+
+/// Canonicalizes an ordinary local disk path, rejecting links and remote targets.
+fn canonical_local_path(path: &std::path::Path) -> Result<PathBuf, &'static str> {
+    const MOVED: &str = "That file or folder couldn’t be found. It may have moved.";
+    if !pm_services::surfaces::agent_reply::valid_windows_path(path)
+        || path_has_symlink_or_junction(path)
+    {
+        return Err(MOVED);
+    }
+    let resolved = std::fs::canonicalize(path).map_err(|_| MOVED)?;
+    trusted_shell_path(&resolved).ok_or(MOVED)
+}
+
 /// A file an agent's reply names, made safe to show: every link resolved,
 /// a regular file whose extension is an image, video or sound Powermove
 /// imports, never a program or script. Windows has no execute bit; the
@@ -858,14 +936,7 @@ pub fn ext_save_dialog(
 pub fn media_document(path: &std::path::Path) -> Result<PathBuf, &'static str> {
     const MOVED: &str = "That file couldn’t be found. It may have moved.";
     const REFUSED: &str = "That file isn’t an image, video or sound, so it wasn’t opened.";
-    const MEDIA: &[&str] = &[
-        "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico", "svg", "tif", "tiff",
-        "heic", "heif", "exr", "dpx", "tga", "psd", "wav", "mp3", "m4a", "aac", "ogg",
-        "oga", "opus", "weba", "flac", "aif", "aiff", "aifc", "caf", "mp4", "mov", "m4v",
-        "webm", "mkv", "avi", "wmv", "asf", "flv", "mpg", "mpeg", "m2v", "mts", "m2ts",
-        "ts", "3gp", "3g2", "mxf", "ogv", "dv", "vob",
-    ];
-    let resolved = std::fs::canonicalize(path).map_err(|_| MOVED)?;
+    let resolved = canonical_local_path(path).map_err(|_| MOVED)?;
     let metadata = std::fs::symlink_metadata(&resolved).map_err(|_| MOVED)?;
     let extension = resolved
         .extension()
@@ -873,7 +944,7 @@ pub fn media_document(path: &std::path::Path) -> Result<PathBuf, &'static str> {
         .map(|e| e.to_ascii_lowercase());
     if !metadata.is_file()
         || is_bundle_or_executable(&resolved, &metadata)
-        || !extension.is_some_and(|e| MEDIA.contains(&e.as_str()))
+        || !extension.is_some_and(|e| MEDIA_EXTENSIONS.contains(&e.as_str()))
     {
         return Err(REFUSED);
     }
@@ -887,38 +958,84 @@ pub fn reply_document(
     parent: Option<&std::path::Path>,
 ) -> Result<PathBuf, &'static str> {
     const MOVED: &str = "That file or folder couldn’t be found. It may have moved.";
+    let decode_url = |p: &std::path::Path| -> Result<PathBuf, &'static str> {
+        if let Some(raw) = p
+            .to_str()
+            .filter(|s| s.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("file://")))
+        {
+            pm_services::surfaces::agent_reply::windows_local_path(raw, None).ok_or(MOVED)
+        } else {
+            Ok(p.to_owned())
+        }
+    };
+    let path = decode_url(path)?;
+    let parent = match parent {
+        Some(parent) => Some(decode_url(parent)?),
+        None => None,
+    };
     let directory = |p: &std::path::Path| {
-        if !p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        let dir = canonical_local_path(p)?;
+        if !dir.is_dir() {
             return Err(MOVED);
         }
-        p.canonicalize().map_err(|_| MOVED)
+        Ok(dir)
     };
     if folder {
-        return directory(path);
+        return directory(&path);
     }
-    let file = media_document(path)?;
-    if let Some(parent) = parent
+    let file = media_document(&path)?;
+    if let Some(parent) = parent.as_deref()
         && (file.parent() != Some(directory(parent)?.as_path())
-            || !path.symlink_metadata().is_ok_and(|m| m.is_file()))
+            || !path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && !is_symlink_or_junction(&m)))
     {
         return Err(MOVED);
     }
     Ok(file)
 }
-/// Open `path` in its default app (`NSWorkspace`).
+/// Open `path` in its default app.
 pub fn open_document(path: &std::path::Path) -> bool {
-    std::process::Command::new("cmd")
-        .arg("/c")
-        .arg("start")
-        .arg("")
-        .arg(path.as_os_str())
-        .spawn()
-        .is_ok()
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWDEFAULT;
+    use windows::core::HSTRING;
+    let Some(path) = trusted_shell_path(path) else {
+        return false;
+    };
+    unsafe {
+        ShellExecuteW(
+            None,
+            windows::core::w!("open"),
+            &HSTRING::from(path.as_os_str()),
+            None,
+            None,
+            SW_SHOWDEFAULT,
+        )
+    }
+    .0 as isize
+        > 32
 }
+
+/// The exact Explorer command-line argument that selects `path`.
+pub(crate) fn explorer_select_arg(path: &std::path::Path) -> Option<String> {
+    let path = path.to_str()?;
+    if path.contains('"') || path.chars().any(char::is_control) {
+        return None;
+    }
+    Some(format!("/select,\"{path}\""))
+}
+
 /// Reveal `path` in Explorer.
 pub fn reveal(path: &std::path::Path) {
-    let _ = std::process::Command::new("explorer")
-        .arg(format!("/select,{}", path.display()))
+    use std::os::windows::process::CommandExt;
+    let Some(path) = trusted_shell_path(path) else {
+        return;
+    };
+    let Some(select) = explorer_select_arg(&path) else {
+        return;
+    };
+    let _ = std::process::Command::new("explorer.exe")
+        .raw_arg(select)
         .spawn();
 }
 /// Strips a trailing `:line` or `:line:col` suffix from a path string.
@@ -938,40 +1055,12 @@ fn strip_line_col_suffix(raw: &str) -> Option<&str> {
 /// Resolves a `file://` URL, absolute path, drive path, or `~/…` path (with
 /// optional `#L10-L20` fragment or `:line[:col]` suffix) to a filesystem path.
 pub(crate) fn resolve_local_link_path(raw: &str, home: Option<&std::path::Path>) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
+    if raw.chars().any(char::is_control) {
         return None;
     }
-    let candidate = if let Ok(parsed) = url::Url::parse(trimmed) {
-        if parsed.scheme() != "file" {
-            return None;
-        }
-        parsed.to_file_path().ok()?
-    } else {
-        let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
-        if let Some(rest) = without_fragment.strip_prefix("~/") {
-            home?.join(rest)
-        } else {
-            let path = std::path::Path::new(without_fragment);
-            if path.is_absolute() || without_fragment.starts_with("\\") {
-                path.to_path_buf()
-            } else {
-                return None;
-            }
-        }
-    };
-    if candidate.exists() {
-        return Some(candidate);
-    }
-    if let Some(as_str) = candidate.to_str()
-        && let Some(stripped) = strip_line_col_suffix(as_str)
-    {
-        let trimmed_path = PathBuf::from(stripped);
-        if trimmed_path.exists() {
-            return Some(trimmed_path);
-        }
-    }
-    Some(candidate)
+    let without_fragment = raw.trim().split('#').next()?;
+    let stripped = strip_line_col_suffix(without_fragment).unwrap_or(without_fragment);
+    pm_services::surfaces::agent_reply::windows_local_path(stripped, home)
 }
 
 /// True when `path` is an executable file, script, installer or shortcut
@@ -1016,15 +1105,20 @@ pub fn open_local_link(raw: &str) -> Result<(), &'static str> {
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from);
     let candidate = resolve_local_link_path(raw, home.as_deref()).ok_or(MOVED)?;
-    let resolved = std::fs::canonicalize(&candidate).map_err(|_| MOVED)?;
+    let resolved = canonical_local_path(&candidate).map_err(|_| MOVED)?;
     let metadata = std::fs::symlink_metadata(&resolved).map_err(|_| MOVED)?;
-    if is_bundle_or_executable(&resolved, &metadata) {
-        reveal(&resolved);
+    let extension = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    let openable = metadata.is_dir()
+        || extension.is_some_and(|e| {
+            MEDIA_EXTENSIONS.contains(&e.as_str()) || DOCUMENT_EXTENSIONS.contains(&e.as_str())
+        });
+    if !is_bundle_or_executable(&resolved, &metadata) && openable && open_document(&resolved) {
         return Ok(());
     }
-    if !open_document(&resolved) {
-        reveal(&resolved);
-    }
+    reveal(&resolved);
     Ok(())
 }
 
@@ -1214,4 +1308,95 @@ pub fn civil(ms: i64) -> (i64, u32, u32, u32, u32) {
         (secs / 3600) as u32,
         ((secs % 3600) / 60) as u32,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_local_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join("Do anything.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let wav = root.join("take 1.wav");
+        std::fs::write(&wav, "wav").unwrap();
+
+        assert_eq!(
+            resolve_local_link_path(&wav.to_string_lossy(), Some(root)),
+            Some(wav.clone())
+        );
+        let file_url = url::Url::from_file_path(&wav).unwrap().to_string();
+        assert_eq!(
+            resolve_local_link_path(&file_url, Some(root)),
+            Some(wav.clone())
+        );
+        assert_eq!(
+            resolve_local_link_path(&format!("{}:42:3", file.display()), Some(root)),
+            Some(file.clone())
+        );
+        assert_eq!(
+            resolve_local_link_path(&format!("{}#L10-L20", file.display()), Some(root)),
+            Some(file.clone())
+        );
+        assert_eq!(
+            resolve_local_link_path(&format!("{file_url}#L5"), Some(root)),
+            Some(wav.clone())
+        );
+
+        let hash = root.join("take#1.txt");
+        std::fs::write(&hash, "hash").unwrap();
+        let encoded_hash = hash.to_string_lossy().replace('#', "%23");
+        assert_eq!(
+            resolve_local_link_path(&encoded_hash, Some(root)),
+            Some(hash.clone())
+        );
+
+        assert_eq!(
+            reply_document(&wav, false, Some(root)),
+            Ok(wav.clone())
+        );
+        assert_eq!(
+            reply_document(std::path::Path::new(file_url.as_str()), false, Some(root)),
+            Ok(wav.clone())
+        );
+        let other = tempfile::tempdir().unwrap();
+        assert!(reply_document(&wav, false, Some(other.path())).is_err());
+        assert!(reply_document(root, true, None).is_ok());
+
+        for raw in [
+            "https://example.com/file.txt",
+            "file://other.example/C:/file.txt",
+            r"\\server\share\file.txt",
+            r"\ rooted.txt",
+            r"C:relative.txt",
+            r"C:\missing\..\file.txt",
+            r"C:\missing\file.txt:stream",
+            "file:///C:/file%00.txt",
+        ] {
+            assert_eq!(resolve_local_link_path(raw, Some(root)), None, "{raw}");
+        }
+        assert_eq!(resolve_local_link_path("", Some(root)), None);
+        assert_eq!(resolve_local_link_path("C:/file\n.txt", Some(root)), None);
+
+        assert_eq!(
+            trusted_shell_path(std::path::Path::new(r"\\?\C:\Users\file.txt")),
+            Some(PathBuf::from(r"C:\Users\file.txt"))
+        );
+        assert_eq!(
+            trusted_shell_path(std::path::Path::new(r"\\?\UNC\server\share\file.txt")),
+            None
+        );
+
+        let spaced = std::path::Path::new(r"C:\path with spaces\a file.txt");
+        assert_eq!(
+            explorer_select_arg(spaced).as_deref(),
+            Some(r#"/select,"C:\path with spaces\a file.txt""#)
+        );
+        assert_eq!(
+            explorer_select_arg(std::path::Path::new("C:\\bad\"quote.txt")),
+            None
+        );
+    }
 }
