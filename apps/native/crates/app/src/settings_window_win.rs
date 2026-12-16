@@ -40,9 +40,10 @@ pub(crate) mod form {
             message: &str,
             retry: bool,
             _tokens: &Tokens,
-            _cx: &mut Context<Controller>,
+            cx: &mut Context<Controller>,
         ) {
             self.memory_status = Some((message.to_owned(), retry));
+            cx.notify();
         }
         /// What `show_memory_status` left (text, and a Retry is offered).
         pub(crate) fn memory_status(&self) -> Option<&(String, bool)> {
@@ -58,9 +59,13 @@ pub(crate) mod form {
             &mut self,
             publication: Publication,
             _tokens: &Tokens,
-            _cx: &mut Context<Controller>,
+            cx: &mut Context<Controller>,
         ) {
             self.publication = Some(publication);
+            // The window mounts this publication from the owner's render;
+            // without the owner's notification a first publication could
+            // leave the Loading placeholder up forever.
+            cx.notify();
         }
         /// The publication the window draws (a copy for `SurfaceView::new`).
         pub(crate) fn publication(&self) -> Option<&Publication> {
@@ -186,10 +191,12 @@ fn latest_searches(events: Vec<Event>) -> Vec<Event> {
 /// Wires the Settings window `view` belongs to: the GPUI chrome's events go
 /// to `owner` (`settings_intent`), and its form is the owner's.
 pub(crate) fn install(
-    _view: pm_shell::settings_window::NativeView,
+    view: pm_shell::settings_window::NativeView,
     owner: Entity<Controller>,
     cx: &mut App,
 ) -> Option<Rc<SettingsChrome>> {
+    let host = owner.update(cx, |v, _| v.host.clone());
+    pm_shell::settings_window::bind_owner(&view, &host);
     let (tx, rx) = async_channel::unbounded();
     let chrome = Rc::new(SettingsChrome::new(tx));
     let weak = owner.downgrade();
@@ -309,7 +316,12 @@ impl Controller {
     /// Ctrl+W): this editor no longer hosts it, and a restart of its panels
     /// does not show it again (PM-397).
     pub(crate) fn settings_closed(&mut self, _cx: &mut Context<Self>) {
+        pm_shell::settings_window::unbind_owner(&self.host);
         self.builtins.windows.remove("settings");
+        // The surface belonged to the closed window: a later open mounts a
+        // fresh one rather than retargeting a stale entity.
+        self.builtins.views.remove("settings");
+        self.reset_shortcut_recording();
         self.cache_closed_settings_form();
         self.builtins.settings_chrome = None;
         self.builtins.settings_me = None;
@@ -391,7 +403,7 @@ impl Controller {
     }
     /// The sidebar, search field and back/forward as the page now is
     /// (`settings.sidebar` from the panel).
-    pub(crate) fn settings_sidebar(&mut self, input: &Value, _cx: &mut Context<Self>) {
+    pub(crate) fn settings_sidebar(&mut self, input: &Value, cx: &mut Context<Self>) {
         let Some(chrome) = self.builtins.settings_chrome.clone() else {
             return;
         };
@@ -420,6 +432,9 @@ impl Controller {
             self.builtins.settings_history.visit(active);
             pm_shell::settings_window::remember_section(active);
         }
+        // The chrome lives in the Settings window's parent view, so the
+        // owner notifies it through the window's observer.
+        cx.notify();
     }
     /// What the panel is asked to do for `event` (and the runtime to ask).
     pub(crate) fn settings_intent(
@@ -464,4 +479,52 @@ pub(crate) fn show_page(page: &'static str, cx: &mut App) {
             })
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A burst of sidebar typing or clicking is coalesced to its newest
+    /// search/select without dropping a different kind of act between them.
+    #[test]
+    fn settings_chrome_bursts_keep_only_the_latest_search_or_select() {
+        let events = latest_searches(vec![
+            Event::Search("s".into()),
+            Event::Search("sh".into()),
+            Event::Select("shortcuts".into()),
+            Event::Search("sho".into()),
+            Event::Select("agents".into()),
+        ]);
+        assert_eq!(
+            events,
+            vec![
+                Event::Search("sh".into()),
+                Event::Select("shortcuts".into()),
+                Event::Search("sho".into()),
+                Event::Select("agents".into()),
+            ]
+        );
+    }
+
+    /// A reveal request is consumed once, so repainting Settings does not
+    /// scroll the same section back into view forever.
+    #[test]
+    fn settings_form_reveal_is_consumed_once() {
+        let mut form = form::Form::new();
+        form.reveal("shortcuts");
+        assert_eq!(form.take_reveal().as_deref(), Some("shortcuts"));
+        assert_eq!(form.take_reveal(), None);
+    }
+
+    /// Settings' form metrics come from its own scale, including the grouped
+    /// card radius the Windows compiler uses for its nested rows.
+    #[test]
+    fn settings_base_tokens_carry_the_form_scale() {
+        let editor = Tokens::new(Default::default(), Default::default());
+        let tokens = base_tokens(&editor);
+        assert_eq!(tokens.metrics.form_row, tokens.settings.row);
+        assert_eq!(tokens.metrics.group_radius, tokens.settings.group_radius);
+        assert_eq!(tokens.metrics.section_gap, tokens.settings.section_gap);
+    }
 }

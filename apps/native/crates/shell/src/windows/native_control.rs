@@ -160,13 +160,60 @@ fn option_label(option: &Value) -> String {
 fn option_value(option: &Value) -> Value {
     option.get("v").cloned().unwrap_or_else(|| option.clone())
 }
+/// Whether a menu option or segment is unavailable.
+fn option_disabled(option: &Value) -> bool {
+    option.get("disabled") == Some(&Value::Bool(true))
+        || option.get("enabled") == Some(&Value::Bool(false))
+}
+/// The value a menu pick writes, refusing missing and disabled rows.
+fn picked_value(options: &[Value], index: usize) -> Option<Value> {
+    let option = options.get(index)?;
+    (!option_disabled(option)).then(|| option_value(option))
+}
+/// A pop-up's menu rows: every option keeps its flattened index, disabled
+/// rows are present but dimmed, and metadata or the live value carries the check.
+fn menu_entries(options: &[Value], value: &Value) -> Vec<crate::host_model::MenuEntry> {
+    options
+        .iter()
+        .enumerate()
+        .map(|(index, option)| {
+            let mut entry = crate::host_model::MenuEntry::item(
+                option_label(option),
+                format!("pick:{index}"),
+            );
+            entry.enabled = !option_disabled(option);
+            entry.checked =
+                option.get("checked") == Some(&Value::Bool(true)) || option_value(option) == *value;
+            entry
+        })
+        .collect()
+}
+
+/// The rectangle a pop-up menu hangs from: the control once painted, with
+/// the press point only as the first-click fallback.
+fn menu_anchor(bounds: Bounds<Pixels>, fallback: gpui::Point<Pixels>) -> [f32; 4] {
+    let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    if width > 0. && height > 0. {
+        [
+            f32::from(bounds.origin.x),
+            f32::from(bounds.origin.y),
+            width,
+            height,
+        ]
+    } else {
+        [fallback.x.into(), fallback.y.into(), 0., 0.]
+    }
+}
 
 /// A GPUI control with the AppKit control host's contract: `update` carries
 /// the live value/options, interactions emit a `Value`.
 pub struct NativeControl {
     kind: Kind,
     id: SharedString,
+    /// The control's accessible name; a push button's visible title can be
+    /// shorter (`push_title`), as Settings' chevrons and shortcut keys are.
     label: SharedString,
+    push_title: SharedString,
     value: Value,
     options: Vec<Value>,
     disabled: bool,
@@ -176,8 +223,15 @@ pub struct NativeControl {
     destructive: bool,
     pull: bool,
     quiet: bool,
+    /// A borderless glyph-only button (Settings' detail chevron), not the
+    /// wide labelled push-button recipe.
+    compact_icon: bool,
+    /// A borderless row title leads from the row's text edge (Settings'
+    /// extension name) instead of hugging the trailing control edge.
+    leading_title: bool,
     tint: Option<u32>,
     symbol: Option<SharedString>,
+    trailing_symbol: Option<SharedString>,
     width: f32,
     height: f32,
     stretch: bool,
@@ -195,6 +249,9 @@ pub struct NativeControl {
     placeholder: RefCell<Option<String>>,
     /// The slider's painted track bounds, for pointer → value.
     track: Rc<Cell<Bounds<Pixels>>>,
+    /// A pop-up button's painted bounds: its menu hangs from the control,
+    /// not from wherever inside it the press landed.
+    anchor: Rc<Cell<Bounds<Pixels>>>,
     /// A developer-level control style resolved by the v4 surface.
     control_style: Option<pm_design::ResolvedControlStyle>,
     /// The look's slider track-fill knob (`controls.slider.native.fill`).
@@ -237,6 +294,7 @@ impl NativeControl {
             kind: spec.kind,
             id: SharedString::from(spec.identifier.to_owned()),
             label: SharedString::from(spec.label.to_owned()),
+            push_title: SharedString::from(spec.label.to_owned()),
             value: spec.value.clone(),
             options: spec.options,
             disabled: spec.disabled,
@@ -245,8 +303,11 @@ impl NativeControl {
             destructive: spec.destructive,
             pull: spec.pull,
             quiet: spec.quiet,
+            compact_icon: false,
+            leading_title: false,
             tint: spec.tint,
             symbol: spec.symbol.map(SharedString::from),
+            trailing_symbol: None,
             width: 0.,
             height: match spec.kind {
                 Kind::Slider | Kind::Switch => 16.,
@@ -262,6 +323,7 @@ impl NativeControl {
             host_value: RefCell::new(None),
             placeholder: RefCell::new(None),
             track: Rc::new(Cell::new(Bounds::default())),
+            anchor: Rc::new(Cell::new(Bounds::default())),
             control_style: None,
             look_slider_fill: None,
         }
@@ -377,9 +439,25 @@ impl NativeControl {
     pub fn key(&self, _key: &str) -> bool {
         false
     }
-    /// A push button's live title.
-    pub fn retitle(&mut self, title: &str, _cx: &mut Context<Self>) {
-        self.label = SharedString::from(title.to_owned());
+    /// A push button's live visible title; its accessible label stays the
+    /// one the control was created with.
+    pub fn retitle(&mut self, title: &str, cx: &mut Context<Self>) {
+        self.push_title = SharedString::from(title.to_owned());
+        cx.notify();
+    }
+    /// Symbols Settings' native rows draw in a push button (`None` clears).
+    pub fn symbols(&mut self, leading: Option<&str>, trailing: Option<&str>) {
+        self.symbol = leading.map(SharedString::from);
+        self.trailing_symbol = trailing.map(SharedString::from);
+    }
+    /// Whether a glyph-only push button is a borderless square icon action.
+    pub fn compact_icon(&mut self, compact: bool) {
+        self.compact_icon = compact;
+    }
+    /// Whether this push button is a borderless title leading its row.
+    pub fn leading_title(&mut self, leading: bool) {
+        self.leading_title = leading;
+        self.quiet = leading;
     }
     pub fn popup_width(&mut self, _width: Option<f32>, _minimum: Option<f32>) {}
     pub fn menu_open(&mut self, _open: bool) {}
@@ -425,17 +503,22 @@ impl NativeControl {
         cx: &mut Context<Self>,
     ) {
         self.value = value.clone();
-        if !options.is_empty() {
-            self.options = options.to_vec();
-        }
+        // Empty is a real list too: a panel may clear a pop-up or segmented
+        // control, and stale rows must not keep answering for it.
+        self.options = options.to_vec();
         self.disabled = disabled;
         cx.notify();
     }
 
     /// Open this pop-up's menu at `position`, emitting the picked option's
-    /// value (None leaves it).
+    /// value (None leaves it). Editor controls use their host's render-pass
+    /// queue; Settings owns no host registration, so its controls open the
+    /// same card directly in the Settings window against the bound editor host.
     fn open_menu(&self, position: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(host) = super::host::for_window(window) else {
+        let editor_host = super::host::for_window(window);
+        let settings_owner = crate::settings_window::owner(window);
+        let settings = settings_owner.is_some();
+        let Some(host) = editor_host.or(settings_owner) else {
             return;
         };
         let options = self.options.clone();
@@ -443,8 +526,7 @@ impl NativeControl {
         let pick: super::popup::Pick =
             Rc::new(RefCell::new(Some(Box::new(
                 move |index: Option<usize>, cx: &mut App| {
-                    let Some(i) = index else { return };
-                    let Some(value) = options.get(i).map(option_value) else {
+                    let Some(value) = index.and_then(|i| picked_value(&options, i)) else {
                         return;
                     };
                     let _ = weak.update(cx, |control, cx| {
@@ -454,19 +536,17 @@ impl NativeControl {
                     });
                 },
             ))));
-        let items = self
-            .options
-            .iter()
-            .map(|o| crate::host_model::MenuEntry::item(option_label(o), "pick"))
-            .collect();
-        host.borrow_mut()
-            .popup_requests
-            .borrow_mut()
-            .push(super::popup::Request::MenuPick {
-                items,
-                at: [position.x.into(), position.y.into(), 0., 0.],
-                pick,
-            });
+        let items = menu_entries(&self.options, &self.value);
+        let request = super::popup::Request::MenuPick {
+            items,
+            at: menu_anchor(self.anchor.get(), position),
+            pick,
+        };
+        if settings {
+            super::popup::open(&host, request, window, cx);
+        } else {
+            super::popup::request(&host, request);
+        }
     }
 
     /// The segmented control's capsule: one segment per option, `value` the
@@ -486,6 +566,7 @@ impl NativeControl {
             .bg(kit::ink(c.text, t.translucency.hover));
         for (i, option) in self.options.iter().enumerate() {
             let on = i == selected;
+            let option_disabled = option_disabled(option);
             row = row.child(
                 div()
                     .id(SharedString::from(format!("nc-seg-{}-{i}", self.id)))
@@ -494,16 +575,17 @@ impl NativeControl {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(m.control_radius - 2.))
+                    .rounded(px(t.radius.nested(m.control_radius, 2.)))
                     .text_role(t, Text::Label)
                     .text_color(rgb(if on { c.text } else { c.secondary }))
+                    .when(option_disabled, |d| d.opacity(0.4))
                     .when(on, |d| {
                         d.bg(rgb(c.raised))
                             .shadow(crate::kit::shadows(t, pm_design::Elevation::Raised))
                     })
                     .child(option_label(option))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.disabled {
+                        if this.disabled || option_disabled {
                             return;
                         }
                         this.value = json!(i as i64);
@@ -634,54 +716,84 @@ impl Render for NativeControl {
                     .into_any_element()
             }
             Kind::Push | Kind::PopupTrigger => {
-                let kind = if self.default {
-                    KitButton::Primary
-                } else if self.destructive {
-                    KitButton::Destructive
-                } else if self.quiet || self.pull {
-                    KitButton::Quiet
+                let button = if self.compact_icon && self.push_title.is_empty() {
+                    kit.icon_button(
+                        SharedString::from(format!("nc-push-{id}")),
+                        self.symbol.as_deref().unwrap_or("chevron.right"),
+                        self.label.clone(),
+                        false,
+                    )
                 } else {
-                    KitButton::Neutral
-                };
-                let label = self
-                    .display_title
-                    .clone()
-                    .unwrap_or_else(|| self.label.to_string());
-                let trail = self.pull.then_some("chevron.down");
-                kit.button(
-                    SharedString::from(format!("nc-push-{id}")),
-                    label,
-                    kind,
-                    self.symbol.as_deref(),
-                    trail,
-                )
-                .when(disabled, |d| kit.disabled(d))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if !this.disabled {
-                        cx.emit(Value::Null);
-                    }
-                }))
-                .into_any_element()
-            }
-            Kind::Popup => kit
-                .button(
-                    SharedString::from(format!("nc-popup-{id}")),
-                    self.popup_title(),
-                    if self.quiet {
+                    let kind = if self.default {
+                        KitButton::Primary
+                    } else if self.destructive {
+                        KitButton::Destructive
+                    } else if self.quiet || self.pull {
                         KitButton::Quiet
                     } else {
                         KitButton::Neutral
-                    },
-                    None,
-                    Some("chevron.up.chevron.down"),
-                )
-                .when(disabled, |d| kit.disabled(d))
-                .on_click(cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
-                    if !this.disabled {
-                        this.open_menu(e.position(), window, cx);
-                    }
-                }))
-                .into_any_element(),
+                    };
+                    let label = self
+                        .display_title
+                        .clone()
+                        .unwrap_or_else(|| self.push_title.to_string());
+                    let trail = self
+                        .trailing_symbol
+                        .as_deref()
+                        .or(self.pull.then_some("chevron.down"));
+                    kit.button(
+                        SharedString::from(format!("nc-push-{id}")),
+                        label,
+                        kind,
+                        self.symbol.as_deref(),
+                        trail,
+                    )
+                    // The recipe names a button by its visible words; Settings'
+                    // glyph-only and short buttons keep their full accessible name.
+                    .aria_label(self.label.clone())
+                };
+                button
+                    .when(disabled, |d| kit.disabled(d))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.disabled {
+                            cx.emit(Value::Null);
+                        }
+                    }))
+                    .into_any_element()
+            }
+            Kind::Popup => {
+                let anchor = self.anchor.clone();
+                div()
+                    .relative()
+                    .child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            move |painted, _, _, _| anchor.set(painted),
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .child(
+                        kit.button(
+                            SharedString::from(format!("nc-popup-{id}")),
+                            self.popup_title(),
+                            if self.quiet {
+                                KitButton::Quiet
+                            } else {
+                                KitButton::Neutral
+                            },
+                            None,
+                            Some("chevron.up.chevron.down"),
+                        )
+                        .when(disabled, |d| kit.disabled(d))
+                        .on_click(cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
+                            if !this.disabled {
+                                this.open_menu(e.position(), window, cx);
+                            }
+                        })),
+                    )
+                    .into_any_element()
+            }
             Kind::Segmented => self
                 .segmented(cx)
                 .when(disabled, |d| kit.disabled(d))
@@ -739,6 +851,8 @@ impl Render for NativeControl {
             div().w_full().max_w(px(self.width))
         } else if self.width > 0. {
             div().w(px(self.width))
+        } else if self.leading_title {
+            div().w_full().flex().items_center().justify_start()
         } else {
             // A form row's control hugs its trailing edge, as the AppKit
             // control does at the row's right.
@@ -761,8 +875,8 @@ impl Render for NativeControl {
 /// Rows a pop-up's menu lists when it opens.
 pub type RowSource = Rc<dyn Fn() -> Vec<Value>>;
 
-/// A pop-up's menu while it is open: the rows it shows and its chosen value.
-/// On Windows nothing is tracked; `act` never fires.
+/// A pop-up's menu while it is open. Windows opens the GPUI card directly
+/// from the control, so no persistent AppKit row object is tracked here.
 pub struct PopupRows;
 
 impl PopupRows {
@@ -828,5 +942,40 @@ mod tests {
         let png = png(&[[0x11, 0x22, 0x33, 255]], 1);
         assert!(snapshot_image_on_ground(handle(&png), 0x112233).is_none());
         assert!(snapshot_image_on_ground(std::ptr::null_mut(), 0x112233).is_none());
+    }
+
+    /// Pop-up rows keep their flattened indices, expose disabled rows without
+    /// making them pickable, and check explicit state or the live value.
+    #[test]
+    fn settings_popup_menu_rows_carry_state_and_refuse_disabled_picks() {
+        let options = vec![
+            json!({"v":"sdr","label":"SDR"}),
+            json!({"v":"pq","label":"HDR PQ","disabled":true}),
+            json!({"v":"hlg","label":"HDR HLG","checked":true}),
+        ];
+        let entries = menu_entries(&options, &json!("sdr"));
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].command, "pick:0");
+        assert!(entries[0].enabled && entries[0].checked);
+        assert_eq!(entries[1].command, "pick:1");
+        assert!(!entries[1].enabled && !entries[1].checked);
+        assert!(entries[2].checked);
+        assert_eq!(picked_value(&options, 0), Some(json!("sdr")));
+        assert_eq!(picked_value(&options, 1), None);
+        assert_eq!(picked_value(&options, 3), None);
+        assert!(menu_entries(&[], &Value::Null).is_empty());
+    }
+
+    /// A painted pop-up anchors its menu to the control rectangle; only an
+    /// unpainted first click falls back to the press point.
+    #[test]
+    fn popup_menu_anchor_prefers_the_control_rectangle() {
+        let fallback = gpui::point(px(7.), px(9.));
+        let painted = Bounds::new(
+            gpui::point(px(12.), px(20.)),
+            gpui::size(px(140.), px(24.)),
+        );
+        assert_eq!(menu_anchor(painted, fallback), [12., 20., 140., 24.]);
+        assert_eq!(menu_anchor(Bounds::default(), fallback), [7., 9., 0., 0.]);
     }
 }

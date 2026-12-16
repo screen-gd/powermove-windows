@@ -216,6 +216,15 @@ pub enum Kit {
         range: [f64; 2],
     },
 }
+/// Settings › Account's usage drawings, compiled from the row's metadata so
+/// the renderer never reads JSON.
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingsVisual {
+    Meter { used: u64, included: u64 },
+    Chart { days: Arc<Vec<(SharedString, u64)>>, slots: usize },
+}
+
 #[derive(Clone, Debug)]
 pub struct NodeView {
     /// A hosted control in a row's value column: field high, on the row's
@@ -268,6 +277,9 @@ pub struct NodeView {
     /// `<canvas ops>`: what an extension draws in it (`v4_draw`).
     pub draw: Option<std::sync::Arc<[crate::v4_draw::Op]>>,
     pub kit: Kit,
+    /// Settings › Account's credit meter or daily-use chart.
+    #[cfg(windows)]
+    pub settings_visual: Option<SettingsVisual>,
     pub virtual_window: Option<pm_builtins::virtualization::Window>,
     /// What a dragged item is, for its drop targets (`metadata.item` as
     /// text: an Effects row's effect id).
@@ -868,6 +880,49 @@ fn resolve_v4_control_style(
     }
 }
 
+/// Settings › Account's metadata-only usage nodes as typed drawing facts.
+#[cfg(windows)]
+fn settings_visual(meta: Option<&Value>, panel_name: &str) -> Option<SettingsVisual> {
+    if panel_name != "settings" {
+        return None;
+    }
+    let meta = meta?;
+    let number = |key: &str| meta.get(key).and_then(Value::as_u64).unwrap_or(0);
+    match meta.get("settingsLayout").and_then(Value::as_str)? {
+        "meter" => Some(SettingsVisual::Meter {
+            used: number("used"),
+            included: number("included"),
+        }),
+        "chart" => {
+            let days: Vec<(SharedString, u64)> = meta
+                .get("days")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|day| {
+                    let pair = day.as_array()?;
+                    Some((
+                        SharedString::from(pair.first()?.as_str()?.to_owned()),
+                        pair.get(1)?.as_u64()?,
+                    ))
+                })
+                .collect();
+            if days.is_empty() {
+                return None;
+            }
+            let slots = usize::try_from(number("slots")).ok()?.max(days.len());
+            if slots > 366 {
+                return None;
+            }
+            Some(SettingsVisual::Chart {
+                slots,
+                days: Arc::new(days),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn compile(
     surface: &Surface,
     panel_name: &str,
@@ -1139,6 +1194,75 @@ fn compile(
             sheet = sheet
                 .border_t(px(1.))
                 .border_color(rgb(t.colors.separator));
+        }
+    }
+    // Windows Settings lays its native controls into these compiled slots.
+    // Rows and groups keep their measured height, text-like buttons and
+    // filter fields take the row's spare width, and compact value controls
+    // keep the AppKit form's minimums instead of being squeezed away.
+    #[cfg(windows)]
+    if panel_name.eq_ignore_ascii_case("settings") {
+        match settings_layout {
+            Some("group") => sheet = sheet.flex_none(),
+            Some("row") | Some("disclosureRow") => sheet = sheet.flex_none(),
+            Some("nameButton") => sheet = sheet.flex_1().min_w(px(0.)).overflow_hidden(),
+            Some("filterField") => {
+                sheet = sheet
+                    .flex_1()
+                    .min_w(px(t.settings.filter_width))
+                    .overflow_hidden()
+            }
+            Some("shortcutButton") | Some("shortcutRecorder") => {
+                sheet = sheet.flex_none().min_w(px(t.settings.value_least))
+            }
+            Some("detailChevron") => {
+                sheet = sheet
+                    .flex_none()
+                    .w(px(t.metrics.control))
+                    .h(px(t.metrics.control))
+            }
+            Some("mutedHeading")
+                if node.props.get("role").and_then(Value::as_str) != Some("heading") =>
+            {
+                sheet = sheet.font_weight(FontWeight(400.))
+            }
+            _ => {}
+        }
+        // Settings' ordinary controls keep the width their content asks for:
+        // a narrow row must wrap or truncate its copy, never clip the control.
+        if settings_layout != Some("nameButton")
+            && settings_layout != Some("filterField")
+            && matches!(
+                component,
+                Some(
+                    Component::PushButton
+                        | Component::PopUpButton
+                        | Component::Switch
+                        | Component::SegmentedControl
+                        | Component::Slider
+                )
+            )
+        {
+            sheet = sheet.flex_none();
+        }
+        // AppKit's Settings form gives its plain text and number fields fixed
+        // widths (`settings_window/form.rs`); the GPUI control has no intrinsic
+        // width of its own, so name them here.
+        if node
+            .props
+            .get("metadata")
+            .and_then(|m| m.get("form"))
+            == Some(&Value::Bool(true))
+        {
+            sheet = match component {
+                Some(Component::NumberField) => sheet.flex_none().w(px(98.)),
+                Some(Component::TextField) => sheet.flex_none().w(px(190.)),
+                Some(Component::SecureField) => sheet.flex_none().w(px(t.settings.secure_width)),
+                _ => sheet,
+            };
+        }
+        if component == Some(Component::ProgressRow) {
+            sheet = sheet.flex_none().w(px(t.settings.progress_width));
         }
     }
     let mut compiled = apply(sheet, &style, table);
@@ -1726,6 +1850,8 @@ fn compile(
             .then(|| crate::v4_draw::parse(node.props.get("ops"), &|v| table.color(v)))
             .flatten(),
         kit: kit(node, component, panel, table),
+        #[cfg(windows)]
+        settings_visual: settings_visual(meta, panel_name),
         virtual_window,
         is_plain_text: node.r#type == "text" && node.props.is_empty() && node.children.is_empty(),
         symbol_leads,
@@ -2414,5 +2540,156 @@ mod tests {
         assert_eq!(compiled.sheet.opacity, Some(0.5));
         assert!(compiled.sheet.text.font_features.is_some());
         assert!(compiled.scroll_y);
+    }
+
+    /// The Windows Settings compiler reads the panel's real metadata into
+    /// widths, flexing and Account drawing facts before render.
+    #[cfg(windows)]
+    mod windows_settings {
+        use super::*;
+        use pm_surface::{Commit, Op, Surface};
+        use serde_json::json;
+
+        fn compile_settings(props: Value) -> NodeView {
+            let mut surface = Surface::default();
+            surface
+                .apply(Commit {
+                    base_revision: 0,
+                    ops: vec![
+                        Op::Create { id: 1, r#type: "div".into() },
+                        Op::InsertBefore { parent: 0, id: 1, before: None },
+                        Op::SetProps {
+                            id: 1,
+                            patch: props.as_object().unwrap().clone(),
+                        },
+                    ],
+                })
+                .unwrap();
+            let surface = Arc::new(surface);
+            let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
+            let layout = pm_surface::kit::Layout::default();
+            let panel = Panel::prepare(surface.clone(), &tokens, &layout, None, false);
+            compile(
+                surface.as_ref(),
+                "settings",
+                surface.node(1).unwrap(),
+                &panel,
+                &TokenTable::new(tokens),
+                None,
+            )
+        }
+
+        fn pixels(length: Option<Length>) -> Option<f32> {
+            match length? {
+                Length::Definite(DefiniteLength::Absolute(AbsoluteLength::Pixels(p))) => {
+                    Some(p.into())
+                }
+                _ => None,
+            }
+        }
+
+        #[::core::prelude::v1::test]
+        fn form_controls_keep_their_appkit_widths_and_do_not_clip() {
+            let text = compile_settings(json!({
+                "data-pm-component": "text-field",
+                "metadata": {"form": true}
+            }));
+            assert_eq!(pixels(text.style.size.width), Some(190.));
+            assert_eq!(text.style.flex_grow, Some(0.));
+            assert_eq!(text.style.flex_shrink, Some(0.));
+
+            let number = compile_settings(json!({
+                "data-pm-component": "number-field",
+                "metadata": {"form": true}
+            }));
+            assert_eq!(pixels(number.style.size.width), Some(98.));
+
+            let shortcut = compile_settings(json!({
+                "data-pm-component": "push-button",
+                "metadata": {"settingsLayout": "shortcutRecorder"}
+            }));
+            assert_eq!(shortcut.style.flex_grow, Some(0.));
+            assert_eq!(shortcut.style.flex_shrink, Some(0.));
+
+            let popup = compile_settings(json!({
+                "data-pm-component": "pop-up-button"
+            }));
+            assert_eq!(popup.style.flex_grow, Some(0.));
+            assert_eq!(popup.style.flex_shrink, Some(0.));
+        }
+
+        #[::core::prelude::v1::test]
+        fn filter_name_and_detail_controls_share_the_row_as_the_form_does() {
+            let filter = compile_settings(json!({
+                "data-pm-component": "text-field",
+                "metadata": {"settingsLayout": "filterField"}
+            }));
+            assert_eq!(filter.style.flex_grow, Some(1.));
+            assert_eq!(
+                pixels(filter.style.min_size.width),
+                Some(Tokens::new(pm_design::Scheme::Dark, Default::default()).settings.filter_width)
+            );
+
+            let name = compile_settings(json!({
+                "data-pm-component": "push-button",
+                "metadata": {"settingsLayout": "nameButton"}
+            }));
+            assert_eq!(name.style.flex_grow, Some(1.));
+            assert_eq!(pixels(name.style.min_size.width), Some(0.));
+
+            let detail = compile_settings(json!({
+                "data-pm-component": "push-button",
+                "metadata": {"settingsLayout": "detailChevron"}
+            }));
+            let control = Tokens::new(pm_design::Scheme::Dark, Default::default()).metrics.control;
+            assert_eq!(pixels(detail.style.size.width), Some(control));
+            assert_eq!(pixels(detail.style.size.height), Some(control));
+            assert_eq!(detail.style.flex_grow, Some(0.));
+        }
+
+        #[::core::prelude::v1::test]
+        fn usage_metadata_compiles_to_meter_and_chart_facts() {
+            let meter = compile_settings(json!({
+                "metadata": {"settingsLayout": "meter", "used": 42, "included": 100}
+            }));
+            assert_eq!(
+                meter.settings_visual,
+                Some(SettingsVisual::Meter { used: 42, included: 100 })
+            );
+
+            let chart = compile_settings(json!({
+                "metadata": {
+                    "settingsLayout": "chart",
+                    "days": [["Mon", 2], ["Tue", 5]],
+                    "slots": 7
+                }
+            }));
+            let Some(SettingsVisual::Chart { days, slots }) = chart.settings_visual else {
+                panic!("chart metadata compiles to chart facts");
+            };
+            assert_eq!(slots, 7);
+            assert_eq!(days.len(), 2);
+            assert_eq!(days[0].0, SharedString::from("Mon"));
+            assert_eq!(days[0].1, 2);
+        }
+
+        #[::core::prelude::v1::test]
+        fn muted_speech_rows_are_regular_and_card_headings_stay_weighted() {
+            let muted = compile_settings(json!({
+                "metadata": {"settingsLayout": "mutedHeading"}
+            }));
+            assert_eq!(muted.style.text.font_weight, Some(FontWeight(400.)));
+
+            let heading = compile_settings(json!({
+                "role": "heading",
+                "metadata": {"settingsLayout": "mutedHeading"}
+            }));
+            assert_eq!(
+                heading.style.text.font_weight,
+                Some(FontWeight(
+                    Tokens::new(pm_design::Scheme::Dark, Default::default()).settings.heading_weight
+                ))
+            );
+        }
     }
 }

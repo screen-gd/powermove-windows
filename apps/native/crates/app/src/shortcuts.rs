@@ -547,6 +547,19 @@ impl crate::session::Controller {
         page["stamp"] = json!(stamp);
         self.shortcuts_page = page;
     }
+    /// Stop listening for a shortcut because the Settings window owning the
+    /// prompt closed, and publish the page without its recording state.
+    #[cfg(windows)]
+    pub(crate) fn reset_shortcut_recording(&mut self) {
+        let recording = self.shortcut_recording.take();
+        let asked = self.shortcut_asked.take();
+        self.host.borrow_mut().record_next_key(false);
+        if recording.is_none() && asked.is_none() {
+            return;
+        }
+        let map = stored(&self.kernel.state());
+        self.rebuild_shortcuts_page(&map);
+    }
     fn store_keymap(&mut self, map: Keymap, cx: &mut gpui::Context<Self>) {
         let Ok(value) = pm_model::json::parse(&keymap::to_value(&map).to_string()) else {
             return;

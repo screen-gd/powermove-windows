@@ -245,14 +245,13 @@ pub fn showing() -> bool {
 /// to `path` — pop-ups are separate windows, so the main capture misses
 /// them. Debug-capture only.
 pub fn capture_open(path: &std::path::Path, cx: &mut App) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use raw_window_handle::RawWindowHandle;
     OPEN.with(|list| {
         for (i, open) in list.borrow().iter().enumerate() {
             let hwnd = open
                 .window
                 .update(cx, |_, window, _| {
-                    window
-                        .window_handle()
+                    raw_window_handle::HasWindowHandle::window_handle(window)
                         .ok()
                         .and_then(|h| match h.as_raw() {
                             RawWindowHandle::Win32(h) => {
@@ -1860,12 +1859,14 @@ fn anchored(
     }
 }
 
-/// Sizing, opening and registering a card window for a request.
-fn open(
+/// Sizing, opening and registering a card window for a request. Generic over
+/// the calling view so Settings controls can open a card directly from their
+/// own window while editor controls keep the editor's queued drain.
+pub(crate) fn open<V: 'static>(
     host: &Rc<RefCell<Host>>,
     request: Request,
     owner: &Window,
-    cx: &mut Context<crate::view::Editor>,
+    cx: &mut Context<V>,
 ) {
     let viewport = owner.viewport_size();
     let viewport = (f32::from(viewport.width), f32::from(viewport.height));
@@ -2192,7 +2193,7 @@ impl Render for Guest {
 /// Opens a `Request::View` card: centred over the owner without an anchor,
 /// covering the owner's display when `fullscreen` (the screen sampler).
 #[allow(clippy::too_many_arguments)]
-fn open_guest(
+fn open_guest<V: 'static>(
     host: &Rc<RefCell<Host>>,
     owner: &Window,
     anchor: Option<[f32; 4]>,
@@ -2201,7 +2202,7 @@ fn open_guest(
     close_on_deactivate: bool,
     make: Rc<dyn Fn(&mut Window, &mut App, GuestSlot) -> AnyView>,
     on_close: Option<Rc<dyn Fn(&mut App)>>,
-    cx: &mut Context<crate::view::Editor>,
+    cx: &mut Context<V>,
 ) {
     let _ = host;
     let viewport = owner.viewport_size();

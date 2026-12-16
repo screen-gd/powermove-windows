@@ -4,6 +4,8 @@
 #[cfg(windows)]
 use crate::gpui_macos_win as gpui_macos;
 use crate::v4_compile::{Kit, NodeView, Prepared, TokenTable};
+#[cfg(windows)]
+use crate::v4_compile::SettingsVisual;
 use gpui::{prelude::*, *};
 use pm_builtins::{Builtins, Publication};
 use pm_design::look::{Host, Slot};
@@ -2006,6 +2008,9 @@ impl SurfaceView {
         // the header's size; elsewhere the system's regular size.
         let header_switch = matches!(kind, crate::v4_control::Kind::Segmented)
             && (self.in_header(id) || crate::v4_compile::variant(node) == Some("glass"));
+        #[cfg(windows)]
+        let settings_push = self.publication.panel.eq_ignore_ascii_case("settings")
+            && matches!(kind, crate::v4_control::Kind::Push);
         let value = match &segmented {
             Some((_, selected, _)) => json!(selected),
             None => node.props.get("value").cloned().unwrap_or(Value::Null),
@@ -2038,10 +2043,21 @@ impl SurfaceView {
                     v.popup_width(popup_width, popup_minimum);
                 }
             });
-            if matches!(kind, crate::v4_control::Kind::Push)
-                && let Some(label) = node.props.get("label").and_then(Value::as_str)
-            {
-                control.update(cx, |v, cx| v.retitle(label, cx));
+            if matches!(kind, crate::v4_control::Kind::Push) {
+                #[cfg(windows)]
+                if settings_push {
+                    configure_settings_push(&control, &self.publication.surface, node, cx);
+                }
+                #[cfg(not(windows))]
+                if let Some(label) = node.props.get("label").and_then(Value::as_str) {
+                    control.update(cx, |v, cx| v.retitle(label, cx));
+                }
+                #[cfg(windows)]
+                if !settings_push
+                    && let Some(label) = node.props.get("label").and_then(Value::as_str)
+                {
+                    control.update(cx, |v, cx| v.retitle(label, cx));
+                }
             }
             let options = match &segmented {
                 Some((options, _, _)) => options.clone(),
@@ -2152,6 +2168,10 @@ impl SurfaceView {
             }
             control
         });
+        #[cfg(windows)]
+        if settings_push {
+            configure_settings_push(&control, &self.publication.surface, node, cx);
+        }
         let generation = self.publication.generation;
         self.subscriptions.entry(id).or_default().push(cx.subscribe(
             &control,
@@ -2930,6 +2950,15 @@ impl SurfaceView {
             let offset = scroll.offset();
             let most = scroll.max_offset().y;
             scroll.set_offset(point(offset.x, (offset.y - px(by)).clamp(-most, px(0.))));
+        }
+        cx.notify();
+    }
+    /// Put every scroll region back at its top (Settings uses this when its
+    /// page changes; unrelated panels keep their positions).
+    #[cfg(windows)]
+    pub(crate) fn reset_scroll(&mut self, cx: &mut Context<Self>) {
+        for scroll in self.scrolls.values() {
+            scroll.set_offset(point(px(0.), px(0.)));
         }
         cx.notify();
     }
@@ -7336,6 +7365,10 @@ impl SurfaceView {
                 .inset_0(),
             );
         }
+        #[cfg(windows)]
+        if let Some(visual) = &node.settings_visual {
+            element = element.child(settings_visual_element(visual, t));
+        }
         match &node.kit {
             // The drawn check (no AppKit slot): the look's checkbox family,
             // `secondary` in the stock look; the mark is cut out of the box.
@@ -8337,6 +8370,209 @@ fn native_options(node: &pm_surface::Node) -> Vec<Value> {
     }
     options
 }
+/// The words a Settings button carries in its children, as the AppKit
+/// form's `button_title` reads them (shortcut keys and record prompts live
+/// there rather than in the accessibility label).
+#[cfg(windows)]
+fn settings_child_text(surface: &pm_surface::Surface, node: &pm_surface::Node) -> String {
+    if node.children.is_empty() {
+        return node.text.clone();
+    }
+    node.children
+        .iter()
+        .filter_map(|id| surface.node(*id))
+        .map(|child| settings_child_text(surface, child))
+        .collect()
+}
+
+/// A Settings push button's visible title and glyphs on Windows. The
+/// accessibility label stays on the control; the visible title is the child
+/// text (or the label when it has no children, as the AppKit form does), a
+/// disclosure's title/count with its expansion chevron, or empty for a detail
+/// chevron's glyph-only button.
+#[cfg(windows)]
+fn settings_push_parts(
+    surface: &pm_surface::Surface,
+    node: &pm_surface::Node,
+) -> (String, Option<String>, Option<String>) {
+    let metadata = node.props.get("metadata").cloned().unwrap_or(Value::Null);
+    let layout = metadata.get("settingsLayout").and_then(Value::as_str);
+    let leading = metadata
+        .get("symbol")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    match layout {
+        Some("detailChevron") => (
+            String::new(),
+            leading.or_else(|| Some("chevron.right".into())),
+            None,
+        ),
+        Some("disclosureRow") => {
+            let title = metadata
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| settings_child_text(surface, node));
+            let count = metadata.get("count").and_then(Value::as_u64);
+            let title = match count {
+                Some(count) => format!("{title} · {count}"),
+                None => title,
+            };
+            let expanded = node.props.get("aria-expanded") == Some(&Value::Bool(true))
+                || node
+                    .props
+                    .get("attr")
+                    .and_then(|attr| attr.get("aria-expanded"))
+                    == Some(&Value::Bool(true))
+                || metadata.get("expanded") == Some(&Value::Bool(true));
+            (
+                title,
+                leading,
+                Some(if expanded { "chevron.down" } else { "chevron.right" }.into()),
+            )
+        }
+        _ => {
+            let title = settings_child_text(surface, node);
+            let title = if title.is_empty() {
+                node.props
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                title
+            };
+            (title, leading, None)
+        }
+    }
+}
+
+/// Applies a Settings push button's visible title and glyphs on Windows,
+/// both when the control mounts and when its row updates.
+#[cfg(windows)]
+fn configure_settings_push(
+    control: &Entity<crate::v4_control::NativeControl>,
+    surface: &pm_surface::Surface,
+    node: &pm_surface::Node,
+    cx: &mut Context<SurfaceView>,
+) {
+    let (title, leading, trailing) = settings_push_parts(surface, node);
+    let leading_title = node
+        .props
+        .get("metadata")
+        .and_then(|m| m.get("settingsLayout"))
+        .and_then(Value::as_str)
+        == Some("nameButton");
+    control.update(cx, |v, cx| {
+        v.retitle(&title, cx);
+        v.symbols(leading.as_deref(), trailing.as_deref());
+        v.compact_icon(title.is_empty() && leading.is_some());
+        v.leading_title(leading_title);
+    });
+}
+
+/// Settings › Account's credit meter and daily-use chart, matching the
+/// AppKit `credits` views' token measurements. The chart keeps the caption
+/// line's room even when no day is hovered, so the row does not move.
+#[cfg(windows)]
+fn settings_visual_element(visual: &SettingsVisual, t: &pm_design::Tokens) -> AnyElement {
+    let s = t.settings;
+    let c = &t.colors;
+    match visual {
+        SettingsVisual::Meter { used, included } => {
+            let left = included.saturating_sub(*used);
+            let share = (*included > 0).then(|| left as f32 / *included as f32).unwrap_or(0.);
+            let low = *included > 0 && left.saturating_mul(10) < *included;
+            let height = s.credits_meter;
+            let mut track = div()
+                .w_full()
+                .h(px(height))
+                .rounded(px(height / 2.))
+                .overflow_hidden()
+                .bg(pm_shell::kit::ink(c.text, pm_design::Ink::new().edge));
+            if share > 0. {
+                track = track.child(
+                    div()
+                        .h_full()
+                        .w(relative(share))
+                        .min_w(px(height))
+                        .rounded(px(height / 2.))
+                        .bg(rgb(if low { c.warning } else { c.accent })),
+                );
+            }
+            div()
+                .w_full()
+                .h(px(s.credits_air + height))
+                .pt(px(s.credits_air))
+                .child(track)
+                .into_any_element()
+        }
+        SettingsVisual::Chart { days, slots } => {
+            let caption = (t.typography.minimum * t.typography.dense_leading).ceil();
+            let bottom = s.credits_bar_gap + s.credits_today;
+            let most = days.iter().map(|(_, credits)| *credits).max().unwrap_or(0).max(1);
+            let today = days.len().checked_sub(1);
+            let quiet = pm_shell::kit::ink(c.text, pm_design::Ink::new().edge);
+            let bars = (0..*slots)
+                .map(|index| {
+                    let spent = days.get(index).map_or(0, |(_, credits)| *credits);
+                    let height = if spent == 0 {
+                        s.credits_bar_gap
+                    } else {
+                        (s.credits_chart * spent as f32 / most as f32)
+                            .max(s.credits_bar.min(s.credits_chart))
+                    };
+                    let ink = if spent == 0 { quiet } else { rgb(c.secondary) };
+                    let marker = (today == Some(index)).then(|| {
+                        div()
+                            .size(px(s.credits_today))
+                            .rounded_full()
+                            .bg(rgb(c.secondary))
+                            .into_any_element()
+                    });
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_end()
+                        .child(
+                            div()
+                                .w(px(s.credits_bar))
+                                .h(px(height))
+                                .rounded(px(s.credits_bar_radius.min(height / 2.)))
+                                .bg(ink),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(bottom))
+                                .flex()
+                                .justify_center()
+                                .pt(px(s.credits_bar_gap))
+                                .children(marker),
+                        )
+                        .into_any_element()
+                })
+                .collect::<Vec<_>>();
+            div()
+                .w_full()
+                .h(px(s.credits_air + caption + s.credits_chart + bottom))
+                .pt(px(s.credits_air + caption))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(s.credits_chart + bottom))
+                        .flex()
+                        .flex_row()
+                        .children(bars),
+                )
+                .into_any_element()
+        }
+    }
+}
+
 /// A native control's rows: a pop-up's options, or a slider's one range.
 fn control_options(kind: crate::v4_control::Kind, node: &pm_surface::Node) -> Vec<Value> {
     if !matches!(kind, crate::v4_control::Kind::Slider) {
@@ -8475,6 +8711,9 @@ fn control_kind(panel: &str, node: &pm_surface::Node) -> Option<crate::v4_contro
         }
         Some(Component::Slider) => Some(Kind::Slider),
         // A colour well its panel marks native (Settings): AppKit's own.
+        // Windows uses the shared GPUI well and picker instead; its `Well`
+        // control is only the AppKit contract's compatibility shell.
+        #[cfg(target_os = "macos")]
         Some(Component::ColourWell)
             if node.props.get("metadata").and_then(|m| m.get("native"))
                 == Some(&Value::Bool(true)) =>
@@ -8716,6 +8955,33 @@ fn host_rows_source(node: &pm_surface::Node) -> Option<Value> {
 mod tests {
     use super::file_drop;
     use serde_json::json;
+
+    /// Settings marks its wells native for AppKit. Windows must keep the
+    /// shared GPUI well: mounting the compatibility `Well` control would
+    /// draw nothing and swallow the picker's click.
+    #[test]
+    fn settings_colour_well_is_native_only_on_appkit() {
+        let mut props = serde_json::Map::new();
+        props.insert("data-pm-component".into(), json!("colour-well"));
+        props.insert("metadata".into(), json!({"native": true}));
+        let node = pm_surface::Node {
+            id: 1,
+            r#type: "div".into(),
+            parent: None,
+            children: vec![],
+            props,
+            text: String::new(),
+            listeners: Default::default(),
+            input: None,
+        };
+        #[cfg(windows)]
+        assert!(super::control_kind("settings", &node).is_none());
+        #[cfg(not(windows))]
+        assert!(matches!(
+            super::control_kind("settings", &node),
+            Some(crate::v4_control::Kind::Well)
+        ));
+    }
 
     #[gpui::test]
     fn interface_retheme_does_not_restart_identical_pending_compile(cx: &mut gpui::TestAppContext) {
@@ -9051,5 +9317,127 @@ impl Drop for SurfaceView {
                 false,
             );
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod settings_push_tests {
+    use super::*;
+    use pm_surface::{Commit, Op, Surface};
+    use serde_json::json;
+
+    fn surface(props: Value, child_text: Option<&str>) -> Surface {
+        let mut ops = vec![
+            Op::Create { id: 1, r#type: "button".into() },
+            Op::InsertBefore { parent: 0, id: 1, before: None },
+            Op::SetProps {
+                id: 1,
+                patch: props.as_object().unwrap().clone(),
+            },
+        ];
+        if let Some(text) = child_text {
+            ops.extend([
+                Op::Create { id: 2, r#type: "text".into() },
+                Op::InsertBefore { parent: 1, id: 2, before: None },
+                Op::SetText { id: 2, text: text.into() },
+            ]);
+        }
+        let mut surface = Surface::default();
+        surface.apply(Commit { base_revision: 0, ops }).unwrap();
+        surface
+    }
+
+    /// Shortcut buttons show their keys or recording prompt, never the long
+    /// accessibility label.
+    #[::core::prelude::v1::test]
+    fn settings_shortcut_push_title_comes_from_child_text() {
+        let shortcut = surface(
+            json!({
+                "label": "Change the shortcut for Add Effect",
+                "metadata": {"settingsLayout": "shortcutButton"}
+            }),
+            Some("⌘E"),
+        );
+        let node = shortcut.node(1).unwrap();
+        assert_eq!(
+            settings_push_parts(&shortcut, node),
+            ("⌘E".to_string(), None, None)
+        );
+        let recording = surface(
+            json!({
+                "label": "Type a shortcut. Escape cancels.",
+                "metadata": {"settingsLayout": "shortcutRecorder"}
+            }),
+            Some("Type a shortcut…"),
+        );
+        assert_eq!(
+            settings_push_parts(&recording, recording.node(1).unwrap()),
+            ("Type a shortcut…".to_string(), None, None)
+        );
+    }
+
+    /// Disclosure rows show their category and count with the expansion
+    /// chevron; detail chevrons are glyph-only.
+    #[::core::prelude::v1::test]
+    fn settings_disclosure_and_detail_push_titles_match_the_form() {
+        let disclosure = surface(
+            json!({
+                "label": "Interface Mods, 2 extensions",
+                "attr": { "aria-expanded": true },
+                "metadata": {
+                    "settingsLayout": "disclosureRow",
+                    "symbol": "puzzlepiece",
+                    "title": "Interface Mods",
+                    "count": 2
+                }
+            }),
+            None,
+        );
+        assert_eq!(
+            settings_push_parts(&disclosure, disclosure.node(1).unwrap()),
+            (
+                "Interface Mods · 2".to_string(),
+                Some("puzzlepiece".to_string()),
+                Some("chevron.down".to_string()),
+            )
+        );
+        let collapsed = surface(
+            json!({
+                "label": "Effects, 3 extensions",
+                "metadata": {
+                    "settingsLayout": "disclosureRow",
+                    "title": "Effects",
+                    "count": 3,
+                    "expanded": false
+                }
+            }),
+            None,
+        );
+        assert_eq!(
+            settings_push_parts(&collapsed, collapsed.node(1).unwrap()).2,
+            Some("chevron.right".to_string())
+        );
+        let detail = surface(
+            json!({
+                "label": "Details for Example Extension",
+                "metadata": {"settingsLayout": "detailChevron", "symbol": "chevron.right"}
+            }),
+            None,
+        );
+        assert_eq!(
+            settings_push_parts(&detail, detail.node(1).unwrap()),
+            (String::new(), Some("chevron.right".to_string()), None)
+        );
+        let name = surface(
+            json!({
+                "label": "Example Extension",
+                "metadata": {"settingsLayout": "nameButton"}
+            }),
+            None,
+        );
+        assert_eq!(
+            settings_push_parts(&name, name.node(1).unwrap()).0,
+            "Example Extension"
+        );
     }
 }

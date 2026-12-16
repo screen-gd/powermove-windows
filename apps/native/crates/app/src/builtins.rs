@@ -2473,6 +2473,8 @@ impl Controller {
 
     fn publish_settings_form(&mut self, publication: Publication, cx: &mut Context<Self>) {
         #[cfg(windows)]
+        self.sync_keymap();
+        #[cfg(windows)]
         // The page is a `SurfaceView`: keep it fed as a mounted panel would be.
         if let Some(view) = self.builtins.views.get("settings").cloned() {
             view.update(cx, |v, cx| v.publish(publication.clone(), cx));
@@ -3669,6 +3671,10 @@ impl Controller {
         }
         self.start_builtins(cx);
         if id == "settings" {
+            // Settings › Shortcuts opens from the keymap as it is now, even
+            // when no full built-ins refresh ran since the last change.
+            #[cfg(windows)]
+            self.sync_keymap();
             // Settings › Media shows the protected folders as they are now,
             // and Settings › Storage what both folders take now.
             self.refresh_waiting_folders(cx);
@@ -3973,6 +3979,8 @@ impl Controller {
                             chrome: None,
                             #[cfg(windows)]
                             search: None,
+                            #[cfg(windows)]
+                            settings_page: None,
                         }
                     })
                 },
@@ -4560,6 +4568,8 @@ impl Controller {
                     if let Some(chrome) = &self.builtins.settings_chrome {
                         chrome.focus_search();
                     }
+                    #[cfg(windows)]
+                    cx.notify();
                     Ok(Value::Null)
                 }
                 "focus" => {
@@ -5106,6 +5116,8 @@ impl Controller {
                         && let Some(form) = &mut self.builtins.settings_form
                     {
                         form.reveal(section);
+                        #[cfg(windows)]
+                        cx.notify();
                     }
                     Ok(Value::Null)
                 }
@@ -7746,6 +7758,10 @@ struct SurfaceWindow {
     /// Settings' sidebar search field (Windows draws the chrome in GPUI).
     #[cfg(windows)]
     search: Option<Entity<pm_shell::text::TextField>>,
+    /// The Settings page whose scroll position is showing (a page change
+    /// starts at the top).
+    #[cfg(windows)]
+    settings_page: Option<String>,
 }
 impl SurfaceWindow {
     /// Settings on Windows: the AppKit chrome's job in GPUI — the sidebar
@@ -7759,7 +7775,7 @@ impl SurfaceWindow {
         // The page: lazily mount the form's stored publication as this
         // window's `SurfaceView` (publications afterwards flow through
         // `publish_settings_form` to the same view).
-        let (view, memory, tokens, can_nav) = self.owner.update(cx, |v, cx| {
+        let (view, memory, tokens, can_nav, reveal) = self.owner.update(cx, |v, cx| {
             if v.builtins.views.get("settings").is_none() {
                 let publication = v
                     .builtins
@@ -7789,28 +7805,46 @@ impl SurfaceWindow {
                 .settings_form
                 .as_ref()
                 .and_then(|f| f.memory_status().cloned());
+            let reveal = v
+                .builtins
+                .settings_form
+                .as_mut()
+                .and_then(|form| form.take_reveal());
             (
                 v.builtins.views.get("settings").cloned(),
                 memory,
                 crate::settings_window::base_tokens(&v.host.borrow().tokens),
                 v.builtins.settings_history.can_nav(),
+                reveal,
             )
         });
         let t = &tokens;
         let c = &t.colors;
         let m = &t.metrics;
         let chrome = self.chrome.clone();
-        let (sections, active, want_search) = chrome.as_ref().map_or_else(
-            || (Vec::new(), String::new(), false),
+        let (sections, active, search_text, want_search) = chrome.as_ref().map_or_else(
+            || (Vec::new(), String::new(), String::new(), false),
             |ch| {
                 let mut s = ch.state.borrow_mut();
                 (
                     s.sections.clone(),
                     s.active.clone(),
+                    s.search.clone(),
                     std::mem::take(&mut s.want_search_focus),
                 )
             },
         );
+        if !active.is_empty() && self.settings_page.as_deref() != Some(active.as_str()) {
+            self.settings_page = Some(active.clone());
+            if let Some(view) = &view {
+                view.update(cx, |v, cx| v.reset_scroll(cx));
+            }
+        }
+        if let (Some(view), Some(section)) = (&view, reveal) {
+            view.update(cx, |v, cx| {
+                v.reveal_semantic(format!("settings.section.{section}"), cx)
+            });
+        }
         // The sidebar's search field, once per window; edits send
         // `Event::Search` as the AppKit field did.
         if self.search.is_none() {
@@ -7832,7 +7866,14 @@ impl SurfaceWindow {
             self.search = Some(field);
         }
         let search = self.search.clone().expect("search field");
-        search.update(cx, |f, _| f.set_placeholder("Search"));
+        search.update(cx, |f, cx| {
+            f.set_placeholder("Search");
+            // A search ended from the page clears the field, except while the
+            // person is typing in it (the AppKit chrome's `set_search`).
+            if !f.is_editing() && f.value() != search_text {
+                f.set_value(&search_text, cx);
+            }
+        });
         if want_search {
             search.update(cx, |f, cx| f.begin_editing(cx));
         }
@@ -8117,13 +8158,17 @@ impl SurfaceWindow {
             ));
         div()
             .track_focus(&self.keys.focus)
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _w, cx| {
-                // Settings › Shortcuts is taking a key: send it as
-                // `shortcuts.recorded` (Escape included, which cancels)
-                // instead of running anything — the same interception the
-                // editor view's key handler does, for this window's keys.
+            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, _w, cx| {
+                // Settings › Shortcuts is taking a key. Ctrl is the app's
+                // Cmd→Ctrl mapping, so the chord is written `cmd+`.
                 let host = this.owner.read(cx).host.clone();
                 if host.borrow().recording.get() {
+                    if matches!(
+                        e.keystroke.key.as_str(),
+                        "control" | "shift" | "alt" | "platform" | "function"
+                    ) {
+                        return;
+                    }
                     let m = &e.keystroke.modifiers;
                     let mut key = String::new();
                     if m.control {
@@ -8140,8 +8185,9 @@ impl SurfaceWindow {
                     host.borrow()
                         .send_command("shortcuts.recorded", vec![serde_json::json!(key)]);
                     cx.stop_propagation();
-                    return;
                 }
+            }))
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _w, _cx| {
                 if PopoverKeys::dismisses(e)
                     && let Some(chrome) = &this.chrome
                 {

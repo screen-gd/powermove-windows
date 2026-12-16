@@ -5,6 +5,7 @@
 //! the event channel `settings_window::install` drains — the same contract
 //! the AppKit chrome keeps.
 use crate::NativeWindow;
+use crate::win::host::Host;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -158,6 +159,8 @@ impl SettingsChrome {
 thread_local! {
     /// The Settings window's HWND (there is at most one, PM-375).
     static SETTINGS_HWND: Cell<isize> = const { Cell::new(0) };
+    /// The editor host whose commands and pop-ups serve Settings.
+    static OWNER: RefCell<Option<std::rc::Weak<RefCell<Host>>>> = const { RefCell::new(None) };
     /// The section the window last showed, remembered across opens.
     static SECTION: RefCell<Option<String>> = const { RefCell::new(None) };
 }
@@ -169,12 +172,49 @@ pub struct NativeView(pub NativeWindow);
 /// The GPUI view the settings chrome draws: the window's own root. The HWND
 /// is remembered for `is_settings`.
 pub fn gpui_view(w: &mut gpui::Window) -> Option<NativeView> {
-    let RawWindowHandle::Win32(handle) = w.window_handle().ok()?.as_raw() else {
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(w).ok()?.as_raw() else {
         return None;
     };
     let hwnd = windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _);
     SETTINGS_HWND.with(|h| h.set(handle.hwnd.get()));
     Some(NativeView(NativeWindow(hwnd)))
+}
+
+/// Associate the Settings window with its owning editor host: controls in
+/// the window use that host for commands and pop-ups although the window
+/// itself has no host registration.
+pub fn bind_owner(view: &NativeView, host: &Rc<RefCell<Host>>) {
+    SETTINGS_HWND.with(|h| h.set(view.0 .0 .0 as isize));
+    OWNER.with(|owner| *owner.borrow_mut() = Some(Rc::downgrade(host)));
+}
+
+/// Remove the owner association once this host's Settings window closes;
+/// another host's newer association is left untouched.
+pub fn unbind_owner(host: &Rc<RefCell<Host>>) {
+    OWNER.with(|owner| {
+        let current = owner.borrow().as_ref().and_then(|weak| weak.upgrade());
+        if current.is_none_or(|current| Rc::ptr_eq(&current, host)) {
+            owner.borrow_mut().take();
+            SETTINGS_HWND.with(|h| h.set(0));
+        }
+    });
+}
+
+/// The owning editor host when `window` is the live Settings window. A dead
+/// weak owner is cleared here so a later open never follows a stale window.
+pub(crate) fn owner(window: &gpui::Window) -> Option<Rc<RefCell<Host>>> {
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw() else {
+        return None;
+    };
+    if SETTINGS_HWND.with(|h| h.get()) != handle.hwnd.get() {
+        return None;
+    }
+    let host = OWNER.with(|owner| owner.borrow().as_ref().and_then(|weak| weak.upgrade()));
+    if host.is_none() {
+        OWNER.with(|owner| owner.borrow_mut().take());
+        SETTINGS_HWND.with(|h| h.set(0));
+    }
+    host
 }
 
 /// Whether `window` is the Settings window.
@@ -199,4 +239,47 @@ pub fn remembered_section() -> Option<String> {
 /// Remember `id` as the last-shown section.
 pub fn remember_section(id: &str) {
     SECTION.with(|s| *s.borrow_mut() = Some(id.to_owned()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Settings ownership and pop-up fallback are keyed by the exact HWND,
+    /// not by any window-like value.
+    #[test]
+    fn settings_window_identity_uses_the_exact_hwnd() {
+        let hwnd = windows::Win32::Foundation::HWND(42_isize as *mut _);
+        SETTINGS_HWND.with(|cell| cell.set(42));
+        assert!(is_settings(&NativeWindow(hwnd)));
+        assert_eq!(settings_hwnd(), Some(NativeWindow(hwnd)));
+        let other = windows::Win32::Foundation::HWND(43_isize as *mut _);
+        assert!(!is_settings(&NativeWindow(other)));
+        SETTINGS_HWND.with(|cell| cell.set(0));
+    }
+
+    /// The sidebar keeps the account first and starts a named group only at
+    /// its first row.
+    #[test]
+    fn settings_sidebar_rows_group_sections_once() {
+        let section = |id: &str| Section {
+            id: id.into(),
+            title: id.into(),
+            account_name: None,
+            account_email: None,
+            dim: false,
+        };
+        let rows = rows(&[
+            section("account"),
+            section("general"),
+            section("providers"),
+            section("agents"),
+        ]);
+        assert!(matches!(rows[1], Row::Gap));
+        assert!(matches!(rows[3], Row::Header("Agents & Providers")));
+        assert_eq!(
+            rows.iter().filter(|row| matches!(row, Row::Header(_))).count(),
+            1
+        );
+    }
 }
