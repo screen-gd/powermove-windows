@@ -56,6 +56,159 @@ use crate::webm::{
 /// How long an encoder may refuse input or hold output before the export fails.
 const STALL: Duration = Duration::from_secs(120);
 
+/// FFmpeg's native AAC encoder from interleaved f32 samples.
+struct AacTrack {
+    encoder: Encoder,
+    frame: *mut ff::AVFrame,
+    /// Interleaved samples not yet a whole AAC frame.
+    pending: Vec<f32>,
+    pts: i64,
+}
+
+impl AacTrack {
+    /// Opens the native AAC encoder for `st` in `fmt`, with interleaved input
+    /// of `channels` channels at `sample_rate` and a total rate of `bit_rate`.
+    /// SAFETY: `fmt` and `st` are live muxer objects owned by the caller; the
+    /// stream stays in the muxer while this track writes.
+    unsafe fn new(
+        fmt: *mut ff::AVFormatContext,
+        st: *mut ff::AVStream,
+        sample_rate: u32,
+        channels: u16,
+        bit_rate: i64,
+    ) -> Result<Self, Error> {
+        unsafe {
+            (*st).time_base = rational(1, i64::from(sample_rate));
+            let codec = ff::avcodec_find_encoder_by_name(cstr("aac").as_ptr());
+            if codec.is_null() {
+                return Err(Error::Encode("this FFmpeg build has no AAC encoder".into()));
+            }
+            let ctx = ff::avcodec_alloc_context3(codec);
+            if ctx.is_null() {
+                return Err(Error::Encode("allocate the AAC encoder".into()));
+            }
+            // Owned from here: freed on every exit path.
+            let encoder = Encoder {
+                ctx,
+                stream: (*st).index,
+            };
+            let c = &mut *ctx;
+            c.sample_rate = sample_rate as c_int;
+            c.sample_fmt = ff::AV_SAMPLE_FMT_FLTP;
+            c.bit_rate = bit_rate;
+            c.time_base = rational(1, i64::from(sample_rate));
+            ff::av_channel_layout_default(&mut c.ch_layout, c_int::from(channels));
+            if (*(*fmt).oformat).flags & ff::AVFMT_GLOBALHEADER as c_int != 0 {
+                c.flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
+            }
+            check(
+                "open the AAC encoder",
+                ff::avcodec_open2(ctx, codec, ptr::null_mut()),
+            )?;
+            check(
+                "audio stream parameters",
+                ff::avcodec_parameters_from_context((*st).codecpar, ctx),
+            )?;
+            let frame = ff::av_frame_alloc();
+            if frame.is_null() {
+                return Err(Error::Encode("allocate an AAC frame".into()));
+            }
+            Ok(Self {
+                encoder,
+                frame,
+                pending: vec![],
+                pts: 0,
+            })
+        }
+    }
+
+    /// Encodes interleaved samples into `fmt`; with `flush`, the partial and
+    /// encoder-held tails too. `packet` is caller-owned scratch space.
+    /// SAFETY: `fmt` is the live muxer this track's stream belongs to and
+    /// `packet` is a live FFmpeg packet used only during this call.
+    unsafe fn write(
+        &mut self,
+        fmt: *mut ff::AVFormatContext,
+        packet: *mut ff::AVPacket,
+        samples: &[f32],
+        flush: bool,
+    ) -> Result<(), Error> {
+        let channels = unsafe { (*self.encoder.ctx).ch_layout.nb_channels as usize };
+        let Self {
+            encoder,
+            frame,
+            pending,
+            pts,
+        } = self;
+        pending.extend_from_slice(samples);
+        let ctx = encoder.ctx;
+        let stream = encoder.stream;
+        let frame_size = unsafe { (*ctx).frame_size }.max(1) as usize;
+        let encode = |f: *mut ff::AVFrame| -> Result<(), Error> {
+            unsafe {
+                check("encode AAC", ff::avcodec_send_frame(ctx, f))?;
+                loop {
+                    let r = ff::avcodec_receive_packet(ctx, packet);
+                    if r == -EAGAIN || r == ff::AVERROR_EOF {
+                        return Ok(());
+                    }
+                    check("encode AAC", r)?;
+                    (*packet).stream_index = stream;
+                    let st = *(*fmt).streams.add(stream as usize);
+                    ff::av_packet_rescale_ts(packet, (*ctx).time_base, (*st).time_base);
+                    mux(fmt, packet)?;
+                }
+            }
+        };
+        loop {
+            let available = pending.len() / channels;
+            let n = if available >= frame_size {
+                frame_size
+            } else if flush && available > 0 {
+                available
+            } else {
+                break;
+            };
+            unsafe {
+                ff::av_frame_unref(*frame);
+                let f = &mut **frame;
+                f.format = ff::AV_SAMPLE_FMT_FLTP;
+                f.nb_samples = n as c_int;
+                f.sample_rate = (*ctx).sample_rate;
+                check(
+                    "audio channel layout",
+                    ff::av_channel_layout_copy(&mut f.ch_layout, &(*ctx).ch_layout),
+                )?;
+                check(
+                    "allocate an audio frame",
+                    ff::av_frame_get_buffer(*frame, 0),
+                )?;
+                for c in 0..channels {
+                    let dst = std::slice::from_raw_parts_mut(f.data[c] as *mut f32, n);
+                    for (i, d) in dst.iter_mut().enumerate() {
+                        *d = pending[i * channels + c];
+                    }
+                }
+                f.pts = *pts;
+            }
+            pending.drain(..n * channels);
+            *pts += n as i64;
+            encode(*frame)?;
+        }
+        if flush {
+            encode(ptr::null_mut())?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AacTrack {
+    fn drop(&mut self) {
+        // SAFETY: `frame` was allocated for this track and is freed once.
+        unsafe { ff::av_frame_free(&mut self.frame) };
+    }
+}
+
 /// The audio track of an export.
 enum AudioTrack {
     /// The engine's PCM bytes, written as they are.
@@ -64,13 +217,7 @@ enum AudioTrack {
         format: pm_audio::offline::PcmFormat,
     },
     /// FFmpeg's native AAC encoder from the f32 mix.
-    Aac {
-        encoder: Encoder,
-        frame: *mut ff::AVFrame,
-        /// Interleaved samples not yet a whole AAC frame.
-        pending: Vec<f32>,
-        pts: i64,
-    },
+    Aac(AacTrack),
 }
 
 /// The production sink on Windows: Media Foundation or `prores_ks` → FFmpeg's
@@ -488,36 +635,15 @@ impl QuickTimeSink {
             (*st).time_base = rational(1, i64::from(a.sample_rate));
             let index = (*st).index;
             if a.codec == AudioCodec::Aac {
-                let codec = ff::avcodec_find_encoder_by_name(cstr("aac").as_ptr());
-                if codec.is_null() {
-                    return Err(Error::Encode("this FFmpeg build has no AAC encoder".into()));
-                }
-                let ctx = ff::avcodec_alloc_context3(codec);
-                // Owned from here: freed on every exit path.
-                self.audio = Some(AudioTrack::Aac {
-                    encoder: Encoder { ctx, stream: index },
-                    frame: ff::av_frame_alloc(),
-                    pending: vec![],
-                    pts: 0,
-                });
-                let c = &mut *ctx;
-                c.sample_rate = a.sample_rate as c_int;
-                c.sample_fmt = ff::AV_SAMPLE_FMT_FLTP;
                 // AudioToolbox's rate on macOS: 128 kbps per channel.
-                c.bit_rate = 128_000 * i64::from(a.channels);
-                c.time_base = rational(1, i64::from(a.sample_rate));
-                ff::av_channel_layout_default(&mut c.ch_layout, c_int::from(a.channels));
-                if (*(*self.fmt).oformat).flags & ff::AVFMT_GLOBALHEADER as c_int != 0 {
-                    c.flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
-                }
-                check(
-                    "open the AAC encoder",
-                    ff::avcodec_open2(ctx, codec, ptr::null_mut()),
-                )?;
-                check(
-                    "audio stream parameters",
-                    ff::avcodec_parameters_from_context((*st).codecpar, ctx),
-                )?;
+                let bit_rate = 128_000 * i64::from(a.channels);
+                self.audio = Some(AudioTrack::Aac(AacTrack::new(
+                    self.fmt,
+                    st,
+                    a.sample_rate,
+                    a.channels,
+                    bit_rate,
+                )?));
             } else {
                 let (id, fmt, bits, format) = match a.codec {
                     AudioCodec::Pcm16 => (
@@ -794,73 +920,7 @@ impl QuickTimeSink {
                 }
                 Ok(())
             }
-            AudioTrack::Aac {
-                encoder,
-                frame,
-                pending,
-                pts,
-            } => {
-                pending.extend_from_slice(samples);
-                let ctx = encoder.ctx;
-                let stream = encoder.stream;
-                let frame_size = unsafe { (*ctx).frame_size }.max(1) as usize;
-                let packet = self.packet;
-                let encode = |f: *mut ff::AVFrame| -> Result<(), Error> {
-                    unsafe {
-                        check("encode AAC", ff::avcodec_send_frame(ctx, f))?;
-                        loop {
-                            let r = ff::avcodec_receive_packet(ctx, packet);
-                            if r == -EAGAIN || r == ff::AVERROR_EOF {
-                                return Ok(());
-                            }
-                            check("encode AAC", r)?;
-                            (*packet).stream_index = stream;
-                            let st = *(*fmt).streams.add(stream as usize);
-                            ff::av_packet_rescale_ts(packet, (*ctx).time_base, (*st).time_base);
-                            mux(fmt, packet)?;
-                        }
-                    }
-                };
-                loop {
-                    let available = pending.len() / channels;
-                    let n = if available >= frame_size {
-                        frame_size
-                    } else if flush && available > 0 {
-                        available
-                    } else {
-                        break;
-                    };
-                    unsafe {
-                        ff::av_frame_unref(*frame);
-                        let f = &mut **frame;
-                        f.format = ff::AV_SAMPLE_FMT_FLTP;
-                        f.nb_samples = n as c_int;
-                        f.sample_rate = (*ctx).sample_rate;
-                        check(
-                            "audio channel layout",
-                            ff::av_channel_layout_copy(&mut f.ch_layout, &(*ctx).ch_layout),
-                        )?;
-                        check(
-                            "allocate an audio frame",
-                            ff::av_frame_get_buffer(*frame, 0),
-                        )?;
-                        for c in 0..channels {
-                            let dst = std::slice::from_raw_parts_mut(f.data[c] as *mut f32, n);
-                            for (i, d) in dst.iter_mut().enumerate() {
-                                *d = pending[i * channels + c];
-                            }
-                        }
-                        f.pts = *pts;
-                    }
-                    pending.drain(..n * channels);
-                    *pts += n as i64;
-                    encode(*frame)?;
-                }
-                if flush {
-                    encode(ptr::null_mut())?;
-                }
-                Ok(())
-            }
+            AudioTrack::Aac(track) => unsafe { track.write(fmt, self.packet, samples, flush) },
         }
     }
 
@@ -950,11 +1010,131 @@ impl Drop for QuickTimeSink {
             ff::av_packet_free(&mut self.packet);
             ff::av_packet_free(&mut self.filtered);
             ff::av_bsf_free(&mut self.bsf);
-            if let Some(AudioTrack::Aac { frame, .. }) = self.audio.as_mut() {
-                ff::av_frame_free(frame);
-            }
         }
         self.close_file();
+    }
+}
+
+/// A stereo AAC-in-MP4 writer for sound-only exports.
+pub struct M4aWriter {
+    fmt: *mut ff::AVFormatContext,
+    packet: *mut ff::AVPacket,
+    track: Option<AacTrack>,
+    output: Option<AtomicOutput>,
+}
+
+impl M4aWriter {
+    /// Opens `out` as 48 kHz stereo AAC at `kbps` kilobits per second. Nothing
+    /// appears at `out` until [`Self::finish`]. `replace` allows an existing
+    /// output to be replaced.
+    pub fn new(out: &Path, kbps: u32, replace: bool) -> Result<Self, Error> {
+        pm_media::ff::init();
+        let output = AtomicOutput::new(
+            out,
+            if replace {
+                Overwrite::Replace
+            } else {
+                Overwrite::Fail
+            },
+            None,
+        )?;
+        let path = cstr(&output.temp_path().to_string_lossy());
+        let packet = unsafe { ff::av_packet_alloc() };
+        if packet.is_null() {
+            return Err(Error::Mux("allocate an M4A packet".into()));
+        }
+        let mut this = Self {
+            fmt: ptr::null_mut(),
+            packet,
+            track: None,
+            output: Some(output),
+        };
+        unsafe {
+            check(
+                "allocate the M4A muxer",
+                ff::avformat_alloc_output_context2(
+                    &mut this.fmt,
+                    ptr::null(),
+                    cstr("mp4").as_ptr(),
+                    path.as_ptr(),
+                ),
+            )?;
+            if this.fmt.is_null() {
+                return Err(Error::Mux("allocate the M4A muxer".into()));
+            }
+            let st = ff::avformat_new_stream(this.fmt, ptr::null());
+            if st.is_null() {
+                return Err(Error::Mux("could not add the audio stream".into()));
+            }
+            this.track = Some(AacTrack::new(
+                this.fmt,
+                st,
+                48_000,
+                2,
+                i64::from(kbps) * 1000,
+            )?);
+            check(
+                "open the M4A file",
+                ff::avio_open(
+                    &mut (*this.fmt).pb,
+                    path.as_ptr(),
+                    ff::AVIO_FLAG_WRITE as c_int,
+                ),
+            )?;
+            check(
+                "write the M4A header",
+                ff::avformat_write_header(this.fmt, ptr::null_mut()),
+            )?;
+        }
+        Ok(this)
+    }
+
+    /// Encodes interleaved stereo samples. The slice length must be even.
+    pub fn write(&mut self, samples: &[f32]) -> Result<(), Error> {
+        if samples.len() % 2 != 0 {
+            return Err(Error::InvalidSpec("incomplete stereo frame".into()));
+        }
+        // SAFETY: `fmt` and `packet` live in this writer, and the track's
+        // stream belongs to `fmt`; all are used only on this thread.
+        unsafe {
+            self.track
+                .as_mut()
+                .expect("M4A audio track")
+                .write(self.fmt, self.packet, samples, false)
+        }
+    }
+
+    /// Flushes the encoder, finishes the MP4, and moves it into place.
+    pub fn finish(mut self) -> Result<(), Error> {
+        // SAFETY: as in `write`; the trailer and close are the muxer's own
+        // final calls before `Drop` releases the context.
+        unsafe {
+            self.track
+                .as_mut()
+                .expect("M4A audio track")
+                .write(self.fmt, self.packet, &[], true)?;
+            check("write the M4A trailer", ff::av_write_trailer(self.fmt))?;
+            check("close the M4A file", ff::avio_closep(&mut (*self.fmt).pb))?;
+        }
+        self.output.take().expect("M4A output").commit()?;
+        Ok(())
+    }
+}
+
+impl Drop for M4aWriter {
+    fn drop(&mut self) {
+        // SAFETY: each FFmpeg object belongs to this writer and is released
+        // once; `avio_closep` leaves `pb` null after a successful close.
+        unsafe {
+            ff::av_packet_free(&mut self.packet);
+            if !self.fmt.is_null() {
+                if !(*self.fmt).pb.is_null() {
+                    ff::avio_closep(&mut (*self.fmt).pb);
+                }
+                ff::avformat_free_context(self.fmt);
+                self.fmt = ptr::null_mut();
+            }
+        }
     }
 }
 
@@ -1587,5 +1767,57 @@ mod tests {
         assert_eq!((report.codec.as_str(), report.depth), ("hvc1", 10));
         assert_eq!(report.cicp, (9, 16, 9));
         assert!(report.content_light.is_some_and(|l| l.peak > 0));
+    }
+
+    /// A stereo tone written in chunks that do not align to AAC frames still
+    /// decodes to the input length, including a non-empty tail.
+    #[test]
+    fn m4a_writer_roundtrips_nonaligned_tail() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "pm-export-win-m4a-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("tone.m4a");
+        let mut writer = M4aWriter::new(&out, 128, false).unwrap();
+        assert!(writer.write(&[0.0]).is_err());
+        let frames = 10_000usize;
+        let tone: Vec<f32> = (0..frames)
+            .flat_map(|i| {
+                let s = (i as f32 * 440.0 * 2.0 * std::f32::consts::PI / 48_000.0).sin() * 0.25;
+                [s, s]
+            })
+            .collect();
+        writer.write(&tone[..777 * 2]).unwrap();
+        writer.write(&tone[777 * 2..(777 + 1025) * 2]).unwrap();
+        let written = (777 + 1025) * 2;
+        writer.write(&tone[written..]).unwrap();
+        writer.finish().unwrap();
+
+        let mut decoder = pm_media::audio::AudioDecoder::open(&out, None).unwrap();
+        assert_eq!(decoder.info().codec, "aac");
+        assert_eq!(decoder.info().sample_rate, 48_000);
+        assert_eq!(decoder.info().channels(), 2);
+        let mut decoded = vec![Vec::<f32>::new(), Vec::new()];
+        loop {
+            let before = decoded[0].len();
+            let n = decoder.read(&mut decoded, 4096).unwrap();
+            if n == 0 {
+                break;
+            }
+            assert_eq!(decoded[0].len() - before, n);
+        }
+        assert!(decoded[0].len().abs_diff(frames) <= 1024);
+        let tail = decoded[0].len().saturating_sub(64);
+        assert!(
+            decoded[0][tail..].iter().any(|v| v.abs() > 0.01),
+            "decoded tail carries the tone"
+        );
+        drop(decoder);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

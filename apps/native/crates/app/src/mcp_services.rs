@@ -1193,6 +1193,33 @@ fn finished(handle: ExportHandle) -> Result<(PathBuf, Vec<String>)> {
         ))),
     }
 }
+/// Streams the stereo mix through the native AAC writer and returns the
+/// number of samples that exceeded full scale.
+#[cfg(windows)]
+fn write_m4a(
+    mixer: &mut pm_audio::Mixer,
+    first: i64,
+    last: i64,
+    out: &std::path::Path,
+    kbps: u32,
+    replace: bool,
+) -> Result<u64> {
+    if last <= first {
+        return Err(Error::invalid("The selected range is empty."));
+    }
+    let mut writer = pm_export::win::M4aWriter::new(out, kbps, replace).map_err(failed)?;
+    let mut clipped = 0;
+    pm_audio::offline::render(mixer, first, last, 4096, |_, samples| {
+        clipped += samples.iter().filter(|v| v.abs() > 1.).count() as u64;
+        writer
+            .write(samples)
+            .map_err(|e| pm_audio::AudioError::Io(std::io::Error::other(e.to_string())))
+    })
+    .map_err(failed)?;
+    writer.finish().map_err(failed)?;
+    Ok(clipped)
+}
+
 impl EngineJobs {
     /// The mix as sound alone (wav: 24-bit 48 kHz; m4a: AAC through the
     /// system's encoder), and with `stems` each track alone (its clips as
@@ -1241,13 +1268,8 @@ impl EngineJobs {
         );
         let cache = pm_audio::SourceCache::new(64 << 20, 0);
         let document = published.snapshot.document.clone();
-        // One file from one graph: a wav, or a wav made into AAC.
+        // One file from one graph: a wav, or AAC through the platform encoder.
         let write = |graph: pm_audio::MixGraph, out: &std::path::Path| -> Result<u64> {
-            let wav = if m4a {
-                out.with_file_name(format!(".{}.wav", out.file_stem().unwrap_or_default().to_string_lossy()))
-            } else {
-                out.to_path_buf()
-            };
             let mut mixer = pm_audio::Mixer::new(
                 pm_audio::MixFormat::stereo(RATE),
                 document.clone(),
@@ -1255,6 +1277,15 @@ impl EngineJobs {
                 pm_eval::Evaluator::new(),
                 cache.clone(),
             );
+            #[cfg(windows)]
+            if m4a {
+                return write_m4a(&mut mixer, first, last, out, kbps, options.replace);
+            }
+            let wav = if m4a {
+                out.with_file_name(format!(".{}.wav", out.file_stem().unwrap_or_default().to_string_lossy()))
+            } else {
+                out.to_path_buf()
+            };
             let mut writer = pm_audio::offline::WavWriter::new(
                 std::io::BufWriter::new(std::fs::File::create(&wav)?),
                 pm_audio::offline::PcmFormat::S24,
@@ -1265,6 +1296,7 @@ impl EngineJobs {
             pm_audio::offline::render(&mut mixer, first, last, 4096, |at, samples| writer.write(at, samples))
                 .map_err(failed)?;
             let (_, _, clipped) = writer.finish().map_err(failed)?;
+            #[cfg(target_os = "macos")]
             if m4a {
                 let made = std::process::Command::new("/usr/bin/afconvert")
                     .args(["-f", "m4af", "-d", "aac", "-b", &(kbps * 1000).to_string()])
@@ -5051,5 +5083,78 @@ mod relink_tests {
             .as_f64()
             .unwrap();
         assert!((dur - 1.2).abs() < 1e-3, "{dur}");
+    }
+
+    /// The Windows sound export encodes stereo AAC from the mix graph, not a
+    /// wav copy, and keeps audible signal through the end of the file.
+    #[cfg(windows)]
+    #[test]
+    fn m4a_export_decodes_stereo_aac() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("tone.wav");
+        let frames = 48_000usize;
+        let tone: Vec<f32> = (0..frames)
+            .flat_map(|i| {
+                let s = (i as f32 * 440.0 * 2.0 * std::f32::consts::PI / 48_000.0).sin() * 0.25;
+                [s, s]
+            })
+            .collect();
+        let mut wav = pm_audio::offline::WavWriter::new(
+            std::io::BufWriter::new(std::fs::File::create(&source).unwrap()),
+            pm_audio::offline::PcmFormat::S24,
+            2,
+            48_000,
+        )
+        .unwrap();
+        wav.write(0, &tone).unwrap();
+        wav.finish().unwrap();
+
+        let doc = Arc::new(pm_model::Document::new(
+            Some(
+                pm_model::json::parse(
+                    r#"{"id":"P","compId":"C","fps":30,"dur":1,"layers":[{"id":"a","type":"audio","from":0,"dur":1,"on":true,"d":{"asset":"s","gain":1,"trim":0,"fadeIn":0,"fadeOut":0,"speed":1}}],"comps":{}}"#,
+                )
+                .unwrap(),
+            ),
+            1,
+        ));
+        let cache = pm_audio::SourceCache::new(64 << 20, 0);
+        let resolved = source.clone();
+        let resolver = move |_: &str| Some(resolved.clone());
+        let graph = pm_audio::MixGraph::build(&doc, "C", &mut pm_eval::Evaluator::new(), &cache, &resolver)
+            .unwrap();
+        let mut mixer = pm_audio::Mixer::new(
+            pm_audio::MixFormat::stereo(48_000),
+            doc,
+            Arc::new(graph),
+            pm_eval::Evaluator::new(),
+            cache.clone(),
+        );
+        let out = root.join("tone.m4a");
+        std::fs::write(&out, b"old").unwrap();
+        assert_eq!(
+            write_m4a(&mut mixer, 0, frames as i64, &out, 128, true).unwrap(),
+            0
+        );
+        assert_ne!(std::fs::read(&out).unwrap().as_slice(), b"old");
+        cache.shutdown();
+
+        let mut decoder = pm_media::audio::AudioDecoder::open(&out, None).unwrap();
+        assert_eq!(decoder.info().codec, "aac");
+        assert_eq!(decoder.info().sample_rate, 48_000);
+        assert_eq!(decoder.info().channels(), 2);
+        let mut decoded = vec![Vec::<f32>::new(), Vec::new()];
+        loop {
+            if decoder.read(&mut decoded, 4096).unwrap() == 0 {
+                break;
+            }
+        }
+        assert!(decoded[0].len().abs_diff(frames) <= 1024);
+        let tail = decoded[0].len().saturating_sub(64);
+        assert!(
+            decoded[0][tail..].iter().any(|v| v.abs() > 0.01),
+            "decoded tail carries the tone"
+        );
     }
 }
