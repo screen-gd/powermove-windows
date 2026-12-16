@@ -56,7 +56,8 @@ pub(crate) fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String>
     Ok(bytes)
 }
 
-#[cfg(test)]
+/// Decode the viewer's rendered fallback when a settled picture isn't available.
+#[cfg(any(test, windows))]
 pub(crate) fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);

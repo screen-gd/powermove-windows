@@ -638,14 +638,14 @@ fn open_editor_window(
                     let deadline = std::time::Instant::now()
                         + std::time::Duration::from_secs(20);
                     while expect_frame
-                        && host.borrow().presented_frame.borrow().is_none()
+                        && !host.borrow().has_presented_frame()
                         && std::time::Instant::now() < deadline
                     {
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(200))
                             .await;
                     }
-                    if expect_frame && host.borrow().presented_frame.borrow().is_none() {
+                    if expect_frame && !host.borrow().has_presented_frame() {
                         eprintln!(
                             "capture: no presented engine frame after the wait \
                              (viewer empty or no project open)"

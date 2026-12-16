@@ -2250,6 +2250,11 @@ impl NativeWindow {
 }
 
 impl Host {
+    /// Whether either viewer presentation path has a frame the capture can show.
+    pub(crate) fn has_presented_frame(&self) -> bool {
+        self.presented_gpu.borrow().is_some() || self.presented_frame.borrow().is_some()
+    }
+
     /// Whether the composition's canvas has focus; pending.
     pub fn composition_canvas_focused(&self) -> bool {
         false
@@ -2761,6 +2766,28 @@ mod tests {
             ),
             rx,
         )
+    }
+
+    #[test]
+    fn capture_accepts_gpu_and_cpu_frames() {
+        let (host, _) = test_host();
+        assert!(!host.has_presented_frame());
+        host.presented_gpu.replace(Some(gpui::WindowsSharedFrame {
+            texture: 1,
+            fence: 2,
+            value: 3,
+            generation: 4,
+            size: gpui::size(gpui::DevicePixels(1), gpui::DevicePixels(1)),
+        }));
+        assert!(host.has_presented_frame());
+        host.presented_gpu.replace(None);
+        assert!(!host.has_presented_frame());
+
+        let raw = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
+        host.presented_frame.replace(Some(std::sync::Arc::new(
+            gpui::RenderImage::new(vec![image::Frame::new(raw)]),
+        )));
+        assert!(host.has_presented_frame());
     }
 
     /// Contributed rows join the resolver, replace only their owner, and
