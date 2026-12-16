@@ -4491,6 +4491,7 @@ impl Editor {
                     &self.tool,
                     f32::from(viewport.width),
                     true,
+                    true,
                     &kit,
                     self.motion.values.as_ref(),
                     w,
@@ -7949,6 +7950,8 @@ impl Editor {
         // Windows draws its whole bar in GPUI; the strip's drag comes from
         // its `window_control_area` hitboxes, not `titlebar_band`.
         #[cfg(windows)]
+        let captions_replaced = toolbar_hidden && top_bar_cfg.is_some();
+        #[cfg(windows)]
         if let Some(host) = &self.host {
             crate::win::popup::drain(host, w, cx);
             root = root.child(crate::win::overlay::element(host.clone(), t.clone()));
@@ -7972,6 +7975,7 @@ impl Editor {
                 &self.tool,
                 f32::from(viewport.width),
                 false,
+                !captions_replaced,
                 &kit,
                 self.motion.values.as_ref(),
                 w,
@@ -8000,6 +8004,19 @@ impl Editor {
                 &component_state,
                 &component_interaction,
             ));
+        }
+        // A custom top rail replacing the hidden Windows title bar is padded
+        // away from the caption buttons, but its full-width surface is still
+        // painted after the toolbar. Re-assert the native hitboxes above it.
+        #[cfg(windows)]
+        if captions_replaced
+            && let Some(host) = &self.host
+        {
+            let (zoomed, ink) = {
+                let host = host.borrow();
+                (host.is_zoomed(), host.toolbar_ink.get() as f32)
+            };
+            root = root.child(crate::win_toolbar::caption_controls(zoomed, ink, m.titlebar, &t, w));
         }
         for (float_id, float_rect) in &self.chrome.floating_panels {
             if !float_rect.visible || pm_design::is_protected_ui_target(float_id).is_some() {
@@ -13154,6 +13171,7 @@ pub const CHROME_TOP_BAR: &str = "chrome.topBar";
 pub const CHROME_BOTTOM_BAR: &str = "chrome.bottomBar";
 pub const CHROME_LEFT_RAIL: &str = "chrome.leftRail";
 pub const CHROME_RIGHT_RAIL: &str = "chrome.rightRail";
+#[cfg(target_os = "macos")]
 const CHROME_TOP_BAR_TRAFFIC_LIGHT_INSET: f32 = 78.0;
 
 fn chrome_top_bar_leading_inset(
@@ -13163,10 +13181,30 @@ fn chrome_top_bar_leading_inset(
 ) -> f32 {
     let base = padding_x.unwrap_or(default_pad).max(0.);
     if toolbar_hidden {
-        base.max(CHROME_TOP_BAR_TRAFFIC_LIGHT_INSET)
+        #[cfg(target_os = "macos")]
+        {
+            base.max(CHROME_TOP_BAR_TRAFFIC_LIGHT_INSET)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            base
+        }
     } else {
         base
     }
+}
+
+fn chrome_top_bar_trailing_inset(
+    toolbar_hidden: bool,
+    padding_x: Option<f32>,
+    default_pad: f32,
+) -> f32 {
+    let base = padding_x.unwrap_or(default_pad).max(0.);
+    #[cfg(windows)]
+    if toolbar_hidden {
+        return base.max(crate::win_toolbar::CAPTION * 3.);
+    }
+    base
 }
 
 fn chrome_rail_inner_radius(tokens: &Tokens, outer_radius: f32, inset: f32) -> f32 {
@@ -13223,7 +13261,10 @@ impl Editor {
         let m = &t.metrics;
         let default_px = if horizontal { m.inset } else { m.gap };
         let default_py = if horizontal { t.space.xs } else { m.inset };
-        let pad_right = style.padding_x.unwrap_or(default_px).max(0.);
+        let mut pad_right = style.padding_x.unwrap_or(default_px).max(0.);
+        if target == CHROME_TOP_BAR {
+            pad_right = chrome_top_bar_trailing_inset(window_drag, style.padding_x, default_px);
+        }
         let pad_left = if target == CHROME_TOP_BAR {
             chrome_top_bar_leading_inset(window_drag, style.padding_x, default_px)
         } else {
@@ -13651,6 +13692,7 @@ mod chrome_rail_tests {
         });
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn chrome_top_bar_clears_traffic_lights_when_native_toolbar_hidden(cx: &mut TestAppContext) {
         assert_eq!(
@@ -13710,6 +13752,18 @@ mod chrome_rail_tests {
                 .expect("topBar plan");
             assert_eq!(plan.pad_left, 10.);
         });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn chrome_top_bar_clears_native_captions_when_toolbar_hidden() {
+        assert_eq!(chrome_top_bar_leading_inset(true, Some(10.), 12.), 10.);
+        assert_eq!(
+            chrome_top_bar_trailing_inset(true, Some(10.), 12.),
+            crate::win_toolbar::CAPTION * 3.
+        );
+        assert_eq!(chrome_top_bar_leading_inset(false, Some(10.), 12.), 10.);
+        assert_eq!(chrome_top_bar_trailing_inset(false, Some(10.), 12.), 10.);
     }
 
     #[gpui::test]

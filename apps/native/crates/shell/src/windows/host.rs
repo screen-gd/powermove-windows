@@ -11,7 +11,7 @@ use gpui::AppContext;
 use pm_design::Tokens;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -694,7 +694,7 @@ fn bind_panel_state(
 }
 
 /// A tool name or canonical id as its index in `host_model::TOOLS`.
-fn tool_index_from_name(name: &str) -> Option<usize> {
+pub(super) fn tool_index_from_name(name: &str) -> Option<usize> {
     match name.trim().to_ascii_lowercase().as_str() {
         "select" | "toolselect" => Some(0),
         "anchor" | "toolanchor" => Some(1),
@@ -751,6 +751,12 @@ pub struct Host {
     control_toolbar_mods: Vec<ExtensionToolbarMod>,
     /// The control plane's explicit toolbar order, when one is set.
     pub control_toolbar_order: Option<Vec<String>>,
+    /// Control-plane custom toolbar item descriptions (`ToolbarOverride::custom_items`).
+    pub control_toolbar_custom: Vec<serde_json::Value>,
+    /// Control-plane centered toolbar items (`None`: the declaration/default rule).
+    pub control_toolbar_centered: Option<Vec<String>>,
+    /// Actual painted toolbar item bounds in window points, rebuilt each frame.
+    pub toolbar_bounds: Rc<RefCell<BTreeMap<String, crate::layout::Rect>>>,
     /// Whether extension-contributed toolbar items are suppressed.
     pub hide_extension_items: Cell<bool>,
     /// Whether the toolbar band is visible (`ToolbarOverride::visible`).
@@ -969,6 +975,9 @@ impl Host {
             open_panels: Default::default(),
             control_toolbar_mods: Vec::new(),
             control_toolbar_order: None,
+            control_toolbar_custom: Vec::new(),
+            control_toolbar_centered: None,
+            toolbar_bounds: Rc::new(RefCell::new(BTreeMap::new())),
             hide_extension_items: Cell::new(false),
             toolbar_visible: Cell::new(true),
             toolbar_ink: Cell::new(1.),
@@ -1620,18 +1629,26 @@ impl Host {
     }
 
     /// The toolbar v4 extension's declaration. Windows stores it as the
-    /// chrome's ordering/visibility source; custom declared controls are a
-    /// Windows-port follow-up, while built-ins participate in the band.
+    /// chrome's ordering, visibility and custom-control source.
     pub fn set_toolbar_declaration(&mut self, declaration: Option<Vec<serde_json::Value>>) {
         *self.toolbar_declaration.borrow_mut() = declaration;
+        self.toolbar_bounds.borrow_mut().clear();
     }
 
     /// The toolbar visibility facts the interface tree reports. These are
     /// resolved from the same state the GPUI chrome draws, rather than from
     /// native toolbar items as on macOS.
     pub fn interface_toolbar_visibility(&self) -> std::collections::BTreeMap<String, bool> {
-        let mut out = std::collections::BTreeMap::new();
         let bar = self.toolbar_visible.get();
+        let painted = self.toolbar_bounds.borrow();
+        if !painted.is_empty() {
+            return painted
+                .keys()
+                .map(|id| (id.clone(), bar))
+                .collect();
+        }
+        drop(painted);
+        let mut out = std::collections::BTreeMap::new();
         let declaration = self.toolbar_declaration.borrow();
         let declared = |id: &str| {
             declaration.as_ref().is_none_or(|items| {
@@ -1642,11 +1659,16 @@ impl Host {
             })
         };
         let mod_hidden = |id: &str| {
-            self.toolbar_mods()
-                .iter()
-                .any(|patch| patch.target == id && patch.hidden == Some(true))
+            id != "settings"
+                && self
+                    .toolbar_mods()
+                    .iter()
+                    .any(|patch| patch.target == id && patch.hidden == Some(true))
         };
         let style_hidden = |id: &str| {
+            if id == "settings" {
+                return false;
+            }
             let class = match id {
                 "tools" => "segmented",
                 "add" => "menuButton",
@@ -1672,7 +1694,19 @@ impl Host {
             );
         }
         for item in self.ext_toolbar_items.borrow().iter() {
-            out.insert(item.id.clone(), bar && !self.hide_extension_items.get());
+            let zone = match item.zone.as_str() {
+                "leading" | "extToolbarLeading" => "extToolbarLeading",
+                "center" | "extToolbarCenter" => "extToolbarCenter",
+                "after-add" | "extToolbar" => "extToolbar",
+                _ => "extToolbarTrailing",
+            };
+            out.insert(
+                item.id.clone(),
+                bar && !self.hide_extension_items.get()
+                    && !mod_hidden(&item.id)
+                    && !mod_hidden(zone)
+                    && !mod_hidden(&item.zone),
+            );
         }
         if let Some(items) = declaration.as_ref() {
             for item in items {
@@ -1683,14 +1717,35 @@ impl Host {
                 }
             }
         }
+        for item in &self.control_toolbar_custom {
+            if let Some(id) = item.get("id").and_then(serde_json::Value::as_str)
+                && !out.contains_key(id)
+            {
+                out.insert(
+                    id.to_owned(),
+                    bar && item["visible"] != false && !mod_hidden(id),
+                );
+            }
+        }
         out
     }
 
-    /// Toolbar item bounds in window points. The Windows band is GPUI, not a
-    /// native toolbar with per-item views; layout-bound reporting is tracked
-    /// as a Windows-port gap, so no invented rectangles are reported.
+    /// Toolbar item bounds in window points, measured by the GPUI band during
+    /// prepaint. Hidden or clipped items simply have no rectangle.
     pub fn interface_toolbar_bounds(&self) -> std::collections::BTreeMap<String, serde_json::Value> {
-        std::collections::BTreeMap::new()
+        if !self.toolbar_visible.get() {
+            return std::collections::BTreeMap::new();
+        }
+        self.toolbar_bounds
+            .borrow()
+            .iter()
+            .map(|(id, r)| {
+                (
+                    id.clone(),
+                    serde_json::json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h}),
+                )
+            })
+            .collect()
     }
 
     /// A sheet asking for a workspace's name (the Mac's `workspace_sheet`):
@@ -2549,9 +2604,9 @@ impl Host {
     }
 
     /// Applies the control plane's toolbar override to the pieces the GPUI
-    /// toolbar owns: visibility, hidden labels/icons/tooltips/order, tool
-    /// segments and suppression of extension items. Settings is protected,
-    /// as on macOS. Custom native toolbar items remain a Windows follow-up.
+    /// toolbar owns: visibility, hidden labels/icons/tooltips/order, custom
+    /// items/centering, tool segments and suppression of extension items.
+    /// Settings is protected, as on macOS.
     pub fn apply_toolbar_override(&mut self, override_: &crate::control_plane::ToolbarOverride) {
         self.hide_extension_items
             .set(override_.hide_extension_items.unwrap_or(false));
@@ -2617,28 +2672,37 @@ impl Host {
             }
         }
         self.control_toolbar_mods = mods;
+        self.control_toolbar_custom = override_.custom_items.clone();
+        self.control_toolbar_centered = override_.centered.clone();
+        self.toolbar_bounds.borrow_mut().clear();
     }
 
     /// Extension toolbar mods merged under control-plane mods, exactly the
     /// precedence the macOS host uses. Hidden extension items also hide
     /// their mods, while explicit control-plane mods still apply.
     pub fn toolbar_mods(&self) -> Vec<ExtensionToolbarMod> {
-        let mut combined = Vec::new();
+        let mut combined: Vec<ExtensionToolbarMod> = Vec::new();
+        let mut merge = |patch: &ExtensionToolbarMod| {
+            if let Some(old) = combined.iter_mut().find(|item| item.target == patch.target) {
+                if patch.hidden.is_some() { old.hidden = patch.hidden; }
+                if patch.label.is_some() { old.label = patch.label.clone(); }
+                if patch.icon.is_some() { old.icon = patch.icon.clone(); }
+                if patch.tooltip.is_some() { old.tooltip = patch.tooltip.clone(); }
+                if patch.badge.is_some() { old.badge = patch.badge.clone(); }
+                if patch.order.is_some() { old.order = patch.order; }
+                if patch.segments.is_some() { old.segments = patch.segments.clone(); }
+            } else {
+                combined.push(patch.clone());
+            }
+        };
         if !self.hide_extension_items.get() {
-            combined.extend(
-                self.ext_toolbar_mods
-                    .borrow()
-                    .iter()
-                    .filter(|ext_mod| {
-                        !self
-                            .control_toolbar_mods
-                            .iter()
-                            .any(|control| control.target == ext_mod.target)
-                    })
-                    .cloned(),
-            );
+            for patch in self.ext_toolbar_mods.borrow().iter() {
+                merge(patch);
+            }
         }
-        combined.extend(self.control_toolbar_mods.iter().cloned());
+        for patch in &self.control_toolbar_mods {
+            merge(patch);
+        }
         combined
     }
 
@@ -2664,11 +2728,13 @@ impl Host {
     /// Extension toolbar items, read by the chrome band (`toolbar::chrome`).
     pub fn set_extension_toolbar(&mut self, items: &[crate::host_model::ExtensionToolbarItem]) {
         *self.ext_toolbar_items.borrow_mut() = items.to_vec();
+        self.toolbar_bounds.borrow_mut().clear();
     }
     /// Extension toolbar modifications (`hidden`/badge/label patches the
     /// chrome applies where a Mac item id maps onto a Windows piece).
     pub fn set_extension_toolbar_mods(&mut self, mods: &[crate::host_model::ExtensionToolbarMod]) {
         *self.ext_toolbar_mods.borrow_mut() = mods.to_vec();
+        self.toolbar_bounds.borrow_mut().clear();
     }
     /// Extension add-menu entries, appended to the + button's menu.
     pub fn set_extension_add_items(&mut self, entries: &[crate::host_model::ExtensionAddMenuItem]) {
@@ -2885,4 +2951,65 @@ mod tests {
         assert!(!host.keys.contains_key(&token));
         assert!(!host.resolver.busy());
     }
+
+    #[test]
+    fn toolbar_mods_merge_extension_and_control_field_by_field() {
+        let (mut host, _) = test_host();
+        host.set_extension_toolbar_mods(&[ExtensionToolbarMod {
+            target: "export".into(),
+            hidden: Some(true),
+            label: Some("Extension Export".into()),
+            tooltip: Some("Extension tip".into()),
+            ..Default::default()
+        }]);
+        let mut item_overrides = std::collections::BTreeMap::new();
+        item_overrides.insert(
+            "export".to_owned(),
+            crate::control_plane::ToolbarItemOverride {
+                hidden: Some(false),
+                badge: Some("2".into()),
+                ..Default::default()
+            },
+        );
+        host.apply_toolbar_override(&crate::control_plane::ToolbarOverride {
+            item_overrides,
+            ..Default::default()
+        });
+
+        let mods = host.toolbar_mods();
+        let export = mods.iter().find(|patch| patch.target == "export").unwrap();
+        assert_eq!(export.hidden, Some(false));
+        assert_eq!(export.label.as_deref(), Some("Extension Export"));
+        assert_eq!(export.tooltip.as_deref(), Some("Extension tip"));
+        assert_eq!(export.badge.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn toolbar_visibility_uses_painted_ids_and_protects_fallback_rules() {
+        let (mut host, _) = test_host();
+        host.apply_toolbar_override(&crate::control_plane::ToolbarOverride {
+            hidden: vec!["custom".into(), "settings".into()],
+            custom_items: vec![
+                serde_json::json!({"id":"custom","label":"Custom","command":"demo.custom"}),
+                serde_json::json!({"id":"invisible","label":"Invisible","command":"demo.invisible","visible":false}),
+            ],
+            ..Default::default()
+        });
+        let visibility = host.interface_toolbar_visibility();
+        assert_eq!(visibility.get("custom"), Some(&false));
+        assert_eq!(visibility.get("invisible"), Some(&false));
+        assert_eq!(visibility.get("settings"), Some(&true), "settings cannot be hidden");
+
+        host.toolbar_bounds.borrow_mut().insert(
+            "only".into(),
+            crate::layout::Rect { x: 4., y: 2., w: 20., h: 20. },
+        );
+        let visibility = host.interface_toolbar_visibility();
+        assert_eq!(visibility.keys().collect::<Vec<_>>(), ["only"]);
+        assert_eq!(visibility.get("only"), Some(&true));
+
+        host.set_extension_toolbar(&[]);
+        assert!(host.toolbar_bounds.borrow().is_empty(), "extension changes clear stale measurements");
+    }
+
 }
