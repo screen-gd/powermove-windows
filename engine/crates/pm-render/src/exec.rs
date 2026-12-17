@@ -43,6 +43,8 @@ pub(crate) struct Resolved {
     pub level2: Option<crate::sampling::Sampling>,
     /// The sampled source, with mips only when the draw can read them.
     pub pyramid: Option<crate::sampling::gpu::Pyramid>,
+    /// A fragment-program source, whose output may hold non-finite values.
+    pub patch_nonfinite: bool,
 }
 
 /// [`Resolved::source_edge`] of a draw by its matrix, UV window and whether
@@ -507,6 +509,7 @@ impl Exec<'_> {
                 plane: None,
                 level2: None,
                 pyramid: None,
+                patch_nonfinite: false,
             };
             self.resolve_content(encoder, plan, draw, &draw.content, region, &mut r);
             out.push(r);
@@ -921,6 +924,7 @@ impl Exec<'_> {
                     Source::Shader(shader) => match self.shader_source(encoder, shader) {
                         Ok((target, pooled)) => {
                             r.transient_source = true;
+                            r.patch_nonfinite = true;
                             // Legacy programs evaluate their authored formula in E.
                             // Decode the texels before linear-light reconstruction.
                             if self.working == WorkingEncoding::LinearLight && r.level2.is_some() {
@@ -1250,7 +1254,7 @@ impl Exec<'_> {
                     .unwrap_or_else(|| crate::sampling::gpu::affine3(&r.matrix));
                 let placement = crate::sampling::gpu::placement(matrix, r.uv)?;
                 let origin = region.map_or((0, 0), |g| (g.x, g.y));
-                let u = placement.uniform(
+                let mut u = placement.uniform(
                     r.uv,
                     r.alpha,
                     r.from_fbo,
@@ -1260,6 +1264,7 @@ impl Exec<'_> {
                     (fw, fh),
                     pyramid,
                 )?;
+                u.flags[0] = f32::from(r.patch_nonfinite && matches!(blend, PassBlend::Over));
                 let index = sample_uniforms.len();
                 sample_uniforms.push(u);
                 Some(index)
@@ -1471,6 +1476,12 @@ impl Exec<'_> {
                     pass.set_bind_group(0, &quad_bind, &[offset]);
                     bound.source(&mut pass, bind);
                     pass.draw(0..4, 0..1);
+                    if r.patch_nonfinite && matches!(blend, PassBlend::Over) {
+                        bound.pipeline(&mut pass, self.pipelines.resample.patch_pipeline(format));
+                        pass.set_bind_group(0, &quad_bind, &[offset]);
+                        bound.source(&mut pass, bind);
+                        pass.draw(0..4, 0..1);
+                    }
                 }
             } else if r.solid.is_some() {
                 bound.pipeline(

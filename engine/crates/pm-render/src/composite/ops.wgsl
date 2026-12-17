@@ -206,9 +206,14 @@ fn composite_color(source: vec4<f32>, d: vec4<f32>) -> vec4<f32> {
     var s = source;
     s.a *= op.f.x;
     s = vec4<f32>(s.rgb * op.f.x, s.a);
-    // A transparent source is the exact identity, including additive RGB.
+    // A transparent source or destination is the exact identity, including
+    // additive RGB. The general formula weights the blend color by zero
+    // here, which is exact for finite colors but not for a non-finite one.
     if (all(s == vec4<f32>(0.0))) {
         return d;
+    }
+    if (all(d == vec4<f32>(0.0))) {
+        return s;
     }
     var sc = vec3<f32>(0.0);
     if (s.a > 0.0001) {

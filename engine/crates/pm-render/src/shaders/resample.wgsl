@@ -32,6 +32,8 @@ struct Resample {
     // (x, y) relative to `origin`.
     edges: array<vec4<f32>, 5>,
     bounds: vec4<f32>,
+    // x: guard opaque non-finite pixels for an unblended patch pass.
+    flags: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> r: Resample;
@@ -288,6 +290,41 @@ fn resample_value(in: VsOut) -> vec4<f32> {
     return c * (cov * r.params.x);
 }
 
-@fragment fn fs_resample(in: VsOut) -> @location(0) vec4<f32> { return resample_value(in); }
+// Whether a color channel is finite, read from its bits rather than a
+// comparison a backend compiler may simplify away.
+fn pm_finite_channel(v: f32) -> bool {
+    return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
+}
+
+// An opaque non-finite pixel replaces whatever is beneath it. Hardware
+// blending clamps its infinities to the finite range on Direct3D even when
+// the destination factor is zero, so the guarded pass discards it and the
+// patch pass writes it without blending.
+fn pm_opaque_nonfinite(c: vec4<f32>) -> bool {
+    if (c.a != 1.0) {
+        return false;
+    }
+    return !pm_finite_channel(c.r) || !pm_finite_channel(c.g) || !pm_finite_channel(c.b);
+}
+
+fn resample_guarded_value(in: VsOut) -> vec4<f32> {
+    let c = resample_value(in);
+    if (r.flags.x > 0.5 && pm_opaque_nonfinite(c)) {
+        discard;
+    }
+    return c;
+}
+
+fn resample_patch_value(in: VsOut) -> vec4<f32> {
+    let c = resample_value(in);
+    if (!pm_opaque_nonfinite(c)) {
+        discard;
+    }
+    return c;
+}
+
+@fragment fn fs_resample(in: VsOut) -> @location(0) vec4<f32> { return resample_guarded_value(in); }
+@fragment fn fs_resample_patch(in: VsOut) -> @location(0) vec4<f32> { return resample_patch_value(in); }
 // RGBA16F targets store the nearest half (Metal's conversion truncates).
-@fragment fn fs_resample_half(in: VsOut) -> @location(0) vec4<f32> { return pm_scene_half_color(resample_value(in)); }
+@fragment fn fs_resample_half(in: VsOut) -> @location(0) vec4<f32> { return pm_scene_half_color(resample_guarded_value(in)); }
+@fragment fn fs_resample_patch_half(in: VsOut) -> @location(0) vec4<f32> { return pm_scene_half_color(resample_patch_value(in)); }
