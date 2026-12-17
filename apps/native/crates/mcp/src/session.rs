@@ -1150,7 +1150,11 @@ impl McpSession {
                 "This connection can only inspect the project."
             }));
         }
-        if session.context == "app" && session.project.is_none() && !catalog::permits("app", name) {
+        // A built-in run must verify its own UI changes, even without a project.
+        // This does not admit external clients or arbitrary panel captures.
+        let verifying_ui = session.internal && self.ui.unverified()
+            && name == "capture_panel" && args["panelId"] == "window";
+        if session.context == "app" && session.project.is_none() && !catalog::permits("app", name) && !verifying_ui {
             return Err(Error::invalid(
                 "This agent has no project attached. Open a project to use composition tools.",
             ));
