@@ -334,7 +334,18 @@ impl History {
             making.join("info/exclude"),
             ".git\nnode_modules/\n.DS_Store\n",
         )?;
+        #[cfg(not(windows))]
         fs::File::open(&making)?.sync_all()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&making)?
+                .sync_all()?;
+        }
         fs::rename(&making, &dir)?;
         gix::open_opts(&dir, gix::open::Options::isolated()).map_err(fail)
     }

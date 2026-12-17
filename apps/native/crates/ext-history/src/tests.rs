@@ -118,8 +118,9 @@ fn migration_gives_plain_folders_one_first_version_and_writes_nothing_in_them() 
     no_history_inside(&root);
     // The history sits outside the folder and names it as its work tree.
     let config = fs::read_to_string(history.root().join("local~alpha/config")).unwrap();
+    let worktree = a.display().to_string().replace('\\', "\\\\");
     assert!(
-        config.contains(&format!("worktree = \"{}\"", a.display())),
+        config.contains(&format!("worktree = \"{worktree}\"")),
         "{config}"
     );
 
@@ -333,7 +334,11 @@ fn recording_never_creates_changes_or_deletes_a_file_in_an_extension_folder() {
     #[cfg(unix)]
     std::os::unix::fs::symlink("/nonexistent", dev.join("link")).unwrap();
     #[cfg(windows)]
-    std::os::windows::fs::symlink_file("/nonexistent", dev.join("link")).unwrap();
+    if let Err(error) = std::os::windows::fs::symlink_file("/nonexistent", dev.join("link")) {
+        // Windows grants symbolic links only to elevated or developer-mode processes.
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+        assert_eq!(error.raw_os_error(), Some(ERROR_PRIVILEGE_NOT_HELD), "{error}");
+    }
     let before = (fingerprint(&plain), fingerprint(&dev));
     let history = History::new(profile.path());
     for _ in 0..2 {
