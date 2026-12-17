@@ -233,6 +233,7 @@ impl Tools {
             .ok_or_else(|| Error::conflict(GONE))
     }
 
+    /// Aero's compact project header. Values at the same index belong to one layer.
     pub fn context(&mut self) -> Result<Value> {
         let mut state = self.session.dispatch(
             "get_project_state",
@@ -240,10 +241,28 @@ impl Tools {
                 "indexOnly":true,"layerLimit":20
             }),
         )?;
+        // Send the index as columns so a 20-layer page pays for each field name once.
+        // Keep row order and include optional fields even when only a later layer has them.
+        let layers = state["layers"]
+            .as_array()
+            .ok_or_else(|| Error::invalid("Missing layer index"))?;
+        let mut columns = BTreeMap::new();
+        for (index, layer) in layers.iter().enumerate() {
+            for (key, value) in layer
+                .as_object()
+                .ok_or_else(|| Error::invalid("Invalid layer index"))?
+            {
+                let column = columns
+                    .entry(key)
+                    .or_insert_with(|| vec![Value::Null; layers.len()]);
+                column[index] = value.clone();
+            }
+        }
+        let layer_columns = json!(columns);
         Ok(json!({
             "composition": state["composition"].take(),
             "selection": state["selection"].take(),
-            "layers": state["layers"].take(),
+            "layerColumns": layer_columns,
             "layerCount": state["layerCount"].take(),
         }))
     }
