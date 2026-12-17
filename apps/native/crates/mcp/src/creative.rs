@@ -54,6 +54,15 @@ fn user_home() -> Option<PathBuf> {
     }
 }
 
+/// Whether two Windows home paths name the same directory, even when one was canonicalized.
+#[cfg(windows)]
+fn same_home(a: &Path, b: &Path) -> bool {
+    a == b || match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Windows' roaming application-data folder, when it is available.
 #[cfg(windows)]
 fn roaming_app_data(home: &Path) -> PathBuf {
@@ -456,7 +465,7 @@ pub(crate) mod bounded_fs {
                 continue;
             }
             let metadata = fs::symlink_metadata(&current)?;
-            if metadata.file_type().is_symlink() {
+            if crate::platform::is_reparse_point(&metadata) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "creative inventory path crosses a link",
@@ -475,9 +484,19 @@ pub(crate) mod bounded_fs {
         check_chain(path)?;
         let mut options = OpenOptions::new();
         options.read(true);
-        crate::platform::no_follow(&mut options);
+        if directory {
+            crate::platform::no_follow_directory(&mut options);
+        } else {
+            crate::platform::no_follow(&mut options);
+        }
         let file = options.open(path)?;
         let metadata = file.metadata()?;
+        if crate::platform::is_reparse_point(&metadata) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "creative inventory path is a link",
+            ));
+        }
         if directory && !metadata.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::NotADirectory,
@@ -492,15 +511,18 @@ pub(crate) mod bounded_fs {
     pub(super) fn entries_with_budget(path: &Path, budget: usize) -> io::Result<Vec<Entry>> {
         open(path, true)?;
         let mut found = Vec::new();
-        for item in fs::read_dir(path)? {
-            let item = item?;
-            // DirEntry::metadata does not traverse links: a swapped-in link is
-            // inventoried as neither file nor directory, matching O_NOFOLLOW.
-            let metadata = item.metadata()?;
-            if found.len() == budget {
+        for (index, item) in fs::read_dir(path)?.enumerate() {
+            if index == budget {
                 return Err(io::Error::other(
                     "Creative inventory directory exceeds the entry budget",
                 ));
+            }
+            let item = item?;
+            // DirEntry::metadata does not traverse links: reparse entries are
+            // left out entirely, matching O_NOFOLLOW.
+            let metadata = item.metadata()?;
+            if crate::platform::is_reparse_point(&metadata) {
+                continue;
             }
             let Ok(text) = item.file_name().into_string() else {
                 continue;
@@ -574,8 +596,17 @@ impl CreativePaths {
         #[cfg(windows)]
         {
             let under_home = self.home.join("AppData/Roaming/Adobe/After Effects");
-            if under_home.exists() || mac.exists() {
-                return if under_home.exists() { under_home } else { mac };
+            if user_home()
+                .as_deref()
+                .is_none_or(|actual| !same_home(actual, &self.home))
+                || under_home.exists()
+                || mac.exists()
+            {
+                return if !under_home.exists() && mac.exists() {
+                    mac
+                } else {
+                    under_home
+                };
             }
             return roaming_app_data(&self.home).join("Adobe/After Effects");
         }
@@ -589,8 +620,17 @@ impl CreativePaths {
         #[cfg(windows)]
         {
             let under_home = self.home.join("AppData/Roaming/Adobe/CEP/extensions");
-            if under_home.exists() || mac.exists() {
-                return if under_home.exists() { under_home } else { mac };
+            if user_home()
+                .as_deref()
+                .is_none_or(|actual| !same_home(actual, &self.home))
+                || under_home.exists()
+                || mac.exists()
+            {
+                return if !under_home.exists() && mac.exists() {
+                    mac
+                } else {
+                    under_home
+                };
             }
             return roaming_app_data(&self.home).join("Adobe/CEP/extensions");
         }

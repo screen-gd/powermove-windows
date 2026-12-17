@@ -26,6 +26,23 @@ pub(crate) fn no_follow(options: &mut OpenOptions) -> &mut OpenOptions {
     }
 }
 
+/// Makes `options` open a Windows directory itself: reparse points need the
+/// no-follow flag, while directories also need backup semantics.
+#[cfg(windows)]
+pub(crate) fn no_follow_directory(options: &mut OpenOptions) -> &mut OpenOptions {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    options.custom_flags(OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+}
+
+/// Whether Windows metadata belongs to any reparse point, including a junction.
+#[cfg(windows)]
+pub(crate) fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
 /// Makes `options` create owner-only files (0600 on Unix).
 pub(crate) fn private_file(options: &mut OpenOptions) -> &mut OpenOptions {
     #[cfg(unix)]

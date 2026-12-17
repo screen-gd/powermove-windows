@@ -120,10 +120,29 @@ fn render_bounds_and_workspace_paths_are_enforced() {
     std::fs::create_dir(&workspace).unwrap();
     std::fs::write(workspace.join("safe.png"), b"image").unwrap();
     std::fs::write(tmp.path().join("private.png"), b"outside").unwrap();
+    let external = tmp.path().join("external");
+    std::fs::create_dir(&external).unwrap();
+    std::fs::write(external.join("private.png"), b"outside").unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(tmp.path(), workspace.join("outside")).unwrap();
+    std::os::unix::fs::symlink(&external, workspace.join("outside")).unwrap();
     #[cfg(windows)]
-    std::os::windows::fs::symlink_dir(tmp.path(), workspace.join("outside")).unwrap();
+    {
+        let link = workspace.join("outside");
+        if let Err(error) = std::os::windows::fs::symlink_dir(&external, &link) {
+            if error.raw_os_error() == Some(1314) {
+                let status = std::process::Command::new("cmd")
+                    .args(["/D", "/C", "mklink", "/J"])
+                    .arg(&link)
+                    .arg(&external)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            } else {
+                panic!("create directory junction: {error}");
+            }
+        }
+        assert_eq!(std::fs::read(link.join("private.png")).unwrap(), b"outside");
+    }
     let context = effect_lab::Context {
         project: None,
         workspace: Some(workspace),

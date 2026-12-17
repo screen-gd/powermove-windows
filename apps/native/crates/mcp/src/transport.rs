@@ -411,7 +411,13 @@ fn descriptor_is_stale(bytes: &[u8]) -> bool {
         let address = (std::net::Ipv4Addr::LOCALHOST, port).into();
         // N3/N7: only an explicit refusal proves a recorded endpoint is gone.
         // Timeouts and other uncertain failures must not evict a possible owner.
-        return TcpStream::connect_timeout(&address, Duration::from_millis(250))
+        // Winsock retries a refused connect before surfacing ConnectionRefused.
+        let timeout = if cfg!(windows) {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_millis(250)
+        };
+        return TcpStream::connect_timeout(&address, timeout)
             .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused);
     }
     // An unusable record with neither owner nor endpoint cannot serve clients.

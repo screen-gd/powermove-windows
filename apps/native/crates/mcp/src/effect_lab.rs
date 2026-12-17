@@ -158,7 +158,8 @@ fn read_workspace_image(root: &Path, path: &Path) -> Result<Vec<u8>> {
     // (crate::platform). A rename can still race the checks.
     #[cfg(windows)]
     let parent = {
-        if !root.symlink_metadata()?.is_dir() {
+        let root_metadata = root.symlink_metadata()?;
+        if !root_metadata.is_dir() || crate::platform::is_reparse_point(&root_metadata) {
             return Err(outside());
         }
         let mut current = root.to_path_buf();
@@ -168,7 +169,7 @@ fn read_workspace_image(root: &Path, path: &Path) -> Result<Vec<u8>> {
             };
             current.push(name);
             let metadata = current.symlink_metadata().map_err(|_| outside())?;
-            if metadata.file_type().is_symlink()
+            if crate::platform::is_reparse_point(&metadata)
                 || (parts.peek().is_some() && !metadata.is_dir())
             {
                 return Err(outside());
@@ -206,6 +207,10 @@ fn read_workspace_image(root: &Path, path: &Path) -> Result<Vec<u8>> {
     }
     const MAX_BYTES: u64 = 32 * 1024 * 1024;
     let metadata = parent.metadata()?;
+    #[cfg(windows)]
+    if crate::platform::is_reparse_point(&metadata) {
+        return Err(outside());
+    }
     if !metadata.is_file() || metadata.len() > MAX_BYTES {
         return Err(Error::invalid(
             "Use a regular workspace image up to 32 MiB.",

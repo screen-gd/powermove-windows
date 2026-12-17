@@ -97,6 +97,8 @@ const SPECS: &[Spec] = &[
         installed: &[
             "/Applications/Visual Studio Code.app",
             "Library/Application Support/Code/User",
+            #[cfg(windows)]
+            "AppData/Roaming/Code/User",
         ],
         restart: "Reload VS Code to use it.",
     },
@@ -231,7 +233,11 @@ impl Registration {
             .ok_or_else(|| Error::invalid("Unknown agent app."))
     }
     fn file(&self, spec: &Spec) -> PathBuf {
-        self.home.join(config_path(spec))
+        self.home.join(
+            std::path::Path::new(config_path(spec))
+                .components()
+                .collect::<PathBuf>(),
+        )
     }
     pub fn inspect(&self) -> Value {
         json!({"clients":SPECS.iter().map(|s|{

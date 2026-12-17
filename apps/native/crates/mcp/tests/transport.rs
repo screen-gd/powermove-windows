@@ -12,6 +12,8 @@ use std::{
     process::Command,
     sync::{Arc, Barrier},
 };
+#[path = "../../../test-support/python.rs"]
+mod python;
 
 struct Connection;
 impl ToolConnection for Connection {
@@ -94,7 +96,11 @@ fn descriptor(pid: u32, port: u16) -> Vec<u8> {
     .unwrap()
 }
 fn exited_pid() -> u32 {
-    let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--list", "__no_such_test"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
     let pid = child.id();
     assert!(child.wait().unwrap().success());
     pid
@@ -675,31 +681,41 @@ fn headless_handoff_refusal_keeps_server_alive() {
 }
 
 #[test]
-fn legacy_headless_descriptor_without_role_is_stopped_but_non_mcp_process_is_untouched() {
+fn legacy_headless_handoff_only_stops_recognized_owners() {
     use pm_mcp::transport::{HandoffOutcome, request_headless_handoff};
     use std::time::Duration;
 
+    let interpreter = python::executable();
     // 1. Legacy descriptor (no `role` field) owned by a same-user `--powermove-mcp` process.
     let profile = Profile::new();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
-    let mut legacy_mcp = Command::new("python3")
+    let mut legacy_mcp = Command::new(interpreter)
         .args(["-c", "import time; time.sleep(30)", "--powermove-mcp"])
         .spawn()
         .unwrap();
     profile.write(&descriptor(legacy_mcp.id(), port));
-    assert_eq!(
-        request_headless_handoff(&profile.0, Duration::from_secs(2)).unwrap(),
-        HandoffOutcome::HandedOff
-    );
-    let status = legacy_mcp.wait().unwrap();
-    assert!(!status.success(), "legacy MCP process should be terminated");
-    assert!(!profile.descriptor().exists());
+    let outcome = request_headless_handoff(&profile.0, Duration::from_secs(2)).unwrap();
+    #[cfg(unix)]
+    {
+        assert_eq!(outcome, HandoffOutcome::HandedOff);
+        let status = legacy_mcp.wait().unwrap();
+        assert!(!status.success(), "legacy MCP process should be terminated");
+        assert!(!profile.descriptor().exists());
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(outcome, HandoffOutcome::NoHeadlessHost);
+        assert!(legacy_mcp.try_wait().unwrap().is_none());
+        assert!(profile.descriptor().exists());
+        let _ = legacy_mcp.kill();
+        let _ = legacy_mcp.wait();
+    }
 
     // 2. Legacy descriptor (no `role` field) owned by a non-MCP process (e.g. legacy GUI app)
     //    must never be terminated.
     let profile = Profile::new();
-    let mut gui_like = Command::new("python3")
+    let mut gui_like = Command::new(interpreter)
         .args(["-c", "import time; time.sleep(30)", "--gui"])
         .spawn()
         .unwrap();

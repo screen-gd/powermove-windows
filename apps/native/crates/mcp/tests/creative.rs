@@ -597,7 +597,30 @@ fn mcp_bodies_use_real_inventory_without_changing_kernel_or_edit_baseline() {
         "ready"
     );
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+#[test]
+fn windows_layout_and_application_scripts_are_inventoried() {
+    let f = Fixture::new();
+    f.write(
+        "home/AppData/Roaming/Adobe/After Effects/24.9/Adobe After Effects 24.9 Prefs.txt",
+        "\"Current Workspace2\" = \"Synthetic\"",
+    );
+    f.write(
+        "home/AppData/Roaming/Adobe/After Effects/24.9/ModifiedWorkspaces/layout.xml",
+        workspace("Synthetic"),
+    );
+    f.write(
+        "applications/Adobe After Effects Synthetic/Support Files/Scripts/ScriptUI Panels/Bundled.jsx",
+        "Synthetic bundle",
+    );
+    let value = f
+        .reader
+        .workspace(&json!({"appId":"after-effects"}))
+        .unwrap();
+    assert_eq!(value["installedTools"]["tools"][0]["name"], "Bundled.jsx");
+    assert_eq!(value["version"], "24.9");
+}
+#[cfg(not(any(target_os = "macos", windows)))]
 #[test]
 fn linux_default_reports_actual_unsupported_platform_with_tagged_precedence() {
     let reader = CreativeReader::default();
