@@ -13200,6 +13200,8 @@ fn chrome_top_bar_trailing_inset(
     default_pad: f32,
 ) -> f32 {
     let base = padding_x.unwrap_or(default_pad).max(0.);
+    #[cfg(not(windows))]
+    let _ = toolbar_hidden;
     #[cfg(windows)]
     if toolbar_hidden {
         return base.max(crate::win_toolbar::CAPTION * 3.);

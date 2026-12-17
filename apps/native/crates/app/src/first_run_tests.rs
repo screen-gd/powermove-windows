@@ -2437,7 +2437,7 @@ fn capture_onboarding_steps() {
     for (name, frame) in onboarding_review_frames(&accounts) {
         // The sent request's editor, a few seconds into generating.
         let clock = if name.contains("sent") || name.contains("on-it") { 3.2 } else { 1. };
-        let render = |_| {
+        let render = || {
             let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
             let m = tokens.metrics;
             let mut cx = HeadlessAppContext::with_platform(
@@ -2476,9 +2476,9 @@ fn capture_onboarding_steps() {
                 .unwrap();
         };
         #[cfg(target_os = "macos")]
-        objc2::rc::autoreleasepool(render);
+        objc2::rc::autoreleasepool(|_| render());
         #[cfg(windows)]
-        render(());
+        render();
     }
 }
 

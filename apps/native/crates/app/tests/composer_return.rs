@@ -200,7 +200,7 @@ fn check(name: &str, app: &NSApplication, window: &NSWindow, c: &Composer) {
     println!("composer_return: {name}: ok");
 }
 
-fn run() {
+pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("the test binary keeps the main thread");
     let app = NSApplication::sharedApplication(mtm);
     // No Dock icon, never in front of anyone.
