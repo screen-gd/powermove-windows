@@ -1035,7 +1035,7 @@ fn video_color(
                     && (!sequence || interp.tone_mapping.is_some() || v.color.hdr_frames.is_some())
             })
             .map(|automatic| {
-                reading
+                let tone = reading
                     .tone_map
                     .filter(|t| t.transfer == desc.transfer)
                     .unwrap_or(ToneMap {
@@ -1043,7 +1043,16 @@ fn video_color(
                         peak_nits: pm_media::interpret::camera_log_peak(desc.transfer)
                             .unwrap_or(1000.0),
                         method: interp.tone_mapping.unwrap_or(automatic),
-                    })
+                    });
+                // A tagged sequence carries the light of stills. Apply their
+                // perceptual default, not the reference curve for HDR video.
+                #[cfg(windows)]
+                if sequence && v.color.hdr_frames.is_some() && is_hdr_signal(desc.transfer)
+                    && interp.tone_mapping.is_none()
+                {
+                    return ToneMap { method: pm_media::interpret::DEFAULT_TONE_MAPPING, ..tone };
+                }
+                tone
             }),
         chromaticities: None,
         power: None,
