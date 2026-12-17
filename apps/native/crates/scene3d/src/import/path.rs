@@ -130,7 +130,7 @@ pub(super) fn relative_reference(uri: &str) -> Result<String> {
         .replace('\\', "/");
     let p = Path::new(&name);
     if name.contains([':', '\0'])
-        || p.is_absolute()
+        || p.has_root()
         || p.components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
@@ -138,11 +138,16 @@ pub(super) fn relative_reference(uri: &str) -> Result<String> {
             "Model companions must be relative files beside the model".into(),
         ));
     }
-    let relative: std::path::PathBuf = p.components().collect();
-    if relative.as_os_str().is_empty() {
+    // ZIP names use / even on Windows.
+    let relative = p
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    if relative.is_empty() {
         return Err(Error("Missing model companion filename".into()));
     }
-    Ok(relative.to_string_lossy().into_owned())
+    Ok(relative)
 }
 pub fn prepare(path: &Path) -> Result<Prepared> {
     if let Some(message) = unsupported(path) {
