@@ -30,13 +30,7 @@ fn level(i: usize) -> f64 {
 }
 
 fn ffmpeg() -> std::path::PathBuf {
-    std::env::var_os("PM_FFMPEG_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg")
+    support::ffmpeg_tool("ffmpeg")
 }
 
 /// A 20-frame 64 × 64 H.264 clip at `fps`, frame `i` at [`level`].
@@ -50,15 +44,9 @@ fn steps_clip(path: &std::path::Path, fps: u32) {
     let mut child = std::process::Command::new(ffmpeg())
         .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24"])
         .args(["-s", &format!("{SIDE}x{SIDE}"), "-r", &fps.to_string()])
-        .args([
-            "-i",
-            "pipe:0",
-            "-c:v",
-            "h264_videotoolbox",
-            "-allow_sw",
-            "1",
-        ])
-        .args(["-b:v", "8M", "-pix_fmt", "yuv420p"])
+        .args(["-i", "pipe:0"])
+        .args(support::h264_encoder_args())
+        .args(["-pix_fmt", "yuv420p"])
         .args(["-color_primaries", "bt709", "-color_trc", "bt709"])
         .args(["-colorspace", "bt709"])
         .arg(path)

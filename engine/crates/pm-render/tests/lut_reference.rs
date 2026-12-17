@@ -412,10 +412,7 @@ fn values_outside_the_domain_clamp_for_the_lookup_and_keep_the_tables_output() {
 }
 
 fn ffmpeg() -> std::path::PathBuf {
-    std::path::PathBuf::from(
-        std::env::var_os("PM_FFMPEG_DIR").expect("source engine/env.sh before this test"),
-    )
-    .join("bin/ffmpeg")
+    support::ffmpeg_tool("ffmpeg")
 }
 
 /// A path as a filter option's value. The option is quoted because Windows

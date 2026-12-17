@@ -16,6 +16,11 @@ pub mod text_group_reference;
 pub mod text_mask_reference;
 pub mod text_reference;
 
+#[path = "../../../../tests/media_paths.rs"]
+mod media_paths;
+#[allow(unused_imports)]
+pub use media_paths::{ffmpeg_tool, media_corpus};
+
 use std::path::{Path, PathBuf};
 
 use pm_model::Document;
@@ -25,9 +30,52 @@ use sha2::{Digest, Sha256};
 /// The repository root (for fixture media).
 pub fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .canonicalize()
+        .ancestors()
+        .nth(3)
         .unwrap()
+        .to_path_buf()
+}
+
+/// FFmpeg arguments that encode the test H.264 clips on this platform.
+pub fn h264_encoder_args() -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    {
+        &["-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M"]
+    }
+    #[cfg(windows)]
+    {
+        &["-c:v", "h264_mf", "-b:v", "8M"]
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        &["-c:v", "libx264", "-b:v", "8M"]
+    }
+}
+
+/// FFmpeg arguments that encode the test ProRes 4444 clips on this platform.
+pub fn prores_4444_encoder_args() -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    {
+        &[
+            "-c:v",
+            "prores_videotoolbox",
+            "-profile:v",
+            "4444",
+            "-pix_fmt",
+            "p416le",
+        ]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        &[
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "4444",
+            "-pix_fmt",
+            "yuva444p10le",
+        ]
+    }
 }
 
 /// The newest capture whose id starts with `prefix`, by its manifest's

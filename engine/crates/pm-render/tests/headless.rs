@@ -1038,6 +1038,7 @@ fn frame_time_at_1080p() {
 
 /// A binary Netpbm (PPM) of `w` × `h` (a container the renderer does not
 /// draw: it decodes, through ImageIO, as an unrecognized format).
+#[cfg(target_os = "macos")]
 fn ppm(w: u16, h: u16) -> Vec<u8> {
     let mut b = format!("P6\n{w} {h}\n255\n").into_bytes();
     b.extend(std::iter::repeat_n(0x80u8, w as usize * h as usize * 3));
@@ -1077,12 +1078,23 @@ fn exec_time_unsupported_media_leaves_the_target_untouched() {
         rendered.failures
     );
     let before = pm_gpu::readback::read_raw(r.device(), r.queue(), &target.texture).unwrap();
-    // The document records a PNG; the file is a PPM: only the media probe
-    // at exec time can tell.
+    // The document records a PNG; the file's bytes are not what it records:
+    // only the media probe at exec time can tell.
     let dir = std::env::temp_dir().join(format!("pm-render-exec-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let still = dir.join("still.png");
-    std::fs::write(&still, ppm(160, 90)).unwrap();
+    #[cfg(target_os = "macos")]
+    let (bytes, reason) = (ppm(160, 90), "stills of an unrecognized format");
+    // WIC cannot decode PPM. Use a decodable AVIF with an unsupported
+    // SMPTE 240M transfer to reach the same exec-time rejection.
+    #[cfg(windows)]
+    let (bytes, reason) = {
+        let mut bytes = std::fs::read(repo_root().join("engine/fixtures/still.avif")).unwrap();
+        let pos = bytes.windows(4).position(|w| w == b"nclx").unwrap() + 4;
+        bytes[pos..pos + 6].copy_from_slice(&[0, 1, 0, 7, 0, 1]);
+        (bytes, "AVIF stills with color primaries 1, transfer 7 and matrix 1")
+    };
+    std::fs::write(&still, bytes).unwrap();
     let mut bad = MapResolver {
         paths: resolver.paths.clone(),
         ..Default::default()
@@ -1102,7 +1114,7 @@ fn exec_time_unsupported_media_leaves_the_target_untouched() {
         .expect("an unsupported frame");
     assert!(
         matches!(&err, pm_render::RenderError::Unsupported(u)
-            if u.iter().any(|u| u.feature == Feature::Media("stills of an unrecognized format".into()))),
+            if u.iter().any(|u| u.feature == Feature::Media(reason.into()))),
         "{err:?}"
     );
     let after = pm_gpu::readback::read_raw(r.device(), r.queue(), &target.texture).unwrap();
@@ -1125,13 +1137,7 @@ fn exec_time_unsupported_media_leaves_the_target_untouched() {
 
 /// A two-second 160 × 90 H.264 clip of one color, tagged BT.709.
 fn solid_clip(path: &std::path::Path, color: &str) {
-    let bin = std::env::var_os("PM_FFMPEG_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg");
+    let bin = support::ffmpeg_tool("ffmpeg");
     let source = format!("color=c={color}:size=160x90:rate=30:duration=2");
     let ok = std::process::Command::new(bin)
         .args(["-v", "error", "-y", "-f", "lavfi", "-i", &source])
