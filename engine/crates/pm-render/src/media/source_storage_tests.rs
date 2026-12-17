@@ -1735,6 +1735,20 @@ fn three_video_instances_reuse_converted_targets_and_retire_after_a_cut() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/video/h264-709-limited.mp4");
     let mut media = MediaCache::new(&gpu.device);
     media.trim_frames(1);
+    // Cache reuse is the behavior under test, not decoder startup speed.
+    // Decode the frames exactly before playback begins: D3D12's first shader
+    // compile and hardware decoder setup can otherwise consume the five-second
+    // allowance and correctly answer the later instances with stand-ins.
+    let source = media.source(&path).unwrap();
+    for instance in 0..3u64 {
+        for frame in 0..3usize {
+            media
+                .viewer
+                .fetch(&source, instance, instance as usize * 7 + frame, Want::Exact)
+                .unwrap();
+        }
+    }
+    pipelines.source(wgpu::TextureFormat::Rgba16Float);
     let mut seen = Vec::new();
     for frame in 0u32..3 {
         media.playback = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
@@ -1762,7 +1776,10 @@ fn three_video_instances_reuse_converted_targets_and_retire_after_a_cut() {
                 )
                 .unwrap()
                 .unwrap();
-            assert!(targets.iter().all(|other| other != &t.texture));
+            assert!(
+                targets.iter().all(|other| other != &t.texture),
+                "frame {frame} instance {instance} reuses a live target"
+            );
             if frame > 0 {
                 assert!(seen.contains(&t.texture));
             }

@@ -1516,6 +1516,10 @@ pub struct MediaCache {
     /// are submitted, so their storage can be overwritten on this queue.
     free_frames: Vec<Target>,
     importer: Option<DecodeImporter>,
+    /// Uploaded decoded-plane textures read by commands not yet flushed.
+    /// They become reusable only after submission (Windows upload order).
+    #[cfg(not(target_os = "macos"))]
+    input_planes_read: Vec<wgpu::Texture>,
     images: BTreeMap<ImageKey, Target>,
     image_seen: BTreeMap<ImageKey, u64>,
     image_budget: u64,
@@ -1619,6 +1623,8 @@ impl MediaCache {
             interrupt: None,
             free_frames: Vec::new(),
             importer: DecodeImporter::new(device).ok(),
+            #[cfg(not(target_os = "macos"))]
+            input_planes_read: Vec::new(),
             images: BTreeMap::new(),
             image_seen: BTreeMap::new(),
             image_budget: 48 << 20,
@@ -1646,6 +1652,16 @@ impl MediaCache {
             bytes: 0,
             hdr_light: false,
         }
+    }
+
+    /// Finishes with an imported frame whose reads are recorded. Windows
+    /// keeps its upload textures aside until `flush` marks those commands
+    /// submitted; Metal textures alias the decoder's memory and drop here.
+    fn retire_imported(&mut self, imported: ImportedFrame) {
+        #[cfg(not(target_os = "macos"))]
+        self.input_planes_read.extend(imported.textures);
+        #[cfg(target_os = "macos")]
+        drop(imported);
     }
 
     /// The working texture of a still, read with the asset's Interpret
@@ -1868,7 +1884,7 @@ impl MediaCache {
         }
         // The decoded pixels must outlive the commands reading them; the
         // imported textures hold the frame until wgpu releases them.
-        drop(imported);
+        self.retire_imported(imported);
         if !still.oriented {
             let orient = self.orient.get_or_insert_with(|| Orient::new(device));
             target = orient.run(
@@ -2547,8 +2563,10 @@ impl MediaCache {
                 false,
             )
         };
-        drop(imported);
-        drop(held);
+        self.retire_imported(imported);
+        for frame in held {
+            self.retire_imported(frame);
+        }
         self.next_texture_revision += 1;
         self.frames.insert(
             key,
@@ -3043,6 +3061,8 @@ impl MediaCache {
         self.applied_video_lease = None;
         self.idle_media = true;
         self.service.pool().trim(0);
+        #[cfg(not(target_os = "macos"))]
+        self.input_planes_read.clear();
         // The importer's reusable normalization textures go too (about
         // 150 MB for UHD); playing again allocates them on its first frame.
         if let Some(importer) = &self.importer {
@@ -3106,8 +3126,12 @@ impl MediaCache {
     /// drawn now; the submitted commands own what they read).
     pub fn flush(&mut self) {
         self.source_uniforms.reset();
+        #[cfg(not(target_os = "macos"))]
+        let input_planes = std::mem::take(&mut self.input_planes_read);
         if let Some(i) = &self.importer {
             i.flush_cache();
+            #[cfg(not(target_os = "macos"))]
+            i.recycle_input(input_planes);
         }
         let epoch = self.frame_epoch;
         let current: u64 = self

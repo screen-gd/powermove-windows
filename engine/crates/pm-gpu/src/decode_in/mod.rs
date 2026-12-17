@@ -32,7 +32,9 @@ use objc2_metal::{
 };
 #[cfg(target_os = "macos")]
 use pm_media::apple::cf::*;
-use pm_media::frame::{DecodedFrame, Layout, PixelFormat, Pixels, PlaneFormat};
+use pm_media::frame::{DecodedFrame, Layout, PixelFormat, PlaneFormat};
+#[cfg(target_os = "macos")]
+use pm_media::frame::Pixels;
 use pm_protocol::color::ColorDescription;
 use pm_protocol::common::{PixelRect, Size};
 use pm_protocol::interop::DecodedFrameDesc;
@@ -204,12 +206,27 @@ pub struct DecodeImporter {
     /// normalizes into about 150 MB, and fresh allocations each frame cost
     /// more than the passes (docs/engine/scrub.md).
     free: std::sync::Mutex<Vec<wgpu::Texture>>,
+    /// Uploaded decoded-plane textures handed back after their submitted
+    /// reads (Windows). Direct3D cannot alias decoder memory, so playback
+    /// otherwise allocates three textures per frame per layer.
+    #[cfg(not(target_os = "macos"))]
+    input_free: std::sync::Mutex<Vec<wgpu::Texture>>,
 }
 
 /// Normalized textures kept for reuse (count and byte ceiling so UHD
 /// normalization textures cannot hoard hundreds of megabytes).
 const FREE_TEXTURES: usize = 4;
 const FREE_TEXTURE_BYTES: u64 = 128 << 20;
+/// Uploaded decoded-plane textures kept for reuse on Windows. Their memory
+/// is transient scratch, unlike the converted frames the media cache keeps.
+#[cfg(not(target_os = "macos"))]
+const INPUT_FREE_TEXTURE_BYTES: u64 = 96 << 20;
+
+#[cfg(not(target_os = "macos"))]
+fn texture_bytes(t: &wgpu::Texture) -> u64 {
+    let bpp = t.format().block_copy_size(None).unwrap_or(0) as u64;
+    t.width() as u64 * t.height() as u64 * bpp
+}
 
 /// An `MTLBuffer` over one pool slot, cached on the slot.
 #[cfg(target_os = "macos")]
@@ -302,6 +319,8 @@ impl DecodeImporter {
                 wgpu::TextureUsages::STORAGE_BINDING,
             ),
             free: std::sync::Mutex::new(Vec::new()),
+            #[cfg(not(target_os = "macos"))]
+            input_free: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -432,15 +451,26 @@ impl DecodeImporter {
                         height: h,
                         depth_or_array_layers: 1,
                     };
-                    let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("decoded plane"),
-                        size,
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                        view_formats: &[],
+                    let texture = {
+                        let mut free = self.input_free.lock().unwrap();
+                        free.iter()
+                            .position(|t| {
+                                t.width() == w && t.height() == h && t.format() == format
+                            })
+                            .map(|i| free.swap_remove(i))
+                    }
+                    .unwrap_or_else(|| {
+                        self.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("decoded plane"),
+                            size,
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                | wgpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                        })
                     });
                     let row = w as usize * format.block_copy_size(None).unwrap_or(4) as usize;
                     // SAFETY: the plane holds `height` rows of `stride` bytes,
@@ -842,6 +872,23 @@ impl DecodeImporter {
         }
     }
 
+    /// Hands uploaded decoded-plane textures back once every command that
+    /// read them has been submitted. Uploads are queue operations rather
+    /// than commands in the reader's encoder, so reuse before submission
+    /// could overwrite texels the not-yet-submitted conversion still reads.
+    #[cfg(not(target_os = "macos"))]
+    pub fn recycle_input(&self, textures: Vec<wgpu::Texture>) {
+        if textures.is_empty() {
+            return;
+        }
+        let mut free = self.input_free.lock().unwrap();
+        free.extend(textures);
+        while free.len() > 1 && free.iter().map(texture_bytes).sum::<u64>() > INPUT_FREE_TEXTURE_BYTES
+        {
+            free.remove(0);
+        }
+    }
+
     /// Releases CoreVideo's texture cache entries no longer in use.
     pub fn flush_cache(&self) {
         #[cfg(target_os = "macos")]
@@ -855,6 +902,8 @@ impl DecodeImporter {
     /// texture cache entries. The next normalization allocates again.
     pub fn release_free(&self) {
         self.free.lock().unwrap().clear();
+        #[cfg(not(target_os = "macos"))]
+        self.input_free.lock().unwrap().clear();
         self.flush_cache();
     }
 
