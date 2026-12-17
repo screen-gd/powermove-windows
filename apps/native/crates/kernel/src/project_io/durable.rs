@@ -285,7 +285,32 @@ impl HeldFile {
         });
         linked.then(|| PathBuf::from(std::ffi::OsString::from_vec(buf)))
     }
-    #[cfg(not(target_os = "macos"))]
+    /// Follow the held file across a same-volume move. `moved` verifies the name, identity and bytes.
+    #[cfg(windows)]
+    pub(crate) fn current_path(&self) -> Option<PathBuf> {
+        use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+        let mut buf = vec![0u16; 512];
+        loop {
+            // SAFETY: the held file is live and buf has the requested capacity in WCHARs.
+            let n = unsafe {
+                GetFinalPathNameByHandleW(
+                    self.file.as_raw_handle(),
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    0,
+                )
+            } as usize;
+            if n == 0 {
+                return None;
+            }
+            if n < buf.len() {
+                return Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])));
+            }
+            buf.resize(n + 1, 0);
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub(crate) fn current_path(&self) -> Option<PathBuf> {
         None
     }
@@ -521,10 +546,9 @@ pub(crate) fn is_document_place(path: &Path) -> bool {
         return false;
     }
     #[cfg(windows)]
-    if windows_private_roots()
-        .iter()
-        .any(|root| path.starts_with(root))
-    {
+    if windows_private_roots().iter().any(|root| {
+        path.starts_with(root) || root.canonicalize().is_ok_and(|real| path.starts_with(real))
+    }) {
         return false;
     }
     let Some(folder) = path.parent() else {
@@ -536,6 +560,7 @@ pub(crate) fn is_document_place(path: &Path) -> bool {
         };
         let name = name.to_string_lossy();
         name.starts_with('.')
+            || (cfg!(windows) && name.eq_ignore_ascii_case("$Recycle.Bin"))
             || Path::new(&*name)
                 .extension()
                 .and_then(OsStr::to_str)
@@ -3664,8 +3689,19 @@ mod tests {
             ));
         }
         #[cfg(windows)]
-        for root in windows_private_roots() {
-            assert!(!is_document_place(&root.join("x/cut.pmv")), "{root:?}");
+        {
+            for root in windows_private_roots() {
+                assert!(!is_document_place(&root.join("x/cut.pmv")), "{root:?}");
+                if let Ok(real) = root.canonicalize() {
+                    assert!(
+                        !is_document_place(&real.join("x/cut.pmv")),
+                        "canonical {real:?}"
+                    );
+                }
+            }
+            assert!(!is_document_place(Path::new(
+                "C:\\$Recycle.Bin\\S-1-5-18\\cut.pmv"
+            )));
         }
     }
 

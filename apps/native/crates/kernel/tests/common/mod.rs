@@ -10,20 +10,37 @@ use pm_kernel::{DocumentStore, ProjectIoError, SaveReceipt};
 pub struct TempDir(pub PathBuf);
 
 impl TempDir {
-    pub fn new(tag: &str) -> TempDir {
+    fn under(base: &Path, tag: &str) -> TempDir {
         use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = base.join(format!(
             "pm-kernel-{tag}-{}-{nanos}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         TempDir(dir)
+    }
+
+    pub fn new(tag: &str) -> TempDir {
+        Self::under(&std::env::temp_dir(), tag)
+    }
+
+    /// Windows' temp folder is inside private AppData, so files a save must
+    /// follow need a document-like folder outside it.
+    pub fn documents(tag: &str) -> TempDir {
+        #[cfg(windows)]
+        {
+            Self::under(Path::new(env!("CARGO_TARGET_TMPDIR")), tag)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::new(tag)
+        }
     }
 
     pub fn path(&self, name: &str) -> PathBuf {

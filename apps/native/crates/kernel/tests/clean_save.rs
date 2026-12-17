@@ -196,7 +196,7 @@ fn an_outside_write_then_save_writes() {
 #[test]
 fn a_file_changed_on_disk_then_save_writes() {
     // Touched: same bytes, a new modified time.
-    let root = TempDir::new("clean-save-touched");
+    let root = TempDir::documents("clean-save-touched");
     let (mut k, s) = fixture(&root);
     let path = root.path("project.pmv");
     let before = on_disk(&path);

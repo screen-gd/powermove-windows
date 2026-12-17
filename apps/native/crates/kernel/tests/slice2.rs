@@ -866,7 +866,7 @@ fn saved_name(file: &Path) -> Option<String> {
 /// As writes a complete file from what the session holds.
 #[test]
 fn a_file_renamed_moved_or_deleted_while_open_can_still_be_saved() {
-    let dir = common::TempDir::new("follow");
+    let dir = common::TempDir::documents("follow");
     fs::create_dir_all(dir.path("job")).unwrap();
     fs::create_dir_all(dir.path("archive")).unwrap();
     let file = dir.path("job/cut.pmv");
@@ -5810,7 +5810,7 @@ fn saves_on_real_volumes_replace_the_file_in_place() {
 #[test]
 fn a_file_moved_into_a_bundle_or_hidden_folder_is_not_saved_into_silently() {
     for place in ["Tool.app/Contents/Resources", ".cache/items"] {
-        let dir = common::TempDir::new("follow-boundary");
+        let dir = common::TempDir::documents("follow-boundary");
         fs::create_dir_all(dir.path("job")).unwrap();
         fs::create_dir_all(dir.path(place)).unwrap();
         let file = dir.path("job/cut.pmv");
@@ -5844,7 +5844,7 @@ fn a_file_moved_into_a_bundle_or_hidden_folder_is_not_saved_into_silently() {
         );
     }
     // An ordinary folder with a dot in its name is a place like any other.
-    let dir = common::TempDir::new("follow-dotted");
+    let dir = common::TempDir::documents("follow-dotted");
     fs::create_dir_all(dir.path("job")).unwrap();
     fs::create_dir_all(dir.path("2026.11 final v1.2")).unwrap();
     let file = dir.path("job/cut.pmv");
@@ -5870,7 +5870,7 @@ fn a_file_moved_into_a_bundle_or_hidden_folder_is_not_saved_into_silently() {
 /// write its media again.
 #[test]
 fn a_file_renamed_again_before_its_save_runs_can_still_be_saved() {
-    let dir = common::TempDir::new("renamed-twice");
+    let dir = common::TempDir::documents("renamed-twice");
     fs::create_dir_all(dir.path("job")).unwrap();
     let first = dir.path("job/a.pmv");
     fs::copy(common::ts_fixture("fresh.pmv"), &first).unwrap();
@@ -5909,7 +5909,7 @@ fn a_file_renamed_again_before_its_save_runs_can_still_be_saved() {
 /// it has now.
 #[test]
 fn a_save_follows_a_file_renamed_again_before_the_save_ran() {
-    let dir = common::TempDir::new("renamed-twice-follow");
+    let dir = common::TempDir::documents("renamed-twice-follow");
     fs::create_dir_all(dir.path("job")).unwrap();
     let first = dir.path("job/a.pmv");
     fs::copy(common::ts_fixture("fresh.pmv"), &first).unwrap();
