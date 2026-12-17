@@ -135,14 +135,14 @@ struct Present {
     pipelines: std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
 }
 
-/// Pipelines and acceleration structures for hardware ray tracing.
-/// Secondary pipelines (photons, aovs, resampled) compile lazily on first use
-/// so cold startup compiles only the primary RT trace kernel.
+/// Pipelines and acceleration structures for hardware ray tracing. Every
+/// kernel compiles lazily on first use: construction must not cost minutes
+/// for a renderer whose caller then chooses portable traversal.
 struct Rt {
     layout: wgpu::BindGroupLayout,
     module: wgpu::ShaderModule,
     pl: wgpu::PipelineLayout,
-    trace: wgpu::ComputePipeline,
+    trace: Option<wgpu::ComputePipeline>,
     aovs: Option<wgpu::ComputePipeline>,
     resampled: Option<wgpu::ComputePipeline>,
     photons: Option<wgpu::ComputePipeline>,
@@ -153,8 +153,10 @@ struct Rt {
 
 /// Lazily compiled software-BVH pipelines (skipped on hardware-RT Macs until requested).
 struct SwPipelines {
+    module: wgpu::ShaderModule,
+    pl: wgpu::PipelineLayout,
     trace: wgpu::ComputePipeline,
-    photons: wgpu::ComputePipeline,
+    photons: Option<wgpu::ComputePipeline>,
     aovs: Option<wgpu::ComputePipeline>,
 }
 
@@ -342,47 +344,106 @@ fn uniform(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+/// The adapter device used by standalone renderers, shared on Windows so
+/// wgpu's per-device shader cache can reuse the expensive path-tracing kernels.
+struct StandaloneDevice {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    adapter: String,
+    rt_ok: bool,
+}
+
+/// Creates the standalone device with Studio's storage, ray-query and Windows
+/// shader-compiler requirements.
+fn create_standalone_device() -> Result<StandaloneDevice, String> {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::METAL };
+    #[cfg(windows)]
+    {
+        // Debug shader information multiplies DXC's cost on the 2,000-line
+        // path tracer. Keep API validation, but make DXC/D3D debug information
+        // opt-in: correctness tests cannot afford minutes of extra compiler work.
+        desc.flags = if std::env::var_os("STUDIO_GPU_VALIDATION").is_some() {
+            wgpu::InstanceFlags::debugging()
+        } else {
+            wgpu::InstanceFlags::VALIDATION
+        };
+        // Match pm-gpu: without dxcompiler.dll on the loader path wgpu's
+        // Auto choice falls back to FXC, which takes minutes on Studio's
+        // path tracer and looks like a transport livelock in tests.
+        let dxc = std::env::var_os("PM_ENGINE_CACHE")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(|d| std::path::PathBuf::from(d).join("powermove-engine"))
+            })
+            .map(|cache| cache.join("dxc").join("dxcompiler.dll"));
+        if let Some(dxc) = dxc.filter(|p| p.is_file()) {
+            desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc {
+                dxc_path: dxc.to_string_lossy().into_owned(),
+            };
+        }
+    }
+    let instance = wgpu::Instance::new(desc);
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .map_err(|e| e.to_string())?;
+    let rt_ok = adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && std::env::var_os("STUDIO_NO_RT").is_none();
+    let have = adapter.limits();
+    let mut limits = wgpu::Limits {
+        max_storage_buffer_binding_size: have.max_storage_buffer_binding_size,
+        max_buffer_size: have.max_buffer_size,
+        max_storage_buffers_per_shader_stage: 12,
+        max_storage_textures_per_shader_stage: have.max_storage_textures_per_shader_stage.min(8),
+        max_texture_array_layers: have.max_texture_array_layers,
+        ..wgpu::Limits::default()
+    };
+    if rt_ok {
+        limits.max_blas_primitive_count = have.max_blas_primitive_count;
+        limits.max_blas_geometry_count = have.max_blas_geometry_count;
+        limits.max_tlas_instance_count = have.max_tlas_instance_count;
+        limits.max_acceleration_structures_per_shader_stage = have.max_acceleration_structures_per_shader_stage.max(1);
+        limits.max_buffers_and_acceleration_structures_per_shader_stage = have.max_buffers_and_acceleration_structures_per_shader_stage;
+    }
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("pm-studio"),
+        required_limits: limits,
+        required_features: if rt_ok { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() },
+        // SAFETY: ray queries are wgpu's experimental feature; Studio only
+        // traces opaque triangles through one instance, the tested path.
+        experimental_features: if rt_ok { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() },
+        ..Default::default()
+    }))
+    .map_err(|e| e.to_string())?;
+    Ok(StandaloneDevice { device, queue, adapter: adapter.get_info().name, rt_ok })
+}
+
+#[cfg(windows)]
+fn standalone_device() -> Result<&'static StandaloneDevice, String> {
+    // wgpu's DX12 shader cache is per device. Sharing one standalone device
+    // lets every renderer reuse the path tracer's compiled kernels instead of
+    // paying minutes of DXC work for each test or export instance.
+    static SHARED: std::sync::OnceLock<Result<StandaloneDevice, String>> = std::sync::OnceLock::new();
+    SHARED.get_or_init(create_standalone_device).as_ref().map_err(Clone::clone)
+}
+
 impl Renderer {
     #[cfg(not(all(feature="metalfx",target_os="macos")))]
     pub fn allocated_gpu_bytes(&self)->Option<u64>{None}
     pub fn new(width: u32, height: u32) -> Result<Renderer, String> {
         crate::validation::target_bytes(width,height,u64::MAX)?;
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::METAL };
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| e.to_string())?;
-        let rt_ok = adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && std::env::var_os("STUDIO_NO_RT").is_none();
-        let have = adapter.limits();
-        let mut limits = wgpu::Limits {
-            max_storage_buffer_binding_size: have.max_storage_buffer_binding_size,
-            max_buffer_size: have.max_buffer_size,
-            max_storage_buffers_per_shader_stage: 12,
-            max_storage_textures_per_shader_stage: have.max_storage_textures_per_shader_stage.min(8),
-            max_texture_array_layers: have.max_texture_array_layers,
-            ..wgpu::Limits::default()
-        };
-        if rt_ok {
-            limits.max_blas_primitive_count = have.max_blas_primitive_count;
-            limits.max_blas_geometry_count = have.max_blas_geometry_count;
-            limits.max_tlas_instance_count = have.max_tlas_instance_count;
-            limits.max_acceleration_structures_per_shader_stage = have.max_acceleration_structures_per_shader_stage.max(1);
-            limits.max_buffers_and_acceleration_structures_per_shader_stage = have.max_buffers_and_acceleration_structures_per_shader_stage;
+        #[cfg(windows)]
+        {
+            let shared = standalone_device()?;
+            return Renderer::with_device(shared.device.clone(), shared.queue.clone(), shared.adapter.clone(), shared.rt_ok, width, height);
         }
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("pm-studio"),
-            required_limits: limits,
-            required_features: if rt_ok { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() },
-            // SAFETY: ray queries are wgpu's experimental feature; Studio only
-            // traces opaque triangles through one instance, the tested path.
-            experimental_features: if rt_ok { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() },
-            ..Default::default()
-        }))
-        .map_err(|e| e.to_string())?;
-        Renderer::with_device(device, queue, adapter.get_info().name, rt_ok, width, height)
+        #[cfg(not(windows))]
+        {
+            let standalone = create_standalone_device()?;
+            Renderer::with_device(standalone.device, standalone.queue, standalone.adapter, standalone.rt_ok, width, height)
+        }
     }
 
     /// The device and queue Studio needs (see [`Renderer::new`]); `limits`
@@ -466,18 +527,9 @@ impl Renderer {
             });
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("trace rt"), source: wgpu::ShaderSource::Wgsl(rt_source().into()) });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("trace rt"), bind_group_layouts: &[Some(&trace_layout), Some(&layout)], immediate_size: 0 });
-            let trace = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("main"),
-                layout: Some(&pl),
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-            Rt { layout, module, pl, trace, aovs: None, resampled: None, photons: None, group: None, tlas: None, blas: Vec::new() }
+            Rt { layout, module, pl, trace: None, aovs: None, resampled: None, photons: None, group: None, tlas: None, blas: Vec::new() }
         });
-        // Software-BVH pipelines compile lazily on hardware-RT devices so cold
-        // startup pays only for the primary RT shader.
+        // Software-BVH pipelines compile lazily on hardware-RT devices.
         let sw = (!rt_ok).then(|| Self::compile_sw(&device, &trace_layout));
 
         let metalfx_ok=device.limits().max_storage_textures_per_shader_stage>=8;
@@ -875,7 +927,7 @@ impl Renderer {
     }
 
     fn compile_sw(device: &wgpu::Device, trace_layout: &wgpu::BindGroupLayout) -> SwPipelines {
-        let trace_src = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("trace.wgsl"),
             source: wgpu::ShaderSource::Wgsl(trace_source().into()),
         });
@@ -884,22 +936,51 @@ impl Renderer {
             bind_group_layouts: &[Some(trace_layout)],
             immediate_size: 0,
         });
-        let make = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pl),
-                module: &trace_src,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        SwPipelines { trace: make("main"), photons: make("photons"), aovs: None }
+        let trace = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("main"),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        SwPipelines { module, pl, trace, photons: None, aovs: None }
     }
 
     fn ensure_sw(&mut self) {
         if self.sw.is_none() {
             self.sw = Some(Self::compile_sw(&self.device, &self.trace_layout));
+        }
+    }
+
+    fn ensure_sw_photons(&mut self) {
+        self.ensure_sw();
+        if let Some(sw) = self.sw.as_mut()
+            && sw.photons.is_none()
+        {
+            sw.photons = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("photons"),
+                layout: Some(&sw.pl),
+                module: &sw.module,
+                entry_point: Some("photons"),
+                compilation_options: Default::default(),
+                cache: None,
+            }));
+        }
+    }
+
+    fn ensure_rt_trace(&mut self) {
+        if let Some(rt) = self.rt.as_mut()
+            && rt.trace.is_none()
+        {
+            rt.trace = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("main"),
+                layout: Some(&rt.pl),
+                module: &rt.module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            }));
         }
     }
 
@@ -1067,8 +1148,18 @@ impl Renderer {
         if self.photon_bounces != bounces {self.photons_emitted=0.;self.photon_bounces=bounces;}
         let photons = self.caustics && self.caustics_enabled && !self.live && self.light_count > 0;
         let use_rt = self.uses_hardware_rt();
-        if !use_rt { self.ensure_sw(); }
-        if photons && use_rt { self.ensure_rt_photons(); }
+        if use_rt {
+            self.ensure_rt_trace();
+        } else {
+            self.ensure_sw();
+        }
+        if photons {
+            if use_rt {
+                self.ensure_rt_photons();
+            } else {
+                self.ensure_sw_photons();
+            }
+        }
         // Small light rigs (<= 8 lights) stratify every emitter directly in trace.wgsl
         // for noise-free shadows and speculars; reserve ReSTIR for Live and many-light rigs.
         let use_reservoirs = (self.live || (self.instant_neural && self.light_count > 8)) && self.resampled_lighting && use_rt;
@@ -1113,7 +1204,7 @@ impl Renderer {
                         pass.set_pipeline(rt.photons.as_ref().unwrap());
                         pass.set_bind_group(1, rt.group.as_ref(), &[]);
                     } else {
-                        pass.set_pipeline(&self.sw.as_ref().unwrap().photons);
+                        pass.set_pipeline(self.sw.as_ref().unwrap().photons.as_ref().unwrap());
                     }
                     pass.set_bind_group(0, &group, &[]);
                     pass.dispatch_workgroups(photon_count.div_ceil(64).min(4096), photon_count.div_ceil(64 * 4096), 1);
@@ -1185,7 +1276,7 @@ impl Renderer {
                             pass.set_pipeline(rt.resampled.as_ref().unwrap());
                             pass.set_bind_group(2, res_group, &[]);
                         } else {
-                            pass.set_pipeline(&rt.trace);
+                            pass.set_pipeline(rt.trace.as_ref().unwrap());
                         }
                         pass.set_bind_group(1, rt.group.as_ref(), &[]);
                     } else {
