@@ -522,6 +522,14 @@ pub fn msl(module: &naga::Module) -> Result<String, String> {
     crate::compiler::diagnostic_msl(module).map_err(|e| e.to_string())
 }
 
+/// naga's WGSL for a module. Non-Metal wgpu backends take the module itself;
+/// this text is for derived shader variants that need a small source rewrite.
+pub fn wgsl(module: &naga::Module) -> Result<String, String> {
+    let info = naga_validate(module)?;
+    naga::back::wgsl::write_string(module, &info, naga::back::wgsl::WriterFlags::empty())
+        .map_err(|e| format!("{e:?}"))
+}
+
 /// Raw diagnostic writer for an already supervised compiler/fuzz worker.
 pub(crate) fn msl_local(module: &naga::Module) -> Result<String, Failure> {
     let info = naga_validate(module).map_err(|e| Failure::new(FailureStage::NagaValidate, e))?;

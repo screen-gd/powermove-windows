@@ -125,6 +125,9 @@ pub struct Stage {
     /// The MSL the module was compiled from (`None`: wgpu's own
     /// translation of the naga module).
     pub msl: Option<String>,
+    /// naga's WGSL on backends without passthrough MSL, kept for derived
+    /// variants whose rewrite is textual.
+    pub wgsl: Option<String>,
 }
 
 /// One bind group layout entry as wgpu-hal sees it: group, binding, and
@@ -297,6 +300,82 @@ pub fn half_store(msl: &str, entry_point: &str) -> Option<String> {
     ))
 }
 
+/// The fragment WGSL of a program drawing into an RGBA16F target: wrap the
+/// entry point's vec4 returns in `pm_scene_half_color`. naga writes a small
+/// entry wrapper which copies the legacy shader's private output and returns
+/// it in one expression; other shapes are left to the caller.
+pub fn half_store_wgsl(wgsl: &str, entry_point: &str) -> Option<String> {
+    let signature = format!("fn {entry_point}(");
+    let at = wgsl.find(&signature)?;
+    if !wgsl[..at]
+        .lines()
+        .next_back()
+        .is_some_and(|line| line.trim() == "@fragment")
+    {
+        return None;
+    }
+    let open = at + wgsl[at..].find('{')?;
+    let header = &wgsl[at..open];
+    if !header.contains("->") || !header.contains("vec4<f32>") {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut close = None;
+    for (i, b) in wgsl[open + 1..].bytes().enumerate() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + 1 + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let body = &wgsl[open + 1..close];
+    let mut returns = 0usize;
+    let body = body
+        .lines()
+        .map(|line| {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            let Some(rest) = line.trim_start().strip_prefix("return ") else {
+                return line.to_owned();
+            };
+            let Some(value) = rest.strip_suffix(';') else {
+                return line.to_owned();
+            };
+            returns += 1;
+            format!("{indent}return pm_scene_half_color({value});")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if returns == 0 {
+        return None;
+    }
+    Some(format!("{}{body}{}", &wgsl[..open + 1], &wgsl[close..]))
+}
+
+/// A stage compiled from WGSL `source`.
+pub fn wgsl_stage(
+    device: &wgpu::Device,
+    label: &str,
+    source: String,
+    entry_point: &str,
+) -> Stage {
+    Stage {
+        module: device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        }),
+        entry_point: entry_point.to_owned(),
+        msl: None,
+        wgsl: None,
+    }
+}
+
 /// A stage compiled from MSL `source` (passthrough).
 pub fn msl_stage(
     device: &wgpu::Device,
@@ -309,6 +388,7 @@ pub fn msl_stage(
         module: compiled.module,
         entry_point: compiled.entry_point,
         msl: Some(source),
+        wgsl: None,
     })
 }
 
@@ -333,6 +413,10 @@ pub fn stage_module_with_trust(
     trusted: bool,
 ) -> Result<Stage, pm_glsl::Failure> {
     if !pm_gpu::msl::supported(device) {
+        let wgsl = (stage == naga::ShaderStage::Fragment)
+            .then(|| pm_glsl::pipeline::wgsl(&module))
+            .transpose()
+            .map_err(|e| pm_glsl::Failure::new(pm_glsl::FailureStage::NagaValidate, e))?;
         return Ok(Stage {
             module: device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
@@ -340,6 +424,7 @@ pub fn stage_module_with_trust(
             }),
             entry_point: "main".to_owned(),
             msl: None,
+            wgsl,
         });
     }
     let (source, entry_point) = write_with_trust(&module, stage, entries, trusted)?;
@@ -407,6 +492,15 @@ mod tests {
             );
             assert_eq!(lines[1], "}", "{f}");
         }
+    }
+
+    #[test]
+    fn half_store_wgsl_wraps_the_fragment_entry_returns() {
+        let wgsl = "fn helper() -> f32 {\n    return 1.0;\n}\n\n@fragment \nfn main(@location(0) v_uv: vec2<f32>) -> @location(0) vec4<f32> {\n    let x = vec4<f32>(helper());\n    return x;\n}\n";
+        let out = half_store_wgsl(wgsl, "main").expect("naga's form");
+        assert!(out.contains("return pm_scene_half_color(x);"), "{out}");
+        assert!(out.contains("fn helper() -> f32 {\n    return 1.0;"), "{out}");
+        assert!(half_store_wgsl(wgsl.replace("-> @location(0) vec4<f32>", "").as_str(), "main").is_none());
     }
 
     #[test]

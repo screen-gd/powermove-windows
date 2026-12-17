@@ -685,6 +685,17 @@ impl GpuProgram {
                     {
                         self.fragment.msl = None;
                     }
+                } else if let Some(source) = self.fragment.wgsl.as_deref().and_then(|wgsl| {
+                    crate::glsl::half_store_wgsl(wgsl, &self.fragment.entry_point)
+                }) {
+                    let source = format!("{}\n{source}", crate::nearest_half::NEAREST_HALF_WGSL);
+                    self.fragment_half = Some(crate::glsl::wgsl_stage(
+                        device,
+                        "pm legacy fragment (nearest half)",
+                        source,
+                        &self.fragment.entry_point,
+                    ));
+                    self.fragment.wgsl = None;
                 }
             }
             let scopes = push_scopes(device);

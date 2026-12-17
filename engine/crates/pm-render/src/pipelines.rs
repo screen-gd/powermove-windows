@@ -529,11 +529,12 @@ impl Pipelines {
             let pipeline_layout = layout_with(&[layout]);
             LazyComputePipeline::new(move || {
                 let code = format!(
-                    "{}\n{}\n{}\n{}\n{}",
+                    "{}\n{}\n{}\n{}\n{}\n{}",
                     pm_color::wgsl::COLOR,
                     pm_color::tonemap::wgsl(),
                     pm_color::cst::tone_wgsl(),
                     pm_color::camera_log::wgsl(),
+                    crate::nearest_half::NEAREST_HALF_WGSL,
                     include_str!("shaders/source.wgsl")
                         .replace("OUT_FORMAT", name)
                         .replace("OUT_BITS", bits)
