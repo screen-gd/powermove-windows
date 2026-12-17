@@ -391,7 +391,22 @@ impl Input {
                 ff::av_seek_frame(self.fmt, -1, 0, ff::AVSEEK_FLAG_BYTE as c_int),
                 "seek to start",
             )?;
+        }
+        self.with_next_packet(i, f)
+    }
+
+    /// Reads packets from the input's current position until stream `i` and
+    /// passes the matching packet to `f` before unreffing it.
+    fn with_next_packet<R>(
+        &self,
+        i: usize,
+        f: impl FnOnce(*const ff::AVPacket) -> R,
+    ) -> Result<R> {
+        unsafe {
             let mut pkt = ff::av_packet_alloc();
+            if pkt.is_null() {
+                return Err(MediaError::OutOfMemory(std::mem::size_of::<ff::AVPacket>()));
+            }
             let result = loop {
                 let r = ff::av_read_frame(self.fmt, pkt);
                 if r < 0 {
@@ -408,6 +423,23 @@ impl Input {
             ff::av_packet_free(&mut pkt);
             result
         }
+    }
+
+    /// Read the image packet sequentially. FFmpeg's image2 demuxer can omit byte positions and cannot always seek.
+    #[cfg(windows)]
+    pub(crate) fn still_packet(&self, stream: usize) -> Result<Packet> {
+        self.with_next_packet(stream, |pkt| unsafe {
+            // SAFETY: the demuxer owns the packet data until this callback returns.
+            let p = &*pkt;
+            if p.data.is_null() || p.size <= 0 {
+                return Err(MediaError::invalid("empty image packet"));
+            }
+            Ok(Packet {
+                data: std::slice::from_raw_parts(p.data, p.size as usize).to_vec(),
+                key: true,
+                ..Packet::default()
+            })
+        })?
     }
 }
 

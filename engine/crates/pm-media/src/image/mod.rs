@@ -506,16 +506,22 @@ pub fn orient<T: Copy>(
 /// DPX and other single-image formats FFmpeg reads: the first frame,
 /// decoded into pool memory (planar RGB or Y′CbCr at native depth).
 pub fn ffmpeg_still(path: &Path, pool: &FramePool) -> Result<StillImage> {
-    use crate::ff::{Input, PacketReader};
+    use crate::ff::Input;
     let input = Input::open(path)?;
     let v = input
         .best_video()
         .ok_or_else(|| MediaError::invalid("no image stream"))?;
     let info = input.codec_info(v);
+    #[cfg(not(windows))]
     let idx = crate::index::build(path, &input, v)?;
     let mut dec = crate::ff::decoder::FfDecoder::new(&input, v, None, pool.clone(), 1)?;
-    let mut reader = PacketReader::new(path, v)?;
-    let pkts = reader.read(&idx, &idx.decode_plan_for_frame(0))?;
+    #[cfg(not(windows))]
+    let pkts = {
+        let mut reader = crate::ff::PacketReader::new(path, v)?;
+        reader.read(&idx, &idx.decode_plan_for_frame(0))?
+    };
+    #[cfg(windows)]
+    let pkts = [input.still_packet(v)?];
     let mut out = Vec::new();
     for p in &pkts {
         dec.send(Some(p), &mut out)?;

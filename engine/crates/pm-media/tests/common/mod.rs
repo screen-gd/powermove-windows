@@ -19,6 +19,9 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[path = "../../../../tests/media_paths.rs"]
+mod media_paths;
+
 pub fn manifest() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -30,12 +33,7 @@ pub fn fixtures_dir() -> PathBuf {
 /// The generated corpus (tests/corpus/gen.sh): `PM_MEDIA_CORPUS` or the
 /// default cache directory. Panics with instructions when missing.
 pub fn corpus_dir() -> PathBuf {
-    let dir = std::env::var_os("PM_MEDIA_CORPUS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/media-corpus")
-        });
+    let dir = media_paths::media_corpus();
     assert!(
         dir.join("h264-bpyramid.mp4").is_file(),
         "the media corpus is missing at {}; run engine/crates/pm-media/tests/corpus/gen.sh",
@@ -45,13 +43,7 @@ pub fn corpus_dir() -> PathBuf {
 }
 
 pub fn ffmpeg_bin() -> PathBuf {
-    let dir = std::env::var_os("PM_FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        });
-    dir.join("bin/ffmpeg")
+    media_paths::ffmpeg_tool("ffmpeg")
 }
 
 pub fn videos(dir: &Path, filter: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
