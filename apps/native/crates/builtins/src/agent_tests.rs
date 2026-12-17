@@ -37,20 +37,55 @@ fn actor() -> KernelActor {
         .unwrap();
     actor
 }
+/// Create a native Windows launcher that invokes a Python fixture with its interpreter.
+#[cfg(windows)]
+fn windows_peer(dir: &Path, script: &Path) -> PathBuf {
+    static LAUNCHER: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let bytes = LAUNCHER.get_or_init(|| {
+        let tmp = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+        let out = tmp.path().join("peer.exe");
+        let status = std::process::Command::new("rustc")
+            .env("FIXTURE_PYTHON", crate::python::executable())
+            .env(
+                "FIXTURE_DIR",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures"),
+            )
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/peer.rs"))
+            .arg("-o")
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::read(out).unwrap()
+    });
+    let shim = dir.join(script.file_stem().unwrap()).with_extension("exe");
+    if !shim.exists() {
+        std::fs::write(&shim, bytes).unwrap();
+    }
+    shim
+}
 fn environment(profile: &Path, mode: &str) -> Environment {
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/fake-provider.py");
     let bundled = profile.join("Resources/codex/bin");
     std::fs::create_dir_all(&bundled).unwrap();
+    #[cfg(not(windows))]
     std::fs::copy(&fake, bundled.join("codex")).unwrap();
+    #[cfg(windows)]
+    let fake = windows_peer(&bundled, &fake);
     Environment {
         profile: profile.into(),
         resources: Some(profile.join("Resources")),
         app_version: "test".into(),
+        #[cfg(not(windows))]
         executable: PathBuf::from("/bin/false"),
+        #[cfg(windows)]
+        executable: profile.join("missing-host.exe"),
         vars: BTreeMap::from([
             ("PATH".into(), std::env::var("PATH").unwrap()),
             ("PM_FAKE_PROVIDER".into(), mode.into()),
             ("CLAUDE_BINARY".into(), fake.to_string_lossy().into_owned()),
+            #[cfg(windows)]
+            ("CODEX_BINARY".into(), fake.to_string_lossy().into_owned()),
         ]),
         tools: vec!["get_project_state".into()],
         composition_tools: vec!["get_project_state".into()],
@@ -890,6 +925,8 @@ fn missing_runtime_reports_no_connection_and_keeps_the_draft() {
     let actor = actor();
     let mut environment = environment(root.path(), "reply");
     environment.resources = None;
+    #[cfg(windows)]
+    environment.vars.remove("CODEX_BINARY");
     let mut panel = Agent::mount(&actor, environment);
     let accounts = panel.panels.broker.agent.clone();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -897,7 +934,13 @@ fn missing_runtime_reports_no_connection_and_keeps_the_draft() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(panel.text().contains("Connect ChatGPT"));
+    assert_eq!(accounts.connection(Provider::Chatgpt).0, "unavailable");
+    assert_eq!(accounts.signed_in(Provider::Chatgpt), Some(false));
+    panel.type_text("Keep my draft");
+    panel.wait(|state| {
+        let session = state.panel.session(state.panel.active_id()).unwrap();
+        session.draft.text() == "Keep my draft" && session.run.is_none()
+    });
     panel.panels.close();
 }
 #[test]
@@ -912,8 +955,14 @@ fn the_thread_picker_lists_switches_and_deletes_after_asking() {
     let first = thread_id(&agent);
     panel.click("agent-threads");
     let menu = panel.request("agentMenu");
-    assert_eq!(menu.input["picker"], "threads");
-    assert_eq!(menu.input["search"], true);
+    assert_eq!(menu.input["placeholder"], "Search threads…");
+    let initial = menu.input["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["checked"] == true)
+        .unwrap();
+    assert_eq!(initial["value"], json!(format!("thread:{first}")));
     let (agent_new, first_id) = (agent.clone(), first.clone());
     panel.pick(&menu, "new", move |_| thread_id(&agent_new) != first_id);
     let second = thread_id(&agent);
@@ -938,7 +987,7 @@ fn the_thread_picker_lists_switches_and_deletes_after_asking() {
     panel.pick(&menu, &format!("thread:{first}"), move |_| {
         thread_id(&agent2) == wanted
     });
-    // Hover trashcan delete asks first (the window's alert), then the history goes.
+    // The dedicated destructive row asks first (the window's alert), then the history goes.
     panel.click("agent-threads");
     let menu = panel.request("agentMenu");
     assert!(
@@ -946,8 +995,9 @@ fn the_thread_picker_lists_switches_and_deletes_after_asking() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|o| o["deleteValue"] == json!(format!("delete:{first}"))),
-        "each thread row carries a hover delete value: {:?}",
+            .any(|o| o["value"] == json!(format!("delete:{first}"))
+                && o["category"] == "This Thread"),
+        "the current thread has a dedicated delete row: {:?}",
         menu.input["options"]
     );
     panel
@@ -2256,12 +2306,15 @@ fn media_a_reply_names_gets_a_card_that_opens_only_that_file() {
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
     panel.connected(Provider::Chatgpt);
+    let drive = if cfg!(windows) { "C:" } else { "" };
+    let root = PathBuf::from(format!("{drive}{}", std::path::MAIN_SEPARATOR));
+    let local = |path: &str| root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
     // The fake provider answers "Saw: <last line>".
-    panel.send(
-        "![Before](/Movies/before.png) and https://example.com/a.png and /tmp/take.wav \
-         [First](/My%20Exports/01%20-%20First.mp4) [Second](/My%20Exports/02%20-%20Second.mp4) \
-         [Third](/My%20Exports/03%20-%20Third.mp4)",
-    );
+    panel.send(&format!(
+        "![Before]({drive}/Movies/before.png) and https://example.com/a.png and {drive}/tmp/take.wav \
+         [First]({drive}/My%20Exports/01%20-%20First.mp4) [Second]({drive}/My%20Exports/02%20-%20Second.mp4) \
+         [Third]({drive}/My%20Exports/03%20-%20Third.mp4)"
+    ));
     panel.wait(idle);
     let text = panel.text();
     assert!(
@@ -2296,7 +2349,7 @@ fn media_a_reply_names_gets_a_card_that_opens_only_that_file() {
         .expect("open request");
     assert_eq!(
         request.input,
-        json!({"path":"/Movies/before.png","remote":false,"reveal":false})
+        json!({"path":local("Movies/before.png"),"remote":false,"reveal":false})
     );
     let requests = open(&mut panel, "-media-1-reveal");
     assert_eq!(
@@ -2305,7 +2358,7 @@ fn media_a_reply_names_gets_a_card_that_opens_only_that_file() {
             .find(|r| r.operation == "agent.media")
             .unwrap()
             .input,
-        json!({"path":"/tmp/take.wav","remote":false,"reveal":true})
+        json!({"path":local("tmp/take.wav"),"remote":false,"reveal":true})
     );
     for (index, name) in ["01 - First.mp4", "02 - Second.mp4", "03 - Third.mp4"]
         .iter()
@@ -2320,7 +2373,7 @@ fn media_a_reply_names_gets_a_card_that_opens_only_that_file() {
                 .unwrap();
             assert_eq!(
                 request.input,
-                json!({"path":format!("/My Exports/{name}"),"remote":false,"reveal":reveal})
+                json!({"path":local(&format!("My Exports/{name}")),"remote":false,"reveal":reveal})
             );
         }
     }
@@ -2339,7 +2392,7 @@ fn media_a_reply_names_gets_a_card_that_opens_only_that_file() {
         backend
             .native_command(
                 "panel.agent.dispatch",
-                &json!({"action":{"type":"openMedia","path":"/tmp/elsewhere.png","reveal":false}}),
+                &json!({"action":{"type":"openMedia","path":local("tmp/elsewhere.png"),"reveal":false}}),
             )
             .err()
     };
@@ -2369,7 +2422,8 @@ impl FakeModel {
         use std::io::BufRead;
         let record = root.join("requests.jsonl");
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/fake-openai.py");
-        let mut child = std::process::Command::new(script)
+        let mut child = std::process::Command::new(crate::python::executable())
+            .arg(script)
             .env("PM_FAKE_OPENAI_RECORD", &record)
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -2437,7 +2491,14 @@ impl pm_agents::compatible::ChatHost for TestChat {
             let n = match socket.read(&mut buffer) {
                 Ok(0) => return Ok(status),
                 Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
                 Err(e) => return Err(e.to_string()),
             };
             if head {
@@ -2460,6 +2521,10 @@ impl pm_agents::compatible::ChatHost for TestChat {
 fn compatible_environment(root: &Path, model: &FakeModel) -> Environment {
     let mut environment = environment(root, "reply");
     environment.executable = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/fake-mcp.py");
+    #[cfg(windows)]
+    {
+        environment.executable = windows_peer(root, &environment.executable);
+    }
     environment.tools = pm_mcp_tools();
     environment.composition_tools = vec!["get_project_state".into()];
     environment.compatible = Some(std::sync::Arc::new(TestChat {

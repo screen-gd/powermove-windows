@@ -50,6 +50,9 @@ impl<T: ?Sized> LockShared<T> for std::sync::Mutex<T> {
 #[cfg(test)]
 mod agent_tests;
 mod data;
+#[cfg(test)]
+#[path = "../../../test-support/python.rs"]
+pub(crate) mod python;
 pub mod delivery;
 pub mod figma;
 pub mod media_import;
