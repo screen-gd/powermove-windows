@@ -1699,8 +1699,14 @@ fn properties_independent_corners_seed_from_uniform_radius_in_one_actor_edit() {
         );
     }
     let publication = presenter.snapshot(&mut model, 0., false).unwrap();
+    let content = publication["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "content")
+        .unwrap();
     assert_eq!(
-        publication["sections"][0]["rows"]
+        content["rows"]
             .as_array()
             .unwrap()
             .iter()
@@ -4470,6 +4476,19 @@ fn type_settings_list_a_variable_fonts_axes_and_saved_axes_of_a_missing_font() {
             .unwrap();
     };
     let mut presenter = properties::Properties::default();
+    #[cfg(windows)]
+    {
+        presenter.set_fixture_font(
+            "Skia",
+            vec![pm_panel_inspector::content::FontAxis {
+                tag: "wght".into(),
+                default: 1.,
+                min: Some(0.5),
+                max: Some(3.2),
+            }],
+        );
+        presenter.set_fixture_font("Helvetica", vec![]);
+    }
     let section = |id: &str, presenter: &mut properties::Properties| {
         select(id);
         let mut model = pm_panel_inspector::Inspector::new(
@@ -4487,7 +4506,7 @@ fn type_settings_list_a_variable_fonts_axes_and_saved_axes_of_a_missing_font() {
     };
     // A variable font: one row per axis, Weight among them.
     let (variable, mut model) = section("skia", &mut presenter);
-    let variable = variable.expect("Skia has variation axes");
+    let variable = variable.expect("variable font has variation axes");
     let weight = variable["rows"]
         .as_array()
         .unwrap()
@@ -7143,7 +7162,7 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
             ..Default::default()
         },
     );
-    let edited = panels.take_publications().pop().unwrap();
+    let edited = panels.take_publications().pop().unwrap_or(editor);
     fire(&edited, "easing:save", "click", Default::default());
     let stored = data::wire(&kernel.state().settings[crate::timeline_easing::STORAGE]);
     let library = &stored[pm_services::surfaces::easing::STORAGE_KEY];

@@ -194,6 +194,22 @@ fn studio_record(layer: &Node) -> Value {
 }
 
 impl Properties {
+    /// Supply deterministic font facts for tests whose host fonts differ by platform.
+    #[cfg(all(test, windows))]
+    pub(super) fn set_fixture_font(
+        &mut self,
+        family: &str,
+        axes: Vec<pm_panel_inspector::content::FontAxis>,
+    ) {
+        self.fonts.insert(
+            family.into(),
+            pm_panel_inspector::content::FontFacts {
+                readable: true,
+                axes,
+                ..Default::default()
+            },
+        );
+    }
     /// A row's expression field, when one of its channels has an expression:
     /// the source, what the parser says about it, and a lease that writes
     /// every channel of the row.
@@ -615,7 +631,8 @@ impl Properties {
                         "static"
                     })
                 };
-                let mut row = json!({"id":id,"label":label,"locked":!model.editable(&layer),"animation":animation,"control":control});
+                let mut row = json!({"id":id,"label":label,"locked":!model.editable(&layer),"animation":animation});
+                row["control"] = control;
                 if field.animatable
                     && let Some(expression) = self.expression(
                         model,
@@ -639,7 +656,8 @@ impl Properties {
                 }
             }
             if !content.is_empty() && !vector_shape {
-                let mut section = json!({"id":"content","title":"Content","collapsed":self.collapsed.get("content").copied().unwrap_or(false),"rows":content});
+                let mut section = json!({"id":"content","title":"Content","collapsed":self.collapsed.get("content").copied().unwrap_or(false)});
+                section["rows"] = Value::Array(content);
                 // The picture placed in the frame, beside the box it fills
                 // (Layer ▸ Transform's three).
                 if matches!(kind, "image" | "video" | "precomp") {
@@ -647,8 +665,10 @@ impl Properties {
                 }
                 sections.push(section);
             }
-            if !trim_rows.is_empty() && !vector_shape {
-                sections.push(json!({"id":"trim","title":"Trim Paths","collapsed":self.collapsed.get("trim").copied().unwrap_or(false),"rows":trim_rows}));
+            if !trim_rows.is_empty() {
+                let mut section = json!({"id":"trim","title":"Trim Paths","collapsed":self.collapsed.get("trim").copied().unwrap_or(false)});
+                section["rows"] = Value::Array(trim_rows);
+                sections.push(section);
             }
             // Time (`RetimingSection.svelte`): the three buttons, then the
             // remapping rows once a layer has a source time channel.
@@ -808,7 +828,8 @@ impl Properties {
                         } else {
                             self.row_channels.remove(id);
                         }
-                        let mut row = json!({"id":id,"label":label,"locked":!model.editable(&layer),"animation":animation,"control":{"kind":"number","axes":axes}});
+                        let mut row = json!({"id":id,"label":label,"locked":!model.editable(&layer),"animation":animation,"control":{"kind":"number"}});
+                        row["control"]["axes"] = Value::Array(axes);
                         if id == "position" {
                             row["separateDimensions"] = json!(
                                 record
@@ -831,7 +852,9 @@ impl Properties {
                 }
                 // A layer saved without transform channels has nothing to list.
                 if !rows.is_empty() {
-                    sections.push(json!({"id":"transform","title":"Transform","collapsed":self.collapsed.get("transform").copied().unwrap_or(false),"rows":rows}));
+                    let mut section = json!({"id":"transform","title":"Transform","collapsed":self.collapsed.get("transform").copied().unwrap_or(false)});
+                    section["rows"] = Value::Array(rows);
+                    sections.push(section);
                 }
                 if three_d {
                     let locked = !model.editable(&layer);
@@ -1474,7 +1497,8 @@ impl Properties {
                     "audioEffects":effects,"audioMenu":audio_menu(),"audioBypassed":bypassed}));
             }
             if !layer_rows.is_empty() {
-                let mut section = json!({"id":"layer","title":"Layer","collapsed":self.collapsed.get("layer").copied().unwrap_or(false),"rows":layer_rows});
+                let mut section = json!({"id":"layer","title":"Layer","collapsed":self.collapsed.get("layer").copied().unwrap_or(false)});
+                section["rows"] = Value::Array(layer_rows);
                 if target["first"]["type"] == "precomp" {
                     section["action"] = json!("release-precomp");
                 }
@@ -1553,7 +1577,9 @@ impl Properties {
                 ))
             })
             .collect();
-        let mut snapshot = json!({"target":target,"sections":sections,"playing":playing,"time":time});
+        let mut snapshot = json!({"playing":playing,"time":time});
+        snapshot["target"] = target;
+        snapshot["sections"] = Value::Array(sections);
         if let Some(items) = self.vector_picker.take() {
             snapshot["vectorPicker"] = json!(items);
         }

@@ -110,6 +110,33 @@ fn value<T: Codec>(value: &T) -> Value {
     crate::data::wire(&value.encode())
 }
 
+/// Absent style fields display defaults. Don't enumerate every vector channel
+/// on the layer just to discover the path has no corresponding record.
+fn has_path_field(model: &Inspector, layer: &str, address: &str) -> bool {
+    let Some((id, field)) = address.strip_prefix("g.").and_then(|s| s.split_once('.')) else {
+        return true;
+    };
+    let Ok(node) = model.layer_node(layer) else {
+        return true;
+    };
+    let Some(path) = nodes(node.get("d").and_then(|d| d.get("paths")))
+        .iter()
+        .find(|p| p.get("id").and_then(node_string) == Some(id))
+    else {
+        return true;
+    };
+    if path.get("p").and_then(|p| p.get(field)).is_some() {
+        return true;
+    }
+    if let Some((record, key)) = field.split_once('.') {
+        if !matches!(record, "strokeStyle" | "fillPaint" | "strokePaint") {
+            return true;
+        }
+        return path.get(record).and_then(|style| style.get(key)).is_some();
+    }
+    false
+}
+
 fn path_reads(layer: &Node) -> Vec<PathRead> {
     let mut paths = Vec::new();
     for path in nodes(layer.get("d").and_then(|d| d.get("paths"))) {
@@ -174,12 +201,21 @@ impl PathContext {
             .or_else(|| paths.iter().find(|p| p.address.starts_with("g.")))?
             .clone();
         let channel: Option<Channel> = record(path.node.get("p").and_then(|p| p.get("path")));
-        let geometry = model
-            .binding_state(
-                &Binding::Property(PropertyId::new(layer, format!("{}.path", path.address))),
-                time,
-            )
-            .ok()
+        let geometry = path
+            .node
+            .get("p")
+            .and_then(|p| p.get("path"))
+            .and_then(|_| {
+                model
+                    .binding_state(
+                        &Binding::Property(PropertyId::new(
+                            layer,
+                            format!("{}.path", path.address),
+                        )),
+                        time,
+                    )
+                    .ok()
+            })
             .and_then(|state| PathGeometry::decode(state.value).ok())
             .or_else(|| match channel.as_ref()?.v.as_ref()? {
                 ChannelValue::Path(geometry) => Some(geometry.clone()),
@@ -364,7 +400,9 @@ impl Properties {
     }
 
     fn vector_section(&self, id: &str, title: &str, rows: Vec<Value>) -> Value {
-        json!({"id":id,"title":title,"collapsed":self.collapsed.get(id).copied().unwrap_or(false),"rows":rows})
+        let mut section = json!({"id":id,"title":title,"collapsed":self.collapsed.get(id).copied().unwrap_or(false)});
+        section["rows"] = Value::Array(rows);
+        section
     }
 
     fn vector_field(
@@ -378,9 +416,9 @@ impl Properties {
         fallback: Value,
     ) -> Result<Value, String> {
         let binding = Binding::Property(PropertyId::new(layer, address));
-        let state = model
-            .binding_state(&binding, time)
-            .ok()
+        let state = has_path_field(model, layer, address)
+            .then(|| model.binding_state(&binding, time).ok())
+            .flatten()
             .filter(|state| !state.value.is_null());
         if state.is_none() && vector_default_patch(address, &fallback).is_some() {
             self.vector_defaults
@@ -416,9 +454,9 @@ impl Properties {
             control["hexBinding"] = hex;
             control["hex"] = value;
         }
-        Ok(
-            json!({"id":address,"label":label,"locked":!model.editable(layer),"animation":animation,"control":control,"keyTrailing":true}),
-        )
+        let mut row = json!({"id":address,"label":label,"locked":!model.editable(layer),"animation":animation,"keyTrailing":true});
+        row["control"] = control;
+        Ok(row)
     }
 
     fn vector_control(
@@ -749,12 +787,19 @@ impl Properties {
         let address = &context.path.address;
         let locked = !model.editable(layer);
         let set = |key: &str| format!("{address}.{key}");
-        let filled = model
-            .binding_state(
-                &Binding::Property(PropertyId::new(layer, set("fillEnabled"))),
-                time,
-            )
-            .ok()
+        let filled = context
+            .path
+            .node
+            .get("p")
+            .and_then(|p| p.get("fillEnabled"))
+            .and_then(|_| {
+                model
+                    .binding_state(
+                        &Binding::Property(PropertyId::new(layer, set("fillEnabled"))),
+                        time,
+                    )
+                    .ok()
+            })
             .and_then(|state| state.value.as_bool())
             .unwrap_or(true);
         let fill_paint: Option<VectorPaint> = record(context.path.node.get("fillPaint"));
@@ -772,7 +817,7 @@ impl Properties {
                 Input::Choice(&[("nonzero", "Non-zero"), ("evenodd", "Even-odd")]),
                 json!("nonzero"),
             )?);
-            fill["rows"] = json!(rows);
+            fill["rows"] = Value::Array(rows);
         }
         if filled {
             fill["vectorActions"] = json!([action("remove-fill", "Remove fill")]);

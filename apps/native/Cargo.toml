@@ -16,6 +16,11 @@ incremental = false
 debug = 0
 incremental = false
 
+# The inspector and easing tests measure interactive frame budgets. Optimize
+# this crate as the engine does for its timing tests, retaining debug checks.
+[profile.test.package.pm-builtins]
+opt-level = 2
+
 # Shipped app bundle binaries: thin-LTO, single codegen unit, line-table .dSYM
 # packed alongside. Debug info is stripped from the shipped Mach-O and function
 # names stay, so the hang watchdog and the panic hook name their frames as they

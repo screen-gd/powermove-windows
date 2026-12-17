@@ -188,6 +188,7 @@ fn interpolation(key: &pm_model::Node) -> &str {
 struct LayerLookup {
     layers: Option<pm_model::Node>,
     indices: std::collections::HashMap<pm_model::JsString, usize>,
+    complete: bool,
 }
 
 impl LayerLookup {
@@ -205,13 +206,29 @@ impl LayerLookup {
         });
         if !current {
             self.indices.clear();
+            self.layers = Some(stack.clone());
+            self.complete = false;
+            // A single selected owner needs one scan, not a hash entry per layer.
+            if ids.len() == 1 {
+                let wanted = *ids.iter().next().unwrap();
+                if let Some(i) = layers
+                    .iter()
+                    .position(|layer| string(layer.get("id")) == Some(wanted))
+                {
+                    self.indices.insert(wanted.into(), i);
+                    return vec![i];
+                }
+                return Vec::new();
+            }
+        }
+        if !self.complete && !ids.iter().all(|id| self.indices.contains_key(id.as_bytes())) {
             self.indices.reserve(layers.len());
             for (i, layer) in layers.iter().enumerate() {
                 if let Some(NodeKind::String(id)) = layer.get("id").map(pm_model::Node::kind) {
                     self.indices.entry(id.clone()).or_insert(i);
                 }
             }
-            self.layers = Some(stack.clone());
+            self.complete = true;
         }
         let mut positions: Vec<_> = ids
             .iter()
