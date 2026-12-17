@@ -585,7 +585,8 @@ fn project(
     })?;
     viewer.retire();
     drop(service);
-    let mut c = app_mcp::Tools::new(host.clone(), host.profile.join("exports")).connect();
+    let mut c =
+        app_mcp::Tools::with_services(host.clone(), host.profile.join("exports"), None).connect();
     let edit = attempt(work, "edit", || {
         invoke(
             &mut c,

@@ -245,6 +245,13 @@ pub(crate) fn connect_engine_with_executable(
     Ok(jobs)
 }
 
+impl Tools {
+    /// App connections use the live UI bridge until the engine is attached.
+    pub fn new(host: Arc<crate::mcp::Host>, exports: PathBuf) -> Self {
+        Self::with_services(host, exports, Some(Arc::new(LiveBridgeServices)))
+    }
+}
+
 /// Live GPUI bridge delegate for `pm_mcp::services::McpServices` when running inside the app.
 pub(crate) struct LiveBridgeServices;
 

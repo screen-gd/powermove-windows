@@ -2480,11 +2480,14 @@ mod tests {
                 pm_agents::agent_surface::Aero::Op(..) => None,
             })
             .collect();
-        // Every tool `pm` calls in a script must be reachable from Aero.
+        // Every tool `pm` calls in a script must be reachable from Aero, or
+        // intentionally absent: pm.project.settings.get optionally calls
+        // manage_project list and tolerates its absence on Aero.
         for tool in crate::script::api_tools() {
             assert!(
-                script_route(&tool).is_some(),
-                "pm calls {tool} which is missing from Aero ROUTES"
+                script_route(&tool).is_some()
+                    || excluded.iter().any(|(name, _)| *name == tool),
+                "pm calls {tool} which is neither routed nor intentionally excluded"
             );
         }
         // The catalog, run_script included.

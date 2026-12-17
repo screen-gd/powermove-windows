@@ -147,9 +147,14 @@ impl Tools {
         let _ = STILLS.set(self.automation.clone());
         let _ = COMPLETION_HOST.set(self.host.clone());
     }
-    pub fn new(host: Arc<Host>, exports: PathBuf) -> Self {
+    /// Attach a host with optional UI services. The corpus worker has no live window.
+    pub fn with_services(
+        host: Arc<Host>,
+        exports: PathBuf,
+        services: Option<Arc<dyn pm_mcp::services::McpServices>>,
+    ) -> Self {
         let mut automation = Automation::attached(host.clone(), exports);
-        automation.services = Some(Arc::new(crate::mcp_services::LiveBridgeServices));
+        automation.services = services;
         Self {
             automation: Arc::new(Mutex::new(automation)),
             host,
