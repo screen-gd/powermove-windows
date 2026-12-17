@@ -21,6 +21,10 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(windows)]
+use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle};
 use std::path::{Component, Path, PathBuf};
 
 /// Largest file the runner reads back (a saved project, a frame).
@@ -391,7 +395,7 @@ impl Anchor {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         let meta = handle.metadata()?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
             return Err(std::io::ErrorKind::NotADirectory.into());
         }
         Ok(handle)
@@ -460,8 +464,11 @@ impl Anchor {
             .open(dir.real.join(name))
             .map_err(|e| err(&at, e))?;
         let m = f.metadata().map_err(|e| err(&at, e))?;
-        if m.file_type().is_symlink() {
+        if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(err(&at, std::io::ErrorKind::NotADirectory.into()));
+        }
+        if multiple_links(&f).map_err(|e| err(&at, e))? {
+            return Err(format!("{} is a hard link; refusing symlinks and hard links", at.display()));
         }
         if !m.is_file() {
             return Err(format!("{} is not a regular file", at.display()));
@@ -518,12 +525,16 @@ impl Anchor {
             // Gone between the listing and the look: skip it.
             let Ok(e) = e else { continue };
             let Ok(t) = e.file_type() else { continue };
-            let kind = if t.is_symlink() {
+            let kind = if e.metadata().map_err(|e| err(&self.path, e))?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 Kind::Symlink
             } else if t.is_dir() {
                 Kind::Dir
             } else if t.is_file() {
-                Kind::File
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+                let f = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(e.path()).map_err(|error| err(&e.path(), error))?;
+                if multiple_links(&f).map_err(|error| err(&e.path(), error))? { Kind::Symlink } else { Kind::File }
             } else {
                 Kind::Other
             };
@@ -532,4 +543,16 @@ impl Anchor {
         out.sort();
         Ok(out)
     }
+}
+
+/// An NTFS hard link looks like a regular file but can name data outside
+/// the run. Count links on the open handle rather than reopening the path.
+#[cfg(windows)]
+fn multiple_links(file: &File) -> std::io::Result<bool> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file stays open and info is a writable output record.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks != 1)
 }

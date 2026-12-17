@@ -282,7 +282,7 @@ fn the_cli_fails_a_failed_replay_and_no_component_inherits_the_environment() {
             assert!(!env.lines().any(|l| l.starts_with(leaked)), "{f}: {leaked}");
         }
         let home = env.lines().find(|l| l.starts_with("HOME=")).unwrap();
-        assert!(home.contains("codex-fake-model-high-r0/"), "{f}: {home}");
+        assert!(home.replace('\\', "/").contains("codex-fake-model-high-r0/"), "{f}: {home}");
     }
     // A replay the harness ignores exits 1 (a regression gate rejects it).
     let mut suite: Value =
@@ -312,12 +312,12 @@ fn the_cli_fails_a_failed_replay_and_no_component_inherits_the_environment() {
 const OUTSIDE: &str = "192.0.2.1:9";
 
 fn probe(confine: Option<&Confinement>, args: &[&str]) -> Value {
-    let out = pm_aero_eval::runner::sandbox::command(Path::new(FAKE), confine)
-        .arg("probe")
-        .args(args)
-        .env_clear()
-        .output()
-        .unwrap();
+    let mut cmd = pm_aero_eval::runner::sandbox::command(Path::new(FAKE), confine);
+    cmd.arg("probe").args(args).env_clear();
+    // Winsock loads its providers relative to SystemRoot.
+    #[cfg(windows)]
+    cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+    let out = cmd.output().unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -342,17 +342,42 @@ fn the_os_sandbox_refuses_outside_reads_and_non_loopback_connections() {
     let r = probe(Some(&c), &["--read", &s(&secret)]);
     assert!(r["read"].as_str().unwrap().starts_with("refused"), "{r}");
     assert_eq!(probe(Some(&c), &["--read", &s(&inside)])["read"], "ok");
+    assert_eq!(probe(Some(&c), &["--write", &s(&inside)])["write"], true);
+    assert_eq!(probe(Some(&c), &["--write", &s(&secret)])["write"], false);
+    #[cfg(windows)]
+    {
+        let link = root.join("linked-owner");
+        junction::create(&owner, &link).unwrap();
+        let linked = s(&link.join(secret.file_name().unwrap()));
+        assert_eq!(probe(None, &["--read", &linked])["read"], "ok");
+        let result = probe(Some(&c), &["--read", &linked, "--write", &linked]);
+        assert!(result["read"].as_str().unwrap().contains("os error 5"), "{result}");
+        assert_eq!(result["write"], false);
+    }
+    assert_eq!(std::fs::read(&secret).unwrap(), b"canary");
     // No outbound connection at all without a replay port, loopback included.
     let lo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = lo.local_addr().unwrap().to_string();
     assert_eq!(probe(None, &["--connect", &addr])["connect"], "ok");
     let r = probe(Some(&c), &["--connect", &addr]);
+    #[cfg(not(windows))]
+    assert!(r["connect"].as_str().unwrap().contains("not permitted"), "{r}");
+    // Windows silently drops cross-package loopback connections.
+    #[cfg(windows)]
     assert!(
-        r["connect"].as_str().unwrap().contains("not permitted"),
+        ["10060", "timed out", "10013"]
+            .iter()
+            .any(|error| r["connect"].as_str().unwrap().contains(error)),
         "{r}"
     );
     // The one allowed port is reachable.
+    #[cfg(not(windows))]
     let allowed = c.clone().allow_tcp(lo.local_addr().unwrap().port());
+    #[cfg(windows)]
+    let (allowed, addr, _listener) = {
+        let listener = c.replay_listener().unwrap();
+        (c.clone(), format!("127.0.0.1:{}", listener.port), listener)
+    };
     assert_eq!(
         probe(Some(&allowed), &["--connect", &addr])["connect"],
         "ok"
@@ -367,11 +392,14 @@ fn the_os_sandbox_refuses_outside_reads_and_non_loopback_connections() {
     );
     assert!(started.elapsed() < Duration::from_secs(2));
     // The owner's home and /Users are always protected.
-    let p = c.profile();
-    assert!(
-        p.contains("(deny network*)") && p.contains("(subpath \"/Users\")"),
-        "{p}"
-    );
+    #[cfg(not(windows))]
+    {
+        let p = c.profile();
+        assert!(
+            p.contains("(deny network*)") && p.contains("(subpath \"/Users\")"),
+            "{p}"
+        );
+    }
     if let Some(h) = std::env::var_os("HOME") {
         let h = std::fs::canonicalize(h).unwrap();
         assert!(c.protected.contains(&h));
@@ -388,7 +416,7 @@ fn a_replay_run_is_confined_end_to_end() {
     cfg.sandbox_protect = vec![owner.clone()];
     let (suite, task) = task(
         &cfg,
-        &format!("[probe read={} connect={OUTSIDE}]", secret.display()),
+        &format!("[probe read=@fixture/owner/secret.txt connect={OUTSIDE}]"),
         None,
     );
     let r = replay(&mut cfg, &suite, &task, HarnessId::Codex, 0);
@@ -416,7 +444,7 @@ fn paths_the_host_names_and_symlinks_are_never_read() {
     for (rep, marker, want) in [
         (
             0,
-            format!("[saved-outside {}]", outside.display()),
+            "[saved-outside @fixture/elsewhere.pmv]".to_string(),
             "is not a file inside",
         ),
         (1, "[saved-symlink]".to_string(), "symlink"),
@@ -453,6 +481,7 @@ fn paths_the_host_names_and_symlinks_are_never_read() {
     );
 }
 
+#[cfg(unix)]
 fn survivors(arg: &str) -> bool {
     std::process::Command::new("/usr/bin/pgrep")
         .args(["-f", &format!("^/bin/sleep {arg}$")])
@@ -461,12 +490,33 @@ fn survivors(arg: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The fixture records the grandchild PID before its parent sleeps or exits.
+#[cfg(windows)]
+fn holder_alive(path: &Path) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    let pid = std::fs::read_to_string(path.join("home/holder.pid")).unwrap().parse().unwrap();
+    // SAFETY: the queried process is never modified and its handle is closed.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(87));
+            return false;
+        }
+        let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        CloseHandle(handle);
+        alive
+    }
+}
+
 #[test]
 fn a_deadline_stops_the_whole_process_group_at_once() {
     // Review scenario: a grandchild held stdout after its parent was killed.
     let (_t, mut cfg) = setup();
     let limits = Some(Limits {
-        wall_secs: 1,
+        // Leave time to start the Windows broker and its two generations
+        // of children even when the full suite starts packages in parallel.
+        wall_secs: if cfg!(windows) { 3 } else { 1 },
         steps: 60,
     });
     let (suite, t) = task(&cfg, "[holder]", limits.clone());
@@ -475,7 +525,10 @@ fn a_deadline_stops_the_whole_process_group_at_once() {
     let took = started.elapsed();
     assert!(r.timed_out && !r.success);
     assert!(took < Duration::from_secs(8), "{took:?}");
+    #[cfg(unix)]
     assert!(!survivors("31.7"), "the grandchild survived");
+    #[cfg(windows)]
+    assert!(!holder_alive(&dir(&cfg, &t, HarnessId::Codex, 0)));
     assert_eq!(r.error, None, "{:?}", r.error);
 
     // A parent that exits at once, leaving a grandchild on its output.
@@ -487,7 +540,10 @@ fn a_deadline_stops_the_whole_process_group_at_once() {
         "{:?}",
         started.elapsed()
     );
+    #[cfg(unix)]
     assert!(!survivors("32.3"), "the grandchild survived");
+    #[cfg(windows)]
+    assert!(!holder_alive(&dir(&cfg, &t, HarnessId::Codex, 1)));
     assert!(!r.timed_out);
 }
 

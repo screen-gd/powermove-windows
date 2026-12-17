@@ -6,16 +6,15 @@ use pm_aero_eval::runner::paths::{Anchor, Kind};
 use pm_aero_eval::runner::sandbox::Confinement;
 use std::path::Path;
 
-/// Make a link in the form the host platform needs. Windows distinguishes
-/// file and directory links; every target in these tests exists first.
+/// Exercise NTFS junctions and hard links even without Developer Mode.
 fn symlink(target: &Path, link: &Path) {
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link).unwrap();
     #[cfg(windows)]
     if std::fs::metadata(target).is_ok_and(|meta| meta.is_dir()) {
-        std::os::windows::fs::symlink_dir(target, link).unwrap();
+        junction::create(target, link).unwrap();
     } else {
-        std::os::windows::fs::symlink_file(target, link).unwrap();
+        std::fs::hard_link(target, link).unwrap();
     }
 }
 
@@ -36,8 +35,17 @@ fn reads_stay_on_the_run_folder_opened_at_the_start() {
     let a = Anchor::open(&run).unwrap();
     // The run folder's path is swapped for a link to another folder after it
     // was opened: reads keep reaching the folder that was opened.
+    #[cfg(windows)]
+    {
+        // Windows pins the directory by denying delete sharing, so the
+        // swap itself fails while the anchor is alive.
+        assert!(std::fs::rename(&run, t.path().join("moved")).is_err());
+        assert_eq!(a.read(Path::new("exports/saved.pmv")).unwrap(), b"inside");
+        drop(a);
+    }
     std::fs::rename(&run, t.path().join("moved")).unwrap();
     symlink(&outside, &run);
+    #[cfg(unix)]
     assert_eq!(a.read(Path::new("exports/saved.pmv")).unwrap(), b"inside");
     // Opening the swapped path itself is refused (its last component is a link).
     assert!(Anchor::open(&run).unwrap_err().contains("symlink"));
@@ -115,10 +123,25 @@ fn a_profile_that_cannot_be_applied_refuses_the_run() {
     let mut broken = c.clone();
     broken.root = Path::new("/nonexistent\" (allow default)").to_path_buf();
     assert!(broken.verify().unwrap_err().contains("refusing"));
-    // The replay's port is the only outbound rule.
-    let p = c.clone().allow_tcp(4242).profile();
-    assert!(p.contains("(remote tcp \"localhost:4242\")"), "{p}");
-    assert!(!c.profile().contains("network-outbound"), "{}", c.profile());
+    #[cfg(windows)]
+    {
+        // Ask the actual verification process to reject a readable root.
+        let mut conflicting = c.clone();
+        conflicting.protected.push(c.root.clone());
+        assert!(
+            conflicting
+                .verify()
+                .unwrap_err()
+                .contains("protected root is readable")
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        // The replay's port is the only outbound rule.
+        let p = c.clone().allow_tcp(4242).profile();
+        assert!(p.contains("(remote tcp \"localhost:4242\")"), "{p}");
+        assert!(!c.profile().contains("network-outbound"), "{}", c.profile());
+    }
 }
 
 #[test]

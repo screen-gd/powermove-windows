@@ -95,6 +95,8 @@ mod job {
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
         JobObjectBasicAccountingInformation, QueryInformationJobObject, TerminateJobObject,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
@@ -120,17 +122,21 @@ mod job {
             let mut entry: THREADENTRY32 = std::mem::zeroed();
             entry.dwSize = size_of::<THREADENTRY32>() as u32;
             let mut more = Thread32First(snapshot, &mut entry) != 0;
+            let mut resumed = false;
             while more {
                 if entry.th32OwnerProcessID == pid {
                     let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
                     if !thread.is_null() {
-                        ResumeThread(thread);
+                        resumed |= ResumeThread(thread) != u32::MAX;
                         CloseHandle(thread);
                     }
                 }
                 more = Thread32Next(snapshot, &mut entry) != 0;
             }
             CloseHandle(snapshot);
+            if !resumed {
+                return Err(std::io::Error::other("no suspended child thread resumed"));
+            }
         }
         Ok(())
     }
@@ -141,17 +147,27 @@ mod job {
         // SAFETY: a fresh job handle, checked; the child's handle is live.
         let joined = unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             if job.is_null() {
                 Err(std::io::Error::last_os_error())
-            } else if AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0 {
+            } else if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of_val(&limits) as u32,
+            ) == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0 {
                 let e = std::io::Error::last_os_error();
+                CloseHandle(job);
+                Err(e)
+            } else if let Err(e) = resume(child.id()) {
                 CloseHandle(job);
                 Err(e)
             } else {
                 Ok(job)
             }
         };
-        let job = match joined.and_then(|job| resume(child.id()).map(|()| job)) {
+        let job = match joined {
             Ok(job) => job,
             Err(e) => {
                 let _ = child.kill();

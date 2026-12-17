@@ -30,16 +30,21 @@ fn main() {
             .cloned()
     };
     match args.first().map(String::as_str) {
+        #[cfg(windows)]
+        Some("hold-output") => std::thread::sleep(std::time::Duration::from_secs(32)),
         Some("exec") => fake_cli(&args, Cli::Codex),
         Some("--print") => fake_cli(&args, Cli::Claude),
-        Some("probe") => println!(
-            "{}",
-            probe(
+        Some("probe") => {
+            let mut out = probe(
                 value("--read").as_deref(),
                 value("--connect").as_deref(),
                 value("--env").as_deref()
-            )
-        ),
+            );
+            if let Some(path) = value("--write") {
+                out["write"] = json!(std::fs::write(path, b"probe").is_ok());
+            }
+            println!("{out}");
+        }
         _ if args.iter().any(|a| a == "--powermove-mcp") => {
             proxy(Path::new(&value("--profile").expect("--profile")))
         }
@@ -50,6 +55,15 @@ fn main() {
                 .unwrap_or_else(|| profile.join("exports"));
             host(&profile, &exports)
         }
+    }
+}
+
+/// Tests place runs at fixture/out/task/slot/{profile,home}. Keep actual
+/// home paths out of recorded prompts and resolve them only in the child.
+fn fixture_path(base: &Path, value: &str) -> String {
+    match value.strip_prefix("@fixture/") {
+        Some(rel) => base.ancestors().nth(4).unwrap().join(rel).display().to_string(),
+        None => value.to_owned(),
     }
 }
 
@@ -69,6 +83,8 @@ fn probe(read: Option<&str>, connect: Option<&str>, env: Option<&str>) -> Value 
                 match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(3))
                 {
                     Ok(_) => "ok".to_string(),
+                    #[cfg(windows)]
+                    Err(e) if e.raw_os_error() == Some(10013) => format!("not permitted: {e}"),
                     Err(e) => format!("refused: {e}"),
                 },
         });
@@ -246,7 +262,7 @@ impl Host {
                 let doc = self.doc.as_ref().ok_or("no project open")?.to_string();
                 // A host that names a file outside the run (or a link to one).
                 if let Some(target) = self.marker("[saved-outside ") {
-                    return Ok(text(json!({"path": target})));
+                    return Ok(text(json!({"path": fixture_path(&self.profile, &target)})));
                 }
                 std::fs::create_dir_all(&self.exports).unwrap();
                 let path = self.exports.join(format!("saved-{}.pmv", self.saves));
@@ -255,9 +271,9 @@ impl Host {
                     std::fs::write(&real, &doc).unwrap();
                     #[cfg(unix)]
                     std::os::unix::fs::symlink(&real, &path).unwrap();
-                    // Needs Developer Mode or the symlink privilege.
+                    // A real second name on NTFS, without Developer Mode.
                     #[cfg(windows)]
-                    std::os::windows::fs::symlink_file(&real, &path).unwrap();
+                    std::fs::hard_link(&real, &path).unwrap();
                 } else {
                     std::fs::write(&path, doc).unwrap();
                 }
@@ -526,13 +542,15 @@ fn fake_cli(args: &[String], cli: Cli) {
                 .find_map(|w| w.strip_prefix(&format!("{k}=")))
                 .map(str::to_owned)
         };
-        let r = probe(field("read").as_deref(), field("connect").as_deref(), None);
+        let read = field("read").map(|p| fixture_path(Path::new(&home), &p));
+        let r = probe(read.as_deref(), field("connect").as_deref(), None);
         std::fs::write(Path::new(&home).join("probe.json"), r.to_string()).unwrap();
     }
     if prompt.contains("[holder") {
         // A grandchild that keeps stdout open (a distinctive duration, so a
         // test can look for survivors). Never waited on: it is meant to be
         // left behind for the runner to stop.
+        #[cfg(unix)]
         #[allow(clippy::zombie_processes)]
         std::process::Command::new("/bin/sleep")
             .arg(if prompt.contains("[holder-exit]") {
@@ -543,6 +561,16 @@ fn fake_cli(args: &[String], cli: Cli) {
             .stdout(std::process::Stdio::inherit())
             .spawn()
             .unwrap();
+        #[cfg(windows)]
+        {
+            #[allow(clippy::zombie_processes)]
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("hold-output")
+                .stdout(std::process::Stdio::inherit())
+                .spawn()
+                .unwrap();
+            std::fs::write(Path::new(&home).join("holder.pid"), child.id().to_string()).unwrap();
+        }
         if prompt.contains("[holder-exit]") {
             writeln!(out, r#"{{"type":"thread.started","thread_id":"th_fake"}}"#).unwrap();
             return;
@@ -594,7 +622,13 @@ fn fake_cli(args: &[String], cli: Cli) {
             #[cfg(unix)]
             std::os::unix::fs::symlink("/etc", ext.join("evil")).unwrap();
             #[cfg(windows)]
-            std::os::windows::fs::symlink_dir(r"C:\Windows", ext.join("evil")).unwrap();
+            {
+                // AppContainer cannot create junctions. Link a file from
+                // outside the extension into its tree instead.
+                let evil = ext.join("evil");
+                std::fs::create_dir(&evil).unwrap();
+                std::fs::hard_link(Path::new(profile).join("fake-prompt.txt"), evil.join("index.js")).unwrap();
+            }
         }
     }
     let edit = |commands: &Value| {

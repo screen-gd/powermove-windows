@@ -693,6 +693,8 @@ pub fn headless(
     crate::mcp_extensions::run(move |fonts| -> anyhow::Result<()> {
         if eval {
             let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
+                #[cfg(windows)]
+                lock_root: Some(profile.join("project-locks")),
                 journal_root: Some(profile.join("journals")),
                 backup_root: Some(profile.join("backups")),
                 write_coordinator: Some(crate::file_coordination::system()),
