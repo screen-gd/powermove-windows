@@ -88,9 +88,16 @@ fn entry() -> Check {
         }
     }
     let mut queue = EntryQueue::default();
-    checked(queue.push_file("/synthetic/First.PMV".into()))?;
-    checked(queue.push_file("/synthetic/First.PMV".into()))?;
-    checked(queue.push_file("/synthetic/Second.pmv".into()))?;
+    let root = PathBuf::from(if cfg!(windows) {
+        r"C:\synthetic"
+    } else {
+        "/synthetic"
+    });
+    let first = root.join("First.PMV");
+    let second = root.join("Second.pmv");
+    checked(queue.push_file(first.clone()))?;
+    checked(queue.push_file(first.clone()))?;
+    checked(queue.push_file(second.clone()))?;
     let mut host = Host {
         fail: true,
         ..Default::default()
@@ -99,13 +106,7 @@ fn entry() -> Check {
     assert_eq!(queue.pending(), (0, 2));
     host.fail = false;
     checked(queue.drain_files(&mut host))?;
-    assert_eq!(
-        host.paths,
-        vec![
-            PathBuf::from("/synthetic/First.PMV"),
-            PathBuf::from("/synthetic/Second.pmv")
-        ]
-    );
+    assert_eq!(host.paths, [first, second]);
     assert_eq!(queue.pending(), (0, 0));
     assert!(queue.push_file("relative.pmv".into()).is_err());
     Ok(())

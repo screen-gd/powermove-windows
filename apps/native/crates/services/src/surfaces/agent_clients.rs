@@ -497,8 +497,13 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(windows))]
     fn executable() -> &'static Path {
         Path::new("/Applications/Powermove.app/Contents/MacOS/Powermove")
+    }
+    #[cfg(windows)]
+    fn executable() -> &'static Path {
+        Path::new(r"C:\Program Files\Powermove\Powermove.exe")
     }
     fn connect(client: Client, text: &str, receipt: Option<&Receipt>) -> Change {
         plan(
@@ -705,7 +710,10 @@ mod tests {
     #[test]
     fn original_app_switch_requires_exact_entry_and_consumes_explicit_consent() {
         use super::super::client_consent::{Answer, Found};
+        #[cfg(not(windows))]
         let original = Path::new("/Applications/Powermove Original.app/Contents/MacOS/Powermove");
+        #[cfg(windows)]
+        let original = Path::new(r"C:\Program Files\Powermove Original\Powermove.exe");
         let text = copy_setup(Client::ClaudeDesktop, original).unwrap();
         assert_eq!(
             classify_claude(&text, Some(original), executable(), false),

@@ -664,15 +664,29 @@ mod tests {
     }
     #[test]
     fn decoded_local_media_still_requires_a_valid_local_media_path() {
+        #[cfg(not(windows))]
         let home = Path::new("/Users/p");
-        for raw in [
+        #[cfg(windows)]
+        let home = Path::new(r"C:\Users\p");
+        #[cfg(not(windows))]
+        let cases = [
             "~/%2E%2E/clip.mp4",
             "~/%2Ftmp/clip.mp4",
             "/tmp/clip%00.mp4",
             "file:///tmp/clip%00.mp4",
             "%2Ftmp/clip.mp4",
             "/tmp/clip.mp4%2Etxt",
-        ] {
+        ];
+        #[cfg(windows)]
+        let cases = [
+            "~/%2E%2E/clip.mp4",
+            "~/%2Ftmp/clip.mp4",
+            r"C:\tmp\clip%00.mp4",
+            "file:///C:/tmp/clip%00.mp4",
+            r"C:%5Ctmp%5Cclip.mp4",
+            r"C:\tmp\clip.mp4%2Etxt",
+        ];
+        for raw in cases {
             assert_eq!(local_media(raw, home), None, "{raw}");
         }
     }
@@ -703,7 +717,10 @@ mod tests {
             "\n",
             "```\n",
         ];
+        #[cfg(not(windows))]
         let home = Path::new("/Users/p");
+        #[cfg(windows)]
+        let home = Path::new(r"C:\Users\p");
         assert!(reply_media("![x](你好你好你好)", home).is_empty());
         assert!(reply_media("![x](https你好你好)", home).is_empty());
         let mut seed = 0x2545_f491_4f6c_dd1du64;

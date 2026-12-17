@@ -3682,7 +3682,14 @@ mod panel_capture_persistence {
         let path = PathBuf::from(facts["path"].as_str().expect("path in facts"));
         assert!(path.is_absolute());
         assert!(path.exists());
-        assert!(path.to_string_lossy().contains("captures/capture_window_"));
+        assert!(path.parent().unwrap().ends_with("captures"));
+        assert!(
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("capture_window_")
+        );
         assert_eq!(std::fs::read(&path).unwrap(), b"\x89PNG\r\n\x1a\n");
     }
 }
