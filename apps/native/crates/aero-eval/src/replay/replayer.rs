@@ -181,7 +181,10 @@ impl ReplayServer {
             format!("refusing the replay: its port is not held on every interface: {e}")
         })?;
         let listener: TcpListener = hold.listener().ok_or("the hold has no listener")?;
+        #[cfg(unix)]
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, hold.port));
         let stop = Arc::new(AtomicBool::new(false));
         let replayer = Arc::new(Mutex::new(replayer));
         let (s, r) = (stop.clone(), replayer.clone());
@@ -191,7 +194,18 @@ impl ReplayServer {
                     break;
                 }
                 let Ok(mut stream) = conn else { continue };
+                #[cfg(unix)]
                 if !stream.peer_addr().is_ok_and(|p| p.ip().is_loopback()) {
+                    continue;
+                }
+                #[cfg(windows)]
+                if !stream
+                    .peer_addr()
+                    .is_ok_and(|p| p.ip().to_canonical().is_loopback())
+                    || !stream.local_addr().is_ok_and(|a| {
+                        a.ip().to_canonical() == std::net::Ipv4Addr::LOCALHOST
+                    })
+                {
                     continue;
                 }
                 if stream.set_read_timeout(Some(deadline)).is_err()

@@ -313,9 +313,18 @@ fn looks_like_key(text: &str) -> bool {
 }
 
 /// Rewrite every occurrence of the given working folders in strings to
-/// [`WORKSPACE`] (longest first, so nested folders map cleanly).
+/// [`WORKSPACE`] (longest first, so nested folders map cleanly). A Windows
+/// folder embedded in a JSON string has its backslashes escaped there.
 pub fn normalise_paths(v: &mut Value, folders: &[String]) {
     let mut folders: Vec<&String> = folders.iter().filter(|f| !f.is_empty()).collect();
+    #[cfg(windows)]
+    let escaped: Vec<String> = folders
+        .iter()
+        .filter(|f| f.contains('\\'))
+        .map(|f| f.replace('\\', "\\\\"))
+        .collect();
+    #[cfg(windows)]
+    folders.extend(&escaped);
     folders.sort_by_key(|f| std::cmp::Reverse(f.len()));
     fn walk(v: &mut Value, folders: &[&String]) {
         match v {

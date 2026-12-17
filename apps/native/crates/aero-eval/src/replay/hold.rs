@@ -14,19 +14,28 @@
 //! one cannot be held. Connections that reach a holder are dropped at once;
 //! only loopback peers reach the replay.
 //!
-//! On Windows `SO_REUSEADDR` lets a socket take a port another socket
-//! holds, so [`PortHold::prove`] finds the hold open there and the replay
-//! is refused, as it is anyway without an OS sandbox (`runner::sandbox`).
+//! On Windows a dual-stack IPv6 wildcard occupies both families' wildcard
+//! namespace. Making that one socket exclusive blocks every specific and
+//! wildcard listener of either family, including interfaces added later; an
+//! IPv6-only wildcard does not, because a dual-stack socket can still bind
+//! beside it. [`PortHold::prove`] still tries the ordinary ways to take the
+//! port before a replay starts.
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::thread::JoinHandle;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 /// How often the watchdog looks for new addresses.
+#[cfg(unix)]
 const RESCAN: Duration = Duration::from_millis(200);
 /// How often holders drop connections that reached them.
+#[cfg(unix)]
 const DROP_EVERY: Duration = Duration::from_millis(20);
 
 /// Every address of every interface of this machine, IPv6 link-local ones
@@ -168,8 +177,39 @@ fn wildcards(port: u16) -> [SocketAddr; 2] {
     ]
 }
 
+/// Reserve both families' wildcard namespace, including interfaces added later.
+#[cfg(windows)]
+fn exclusive() -> std::io::Result<Socket> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        SO_EXCLUSIVEADDRUSE, SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, setsockopt,
+    };
+    let s = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    s.set_only_v6(false)?;
+    let on = 1i32;
+    // SAFETY: a live socket and a BOOL valid for the duration of setsockopt.
+    if unsafe {
+        setsockopt(
+            s.as_raw_socket() as _,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            (&on as *const i32).cast(),
+            std::mem::size_of_val(&on) as i32,
+        )
+    } == SOCKET_ERROR
+    {
+        // SAFETY: read the last Winsock error on this thread.
+        return Err(std::io::Error::from_raw_os_error(unsafe {
+            WSAGetLastError()
+        }));
+    }
+    s.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())?;
+    Ok(s)
+}
+
 /// A listening holder: `SO_REUSEADDR` (so specific addresses bind beside the
 /// wildcard), never `SO_REUSEPORT`, IPv6 sockets IPv6-only.
+#[cfg(unix)]
 fn holder(addr: SocketAddr) -> std::io::Result<Socket> {
     let s = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     if addr.is_ipv6() {
@@ -189,26 +229,32 @@ fn unusable(e: &std::io::Error) -> bool {
     return e.kind() == std::io::ErrorKind::AddrNotAvailable;
 }
 
-/// The address is taken (`EADDRINUSE`, Windows' `WSAEADDRINUSE`).
+/// The address is taken (`EADDRINUSE`, Windows' `WSAEADDRINUSE` or the
+/// `WSAEACCES` an exclusive wildcard answers with).
 fn in_use(e: &std::io::Error) -> bool {
     #[cfg(unix)]
     return e.raw_os_error() == Some(libc::EADDRINUSE);
     #[cfg(windows)]
-    return e.kind() == std::io::ErrorKind::AddrInUse;
+    return e.kind() == std::io::ErrorKind::AddrInUse
+        || e.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEACCES);
 }
 
+#[cfg(unix)]
 struct Shared {
     stop: AtomicBool,
     broken: Mutex<Option<String>>,
     holders: Mutex<Vec<(SocketAddr, Socket)>>,
 }
 
-/// One TCP port held on every interface; the replay serves on its loopback
-/// listener.
+/// One TCP port held on every interface. Unix serves on its loopback
+/// listener; Windows serves on the exclusive dual-stack wildcard and admits
+/// only connections whose peer and local address are loopback.
 pub struct PortHold {
     pub port: u16,
     listener: Option<TcpListener>,
+    #[cfg(unix)]
     shared: Arc<Shared>,
+    #[cfg(unix)]
     thread: Option<JoinHandle<()>>,
 }
 
@@ -226,6 +272,23 @@ impl PortHold {
         Err(format!("could not hold a port on every interface: {last}"))
     }
 
+    #[cfg(windows)]
+    fn try_take() -> Result<Self, String> {
+        let socket = exclusive().map_err(|e| e.to_string())?;
+        let port = socket
+            .local_addr()
+            .map_err(|e| e.to_string())?
+            .as_socket()
+            .ok_or("no port")?
+            .port();
+        socket.listen(64).map_err(|e| e.to_string())?;
+        Ok(Self {
+            port,
+            listener: Some(socket.into()),
+        })
+    }
+
+    #[cfg(unix)]
     fn try_take() -> Result<Self, String> {
         let lo = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
             .and_then(|s| {
@@ -270,7 +333,8 @@ impl PortHold {
         })
     }
 
-    /// The loopback listener the replay serves on (taken once).
+    /// The replay's listener (taken once): loopback on Unix, the exclusive
+    /// dual-stack wildcard on Windows.
     pub fn listener(&mut self) -> Option<TcpListener> {
         self.listener.take()
     }
@@ -317,12 +381,21 @@ impl PortHold {
         Ok(())
     }
 
-    /// Why the hold stopped covering every interface, if it did.
+    /// Why the hold stopped covering every interface, if it did. Windows'
+    /// static exclusive wildcards cover interfaces added later.
+    #[cfg(unix)]
     pub fn broken(&self) -> Option<String> {
         self.shared.broken.lock().unwrap().clone()
     }
 
+    /// See the Unix variant.
+    #[cfg(windows)]
+    pub fn broken(&self) -> Option<String> {
+        None
+    }
+
     /// The addresses held besides loopback (for reports and tests).
+    #[cfg(unix)]
     pub fn held(&self) -> Vec<SocketAddr> {
         self.shared
             .holders
@@ -331,6 +404,12 @@ impl PortHold {
             .iter()
             .map(|(a, _)| *a)
             .collect()
+    }
+
+    /// The two wildcard namespaces Windows' dual-stack hold covers.
+    #[cfg(windows)]
+    pub fn held(&self) -> Vec<SocketAddr> {
+        wildcards(self.port).to_vec()
     }
 }
 
@@ -357,6 +436,7 @@ fn try_bind(
     s.listen(1)
 }
 
+#[cfg(unix)]
 fn watchdog(s: &Shared, port: u16) {
     let mut scanned = Instant::now();
     while !s.stop.load(Ordering::SeqCst) {
@@ -393,6 +473,7 @@ fn watchdog(s: &Shared, port: u16) {
     }
 }
 
+#[cfg(unix)]
 impl Drop for PortHold {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
