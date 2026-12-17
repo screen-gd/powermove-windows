@@ -1137,7 +1137,11 @@ fn solid_clip(path: &std::path::Path, color: &str) {
         .args(["-v", "error", "-y", "-f", "lavfi", "-i", &source])
         .args([
             "-c:v",
-            "h264_videotoolbox",
+            if cfg!(windows) {
+                "h264_mf"
+            } else {
+                "h264_videotoolbox"
+            },
             "-b:v",
             "2M",
             "-pix_fmt",

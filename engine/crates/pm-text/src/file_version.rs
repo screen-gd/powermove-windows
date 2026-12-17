@@ -136,7 +136,7 @@ mod windows {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -175,6 +175,7 @@ mod tests {
             .unwrap()
             .set_modified(modified)
             .unwrap();
+        std::fs::remove_file(&path).unwrap();
         std::fs::rename(&other, &path).unwrap();
         let replaced = FileVersion::of(&path).unwrap();
         assert_eq!(
