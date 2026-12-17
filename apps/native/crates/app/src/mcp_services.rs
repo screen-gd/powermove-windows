@@ -3472,7 +3472,11 @@ impl EngineHook for EngineJobs {
             .collect();
         let big = if probes.is_empty() { vec![] } else { self.source_frames(&r.request, &probes, size).unwrap_or_default() };
         let read = big.len() == probes.len();
-        let texts = if read { crate::faces::text(&big) } else { vec![] };
+        let texts = if read {
+            crate::faces::text(&big).map_err(Error::invalid)?
+        } else {
+            vec![]
+        };
         let out = Structure {
             step,
             boundaries,
@@ -3481,20 +3485,26 @@ impl EngineHook for EngineJobs {
                 .enumerate()
                 .map(|(i, shot)| {
                     let here = read && i < READ;
-                    StructureShot {
-                        faces: here.then(|| crate::faces::detect(&big[2 * i..2 * i + 2])),
+                    Ok(StructureShot {
+                        faces: if here {
+                            Some(crate::faces::detect(&big[2 * i..2 * i + 2]).map_err(Error::invalid)?)
+                        } else {
+                            None
+                        },
                         // The text both frames show (a card holds still; a
                         // caption over moving footage changes): the frame
                         // with less of it.
-                        text: here.then(|| {
+                        text: if here {
                             let (a, b) = (&texts[2 * i], &texts[2 * i + 1]);
                             let area = |v: &Vec<[f64; 4]>| v.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum::<f64>();
-                            if area(a) <= area(b) { a.clone() } else { b.clone() }
-                        }),
+                            Some(if area(a) <= area(b) { a.clone() } else { b.clone() })
+                        } else {
+                            None
+                        },
                         shot,
-                    }
+                    })
                 })
-                .collect(),
+                .collect::<Result<Vec<_>>>()?,
         };
         if let Ok(mut k) = KEPT.lock() {
             if k.len() >= 16 {
@@ -3553,18 +3563,21 @@ impl EngineHook for EngineJobs {
         if small.len() != times.len() || big.len() != times.len() {
             return Err(Error::invalid("Engine did not return every requested media frame"));
         }
-        Ok(changes
+        let pictures = changes
             .into_iter()
             .enumerate()
-            .map(|(i, change)| pm_mcp::media_tools::PictureCompare {
-                change,
-                shift: Some(picture_shift(&small[2 * i], &small[2 * i + 1])),
-                faces: [
-                    crate::faces::detect(std::slice::from_ref(&big[2 * i])),
-                    crate::faces::detect(std::slice::from_ref(&big[2 * i + 1])),
-                ],
+            .map(|(i, change)| {
+                Ok(pm_mcp::media_tools::PictureCompare {
+                    change,
+                    shift: Some(picture_shift(&small[2 * i], &small[2 * i + 1])),
+                    faces: [
+                        crate::faces::detect(std::slice::from_ref(&big[2 * i])).map_err(Error::invalid)?,
+                        crate::faces::detect(std::slice::from_ref(&big[2 * i + 1])).map_err(Error::invalid)?,
+                    ],
+                })
             })
-            .collect())
+            .collect::<Result<Vec<_>>>()?;
+        Ok(pictures)
     }
     fn sample(&self, request: &FrameRequest) -> Result<Vec<Image>> {
         let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
@@ -3583,12 +3596,14 @@ impl EngineHook for EngineJobs {
         let frames = self.source_frames(&request.request, &times, (request.width, request.height))?;
         let frames_out = frames
             .iter()
-            .map(|(pixels, w, h)| pm_mcp::media_tools::FrameLayout {
-                faces: crate::faces::in_one(pixels, *w, *h),
-                bodies: crate::faces::bodies_in_one(pixels, *w, *h),
-                text: crate::overlays::text_lines(pixels, *w, *h),
+            .map(|(pixels, w, h)| {
+                Ok(pm_mcp::media_tools::FrameLayout {
+                    faces: crate::faces::in_one(pixels, *w, *h).map_err(Error::invalid)?,
+                    bodies: crate::faces::bodies_in_one(pixels, *w, *h),
+                    text: crate::overlays::text_lines(pixels, *w, *h).map_err(Error::invalid)?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         Ok(pm_mcp::media_tools::Layout { frames: frames_out, graphics: crate::overlays::graphics(&frames) })
     }
     fn luma(&self, request: &FrameRequest, regions: &[[f64; 4]]) -> Result<Vec<Vec<[f64; 4]>>> {
@@ -3600,7 +3615,7 @@ impl EngineHook for EngineJobs {
     fn faces(&self, request: &FrameRequest) -> Result<Vec<[f64; 4]>> {
         let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
         let frames = self.source_frames(&request.request, &times, (request.width, request.height))?;
-        Ok(crate::faces::detect(&frames))
+        crate::faces::detect(&frames).map_err(Error::invalid)
     }
     fn sheet(&self, request: &SheetRequest) -> Result<Image> {
         let times: Vec<f64> = request.cells.iter().map(|c| c.source).collect();

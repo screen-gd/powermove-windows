@@ -1,8 +1,9 @@
 //! The captions an export burned in, read back from the written file (w243:
 //! the project, the viewer and every check showed captions while the file had
 //! none). A few frames where a cue should show are decoded from the file and
-//! their text recognized on this Mac (Vision); a cue whose words are not
-//! there, or that runs off the frame, is a blocking finding.
+//! their text recognized by the system OCR (Vision on macOS, Media OCR on
+//! Windows); a cue whose words are not there, or that runs off the frame, is
+//! a blocking finding.
 #[cfg(target_os = "macos")]
 use objc2::{
     rc::{Allocated, Retained},
@@ -16,6 +17,8 @@ use objc2_core_graphics::{
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSArray, NSDictionary, NSRect, NSString};
 use serde_json::{Value, json};
+#[cfg(windows)]
+use crate::vision_win::read;
 
 #[cfg(target_os = "macos")]
 #[link(name = "Vision", kind = "framework")]
@@ -232,11 +235,17 @@ fn read(pixels: &[u8], w: u32, h: u32) -> Vec<(String, [f64; 4])> {
     }
 }
 
-#[cfg(windows)]
-fn read(_pixels: &[u8], _w: u32, _h: u32) -> Vec<(String, [f64; 4])> {
-    // Windows has no Vision OCR; caption readback reports no text until a
-    // Windows OCR implementation lands.
-    vec![]
+/// Reads one frame for verification. Windows OCR failures stay failures;
+/// macOS keeps Vision's historical catch-and-empty behavior.
+pub(crate) fn read_checked(pixels: &[u8], w: u32, h: u32) -> Result<Vec<(String, [f64; 4])>, String> {
+    #[cfg(windows)]
+    {
+        read(pixels, w, h).map_err(|e| format!("{e:#}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(pixels, w, h))).unwrap_or_default())
+    }
 }
 
 /// What one frame of the file showed against the cue expected there: the
@@ -286,36 +295,91 @@ fn judge(cue: &Expected, lines: &[(String, [f64; 4])]) -> Option<Value> {
 }
 
 /// The lines of text in the written file at `path` (`size` its frame) at
-/// each of `times` (seconds into the file); empty where a frame can't be
-/// read.
-pub(crate) fn read_frames(path: &std::path::Path, times: &[f64], size: (u32, u32)) -> Vec<Vec<(String, [f64; 4])>> {
+/// each of `times` (seconds into the file). Windows reports decode and OCR
+/// failures; macOS keeps empty-frame fallback behavior.
+pub(crate) fn read_frames(
+    path: &std::path::Path,
+    times: &[f64],
+    size: (u32, u32),
+) -> Result<Vec<Vec<(String, [f64; 4])>>, String> {
     if times.is_empty() || size.0 == 0 || size.1 == 0 {
-        return vec![];
+        return Ok(vec![]);
     }
     let k = (1280. / f64::from(size.0.max(size.1))).min(1.);
     let even = |v: u32| (((f64::from(v) * k) / 2.).round().max(8.) as u32) * 2;
     let (w, h) = (even(size.0), even(size.1));
-    let Ok(mut renderer) = pm_render::Renderer::headless() else {
-        return vec![];
+    let mut renderer = match pm_render::Renderer::headless() {
+        Ok(renderer) => renderer,
+        Err(e) => {
+            if cfg!(windows) {
+                return Err(format!("the written file could not be decoded: {e}"));
+            }
+            return Ok(vec![]);
+        }
     };
-    times
-        .iter()
-        .map(|&at| {
-            let time = pm_protocol::common::Ticks::saturating_from_i128(
-                (at * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i128,
-            );
-            renderer
-                .source_rgba8_export(path, time, pm_protocol::common::Size::new(w, h), pm_protocol::snapshot::SourceFit::Stretch, None, false)
-                .ok()
-                .map(|pixels| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&pixels, w, h))).unwrap_or_default())
-                .unwrap_or_default()
-        })
-        .collect()
+    let mut out = vec![];
+    for &at in times {
+        let time = pm_protocol::common::Ticks::saturating_from_i128(
+            (at * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i128,
+        );
+        let pixels = match renderer.source_rgba8_export(
+            path,
+            time,
+            pm_protocol::common::Size::new(w, h),
+            pm_protocol::snapshot::SourceFit::Stretch,
+            None,
+            false,
+        ) {
+            Ok(pixels) => pixels,
+            Err(e) => {
+                if cfg!(windows) {
+                    return Err(format!("the written file could not be decoded at {at:.2} s: {e}"));
+                }
+                out.push(vec![]);
+                continue;
+            }
+        };
+        out.push(read_checked(&pixels, w, h)?);
+    }
+    Ok(out)
+}
+
+/// The finding when caption verification itself cannot run.
+#[cfg(windows)]
+pub(crate) fn unavailable(reason: &str) -> Value {
+    json!({"kind": "caption-unavailable", "rank": "blocking", "message": format!("Caption verification unavailable: {reason}")})
+}
+
+/// Reads the cues back from the written file at `path` (`size` its frame).
+/// Windows reports OCR and decode failures as one blocking finding instead
+/// of mistaking them for missing captions.
+#[cfg(windows)]
+pub fn check(path: &std::path::Path, cues: &[Expected], size: (u32, u32)) -> Option<Value> {
+    if cues.is_empty() || size.0 == 0 || size.1 == 0 {
+        return None;
+    }
+    let times: Vec<f64> = cues.iter().map(|cue| cue.at).collect();
+    let frames = match read_frames(path, &times, size) {
+        Ok(frames) => frames,
+        Err(reason) => {
+            return Some(json!({"ok": false, "checked": 0, "seen": 0, "findings": [unavailable(&reason)]}));
+        }
+    };
+    let mut findings = vec![];
+    let mut seen = 0;
+    for (cue, lines) in cues.iter().zip(&frames) {
+        match judge(cue, lines) {
+            Some(finding) => findings.push(finding),
+            None => seen += 1,
+        }
+    }
+    Some(json!({"ok": findings.is_empty(), "checked": cues.len(), "seen": seen, "findings": findings}))
 }
 
 /// Reads the cues back from the written file at `path` (`size` its frame).
 /// `None` when there is nothing to check; otherwise the check's result:
 /// `ok`, how many cues were read back and seen, and the findings.
+#[cfg(target_os = "macos")]
 pub fn check(path: &std::path::Path, cues: &[Expected], size: (u32, u32)) -> Option<Value> {
     if cues.is_empty() || size.0 == 0 || size.1 == 0 {
         return None;
@@ -358,6 +422,9 @@ pub fn check(path: &std::path::Path, cues: &[Expected], size: (u32, u32)) -> Opt
 pub fn note(result: &Value) -> Option<String> {
     let findings = result["findings"].as_array()?;
     let first = findings.first()?;
+    if first["kind"] == "caption-unavailable" {
+        return Some(first["message"].as_str().unwrap_or_default().to_owned());
+    }
     Some(format!(
         "Captions read back from the file: {} of {} cues are missing or cut off. {}",
         findings.len(),
@@ -433,6 +500,6 @@ mod tests {
 
     #[test]
     fn a_blank_frame_reads_no_text() {
-        assert!(read(&vec![0; 64 * 64 * 4], 64, 64).is_empty());
+        assert!(read_checked(&vec![0; 64 * 64 * 4], 64, 64).unwrap().is_empty());
     }
 }

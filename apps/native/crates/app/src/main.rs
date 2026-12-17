@@ -108,6 +108,8 @@ mod agent_commands;
 mod agent_speech;
 mod captions_generate;
 mod captions_seen;
+#[cfg(windows)]
+mod vision_win;
 mod verified;
 mod intent;
 mod faces;

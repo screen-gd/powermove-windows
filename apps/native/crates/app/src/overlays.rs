@@ -2,8 +2,8 @@
 //! cut burnt-in subtitles, a name banner and a location tag in half, and our
 //! captions landed on top of them).
 //!
-//! - Text: the system's text-rectangle detector (Vision), which finds lines
-//!   of text in any script without reading them; boxes on one line are joined.
+//! - Text: the system's text detector (Vision on macOS, Media OCR on
+//!   Windows); boxes on one line are joined.
 //! - Graphics: across frames where the picture changes, the pixels that hold
 //!   still and carry edges (a logo, a channel bug, a tag's icon). A shot that
 //!   never changes tells nothing apart, so it finds none there.
@@ -25,12 +25,19 @@ use objc2_foundation::{NSArray, NSDictionary, NSRect};
 unsafe extern "C" {}
 
 /// Text boxes in one RGBA8 frame, joined into lines: `[x0, y0, x1, y1]`
-/// fractions of the frame from the top left. Empty when the detector isn't
-/// there or fails.
-pub fn text_lines(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
-    let boxes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| detect_text(pixels, w, h)))
-        .unwrap_or_default();
-    join_lines(boxes)
+/// fractions of the frame from the top left. Windows detection errors are
+/// returned; macOS keeps Vision's historical empty-on-failure behavior.
+pub fn text_lines(pixels: &[u8], w: u32, h: u32) -> Result<Vec<[f64; 4]>, String> {
+    #[cfg(windows)]
+    {
+        detect_text(pixels, w, h).map(join_lines)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let boxes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| detect_text(pixels, w, h)))
+            .unwrap_or_default();
+        Ok(join_lines(boxes))
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -121,11 +128,13 @@ fn detect_text(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
     }
 }
 
+/// Finds text in one RGBA8 frame through Windows OCR, returning the same
+/// line boxes caption verification reads.
 #[cfg(windows)]
-fn detect_text(_pixels: &[u8], _w: u32, _h: u32) -> Vec<[f64; 4]> {
-    // Windows has no Vision framework; overlay text detection degrades to no
-    // boxes until a Windows ML implementation lands.
-    vec![]
+fn detect_text(pixels: &[u8], w: u32, h: u32) -> Result<Vec<[f64; 4]>, String> {
+    crate::vision_win::read(pixels, w, h)
+        .map(|lines| lines.into_iter().map(|(_, b)| b).collect())
+        .map_err(|e| format!("{e:#}"))
 }
 
 /// Boxes that share a line (they overlap by half the shorter one's height)
