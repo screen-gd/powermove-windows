@@ -863,24 +863,18 @@ fn switch_off_reads_no_provider_credentials_and_keeps_todays_codex_store() {
             b"sk-ant-fake-abcdef12",
         )
         .unwrap();
-    let counting = Arc::new(Counting(
-        FakeKeychain(f.keychain.clone()),
-        Default::default(),
-    ));
+    let before = read_store(&f);
+    // The Providers switch is the secret-store attachment: off keeps Aero
+    // and network attached but gives Codex no credential door.
     let env = Environment {
-        aero: None,
-        secrets: Some(counting.clone()),
+        secrets: None,
         ..f.env.clone()
     };
     let accounts = Accounts::new(env.clone(), browser(), Arc::new(|| {}));
     accounts.refresh_anthropic();
     let vars = env.codex_vars().unwrap();
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(
-        counting.1.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "a credential was read"
-    );
+    assert_eq!(read_store(&f), before);
     assert!(accounts.anthropic().masked.is_none());
     assert!(!vars.contains_key("CODEX_REFRESH_TOKEN_URL_OVERRIDE"));
     let config = std::fs::read_to_string(codex_auth::codex_home(&env).join("config.toml")).unwrap();
@@ -895,6 +889,18 @@ fn switch_off_reads_no_provider_credentials_and_keeps_todays_codex_store() {
         .any(|r| r["path"].as_str().is_some_and(|p| p.ends_with("/models")));
     assert!(!fetched, "a key catalog was fetched");
     accounts.close();
+}
+
+/// With provider keys enabled, repeated launches reuse the profile's local refresh broker.
+#[test]
+fn provider_credentials_reuse_the_local_refresh_broker() {
+    let _serial = serial();
+    let f = fakes(3600);
+    let first = f.env.codex_vars().unwrap();
+    let next = f.env.codex_vars().unwrap();
+    let key = "CODEX_REFRESH_TOKEN_URL_OVERRIDE";
+    assert!(first[key].starts_with("http://127.0.0.1:"));
+    assert!(first[key] == next[key]);
 }
 
 /// A project session for a Powermove turn with nothing to edit.

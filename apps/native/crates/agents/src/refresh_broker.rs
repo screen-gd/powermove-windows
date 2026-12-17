@@ -51,7 +51,8 @@ fn broker() -> Result<Arc<Broker>, String> {
             let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
             let port = listener.local_addr().map_err(|e| e.to_string())?.port();
             let mut random = [0u8; 16];
-            getrandom(&mut random)?;
+            crate::platform::random_bytes(&mut random)
+                .map_err(|e| format!("No random source: {e}"))?;
             let broker = Arc::new(Broker {
                 port,
                 secret: random.iter().map(|b| format!("{b:02x}")).collect(),
@@ -72,12 +73,6 @@ fn broker() -> Result<Arc<Broker>, String> {
         })
         .clone()
 }
-fn getrandom(out: &mut [u8]) -> Result<(), String> {
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(out))
-        .map_err(|e| format!("No random source: {e}"))
-}
-
 /// The refresh URL for Codex processes of this profile, forwarding through
 /// `net`.
 pub fn url(route: &str, net: Arc<dyn Net>) -> Result<String, String> {

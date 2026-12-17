@@ -4,6 +4,8 @@
 //! permission bits have nothing to add.
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
+#[cfg(unix)]
+use std::io::Read;
 use std::path::Path;
 
 /// A recursive-off `DirBuilder` whose folders are private (0700 on Unix).
@@ -41,6 +43,45 @@ pub(crate) fn set_private(path: &Path) -> io::Result<()> {
         let _ = path;
         Ok(())
     }
+}
+
+/// Grant tokens and the refresh broker's secret use the system's CSPRNG.
+#[cfg(unix)]
+pub(crate) fn random_bytes(bytes: &mut [u8]) -> std::io::Result<()> {
+    std::fs::File::open("/dev/urandom")?.read_exact(bytes)
+}
+/// See the unix variant.
+#[cfg(windows)]
+pub(crate) fn random_bytes(bytes: &mut [u8]) -> std::io::Result<()> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    // SAFETY: system-preferred CSPRNG writes into a live, correctly
+    // sized buffer; a null algorithm handle selects the default.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// LockFileEx needs write access, not just append access. Never truncate a shared lock file.
+pub(crate) fn open_lock(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true);
+    #[cfg(unix)]
+    options.append(true);
+    #[cfg(windows)]
+    options.write(true).truncate(false);
+    options.open(path)
 }
 
 /// Takes an exclusive, non-blocking lock on `file`: `flock` on Unix,

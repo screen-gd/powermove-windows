@@ -37,8 +37,6 @@ pub mod grants {
         path::PathBuf,
         sync::{Mutex, OnceLock},
     };
-    #[cfg(unix)]
-    use std::io::Read;
     struct Entry {
         run: String,
         access: Access,
@@ -74,7 +72,7 @@ pub mod grants {
         provider: Option<Provider>,
     ) -> std::io::Result<Grant> {
         let mut bytes = [0u8; 32];
-        random_bytes(&mut bytes)?;
+        crate::platform::random_bytes(&mut bytes)?;
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         table().lock().unwrap().insert(
             token.clone(),
@@ -87,33 +85,6 @@ pub mod grants {
             },
         );
         Ok(Grant(token))
-    }
-    /// Grant tokens are credentials: always the system's CSPRNG.
-    #[cfg(unix)]
-    fn random_bytes(bytes: &mut [u8]) -> std::io::Result<()> {
-        std::fs::File::open("/dev/urandom")?.read_exact(bytes)
-    }
-    /// See the unix variant.
-    #[cfg(windows)]
-    fn random_bytes(bytes: &mut [u8]) -> std::io::Result<()> {
-        use windows_sys::Win32::Security::Cryptography::{
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
-        };
-        // SAFETY: system-preferred CSPRNG writes into a live, correctly
-        // sized buffer; a null algorithm handle selects the default.
-        let status = unsafe {
-            BCryptGenRandom(
-                std::ptr::null_mut(),
-                bytes.as_mut_ptr(),
-                bytes.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
     }
     /// Provider homes are in use while any launched run is live.
     pub fn any_live() -> bool {
@@ -365,11 +336,7 @@ struct FileLock {
 }
 impl FileLock {
     fn take(path: &Path) -> Result<Self, String> {
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|e| e.to_string())?;
+        let file = crate::platform::open_lock(path).map_err(|e| e.to_string())?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !crate::platform::try_lock(&file) {
             if std::time::Instant::now() >= deadline {
@@ -920,6 +887,20 @@ mod tests {
             4
         );
     }
+    #[test]
+    fn credential_lock_excludes_a_second_handle_until_drop() {
+        let path = std::env::temp_dir().join(format!("pm-credential-{}.lock", std::process::id()));
+        std::fs::write(&path, b"keep").unwrap();
+        let first = super::FileLock::take(&path).unwrap();
+        let other = crate::platform::open_lock(&path).unwrap();
+        assert!(!crate::platform::try_lock(&other));
+        drop(first);
+        assert!(crate::platform::try_lock(&other));
+        drop(other);
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn private_store_sets_top_level_keys_and_keeps_the_rest() {
         let dir = std::env::temp_dir().join(format!("pm-agents-config-{}", std::process::id()));
