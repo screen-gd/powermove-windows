@@ -20,6 +20,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[path = "../../../test-support/python.rs"]
+mod python;
 #[derive(Default)]
 struct Memory {
     data: BTreeMap<String, Value>,
@@ -68,8 +71,14 @@ fn setup() -> (Memory, Panel, Effect) {
     (store, panel, effect)
 }
 fn spec(temp: &Temp, mode: &str) -> ProcessSpec {
+    // Windows worker shutdown is asynchronous, so a process started in the
+    // temporary directory can keep it locked when the fixture is dropped.
+    #[cfg(windows)]
+    let cwd = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    #[cfg(not(windows))]
+    let cwd = temp.0.clone();
     ProcessSpec {
-        executable: "python3".into(),
+        executable: python::executable().into(),
         args: vec![
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("fixtures/provider-worker.py")
@@ -79,7 +88,7 @@ fn spec(temp: &Temp, mode: &str) -> ProcessSpec {
             mode.into(),
             temp.0.join("interrupt").to_str().unwrap().into(),
         ],
-        cwd: temp.0.clone(),
+        cwd,
         env: BTreeMap::from([("PATH".into(), std::env::var("PATH").unwrap())]),
     }
 }

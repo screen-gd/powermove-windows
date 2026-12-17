@@ -7,6 +7,11 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+#[cfg(windows)]
+#[path = "../../../test-support/python.rs"]
+mod python;
+
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
@@ -165,7 +170,21 @@ fn migrated_profiles_append_messages_without_rewriting_settings_or_payloads() {
         file.sync_all().unwrap();
         drop(file);
         fs::rename(staged, &record).unwrap();
+        #[cfg(unix)]
         File::open(&temp.0).unwrap().sync_all().unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FlushFileBuffers needs a writable directory handle with backup semantics.
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+            fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&temp.0)
+                .unwrap()
+                .sync_all()
+                .unwrap();
+        }
         let before = baseline.elapsed();
         let legacy_len = bytes.len();
         drop((bytes, legacy));
@@ -247,20 +266,32 @@ fn migrated_profiles_append_messages_without_rewriting_settings_or_payloads() {
         };
         let request = claude::user_message(text, &[]);
         let mut runs = ProviderRuns::default();
+        #[cfg(unix)]
+        let executable = PathBuf::from("/bin/sh");
+        #[cfg(windows)]
+        let executable = python::executable().into();
+        #[cfg(unix)]
+        let args = vec![
+            "-c".into(),
+            r#"IFS= read -r request && case "$request" in
+                *'Move the headline'*) printf dispatched > "$1" ;;
+                *) exit 1 ;;
+            esac"#
+            .into(),
+            "agent-send-fixture".into(),
+            receipt.to_str().unwrap().into(),
+        ];
+        #[cfg(windows)]
+        let args = vec![
+            "-c".into(),
+            "import pathlib,sys; line=sys.stdin.readline(); assert 'Move the headline' in line; pathlib.Path(sys.argv[1]).write_text('dispatched')".into(),
+            receipt.to_str().unwrap().into(),
+        ];
         runs.start_admitted(&mut panel, &effect, 1, || {
             Ok(transport::spawn(
                 ProcessSpec {
-                    executable: "/bin/sh".into(),
-                    args: vec![
-                        "-c".into(),
-                        r#"IFS= read -r request && case "$request" in
-                            *'Move the headline'*) printf dispatched > "$1" ;;
-                            *) exit 1 ;;
-                        esac"#
-                            .into(),
-                        "agent-send-fixture".into(),
-                        receipt.to_str().unwrap().into(),
-                    ],
+                    executable,
+                    args,
                     cwd: temp.0.clone(),
                     env: Default::default(),
                 },
