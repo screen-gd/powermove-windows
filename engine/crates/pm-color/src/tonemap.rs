@@ -62,6 +62,28 @@ pub fn pq_inverse_eotf(nits: f64) -> f64 {
     ((C1 + C2 * y) / (1.0 + C3 * y)).powf(M2)
 }
 
+/// The ST 2084 EOTF's derivative with respect to the signal. The interval
+/// table in [`wgsl`] stores this slope scaled by the interval width.
+fn pq_eotf_derivative(e: f64) -> f64 {
+    const M1: f64 = 2610.0 / 16384.0;
+    const M2: f64 = 2523.0 / 4096.0 * 128.0;
+    const C1: f64 = 3424.0 / 4096.0;
+    const C2: f64 = 2413.0 / 4096.0 * 32.0;
+    const C3: f64 = 2392.0 / 4096.0 * 32.0;
+    if e <= 0.0 {
+        return 0.0;
+    }
+    let p = e.powf(1.0 / M2);
+    if p <= C1 {
+        return 0.0;
+    }
+    let denominator = C2 - C3 * p;
+    let q = (p - C1) / denominator;
+    let dp = p / (M2 * e);
+    let dq = (C2 - C3 * C1) / (denominator * denominator);
+    10000.0 * (1.0 / M1) * q.powf(1.0 / M1 - 1.0) * dq * dp
+}
+
 const HLG_A: f64 = 0.178_832_77;
 const HLG_B: f64 = 1.0 - 4.0 * HLG_A;
 // c = 0.5 − a·ln(4a)
@@ -206,26 +228,90 @@ pub fn wgsl() -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
+    // Hardware `pow` evaluated through f32 logarithms loses several ulps,
+    // and PQ's exponent of 6.277 amplifies that error after BT.2020's
+    // negative cross-coupling. A 256-interval cubic Hermite table, whose
+    // endpoints and slopes are computed in f64 here, stays below the f32
+    // rounding error of the matrix that consumes it. Slopes are scaled by
+    // the interval width so `u` is the position inside the interval.
+    const PQ_INTERVALS: usize = 256;
+    let mut pq_y = String::new();
+    let mut pq_m = String::new();
+    for i in 0..=PQ_INTERVALS {
+        if i % 4 == 0 {
+            pq_y.push_str("\n    ");
+            pq_m.push_str("\n    ");
+        }
+        let e = i as f64 / PQ_INTERVALS as f64;
+        pq_y.push_str(&format!("{}, ", f(pq_eotf(e))));
+        pq_m.push_str(&format!(
+            "{}, ",
+            f(pq_eotf_derivative(e) / PQ_INTERVALS as f64)
+        ));
+    }
     format!(
         r#"
+const PM_PQ_EOTF_Y = array<f32, 257>({pq_y}
+);
+const PM_PQ_EOTF_M = array<f32, 257>({pq_m}
+);
+
+fn pm_pq_eotf_one(e: f32) -> f32 {{
+    let t = clamp(e, 0.0, 1.0) * 256.0;
+    let i = min(u32(t), 255u);
+    let u = t - f32(i);
+    let u2 = u * u;
+    let u3 = u2 * u;
+    let y0 = PM_PQ_EOTF_Y[i];
+    let y1 = PM_PQ_EOTF_Y[i + 1u];
+    let m0 = PM_PQ_EOTF_M[i];
+    let m1 = PM_PQ_EOTF_M[i + 1u];
+    return (2.0 * u3 - 3.0 * u2 + 1.0) * y0 + (u3 - 2.0 * u2 + u) * m0
+        + (-2.0 * u3 + 3.0 * u2) * y1 + (u3 - u2) * m1;
+}}
+
 fn pm_pq_eotf(e: vec3<f32>) -> vec3<f32> {{
-    let m1 = 2610.0 / 16384.0;
-    let m2 = 2523.0 / 4096.0 * 128.0;
-    let c1 = 3424.0 / 4096.0;
-    let c2 = 2413.0 / 4096.0 * 32.0;
-    let c3 = 2392.0 / 4096.0 * 32.0;
-    let p = pow(max(e, vec3<f32>(0.0)), vec3<f32>(1.0 / m2));
-    return 10000.0 * pow(max(p - c1, vec3<f32>(0.0)) / (c2 - c3 * p), vec3<f32>(1.0 / m1));
+    return vec3<f32>(pm_pq_eotf_one(e.x), pm_pq_eotf_one(e.y), pm_pq_eotf_one(e.z));
 }}
 
 fn pm_pq_inverse_eotf(nits: vec3<f32>) -> vec3<f32> {{
-    let m1 = 2610.0 / 16384.0;
-    let m2 = 2523.0 / 4096.0 * 128.0;
     let c1 = 3424.0 / 4096.0;
     let c2 = 2413.0 / 4096.0 * 32.0;
     let c3 = 2392.0 / 4096.0 * 32.0;
-    let y = pow(max(nits / 10000.0, vec3<f32>(0.0)), vec3<f32>(m1));
-    return pow((c1 + c2 * y) / (1.0 + c3 * y), vec3<f32>(m2));
+    // m1 = 2610/16384 is exactly 1/8 + 1/32 + 1/512 + 1/1024 +
+    // 1/8192. Hardware pow is only accurate to a few f32 ulps before
+    // m2 amplifies its error eighty-fold; square roots are within one
+    // ulp on the target hardware and keep the round trip below the
+    // rest of the conversion's noise.
+    let x = max(nits / 10000.0, vec3<f32>(0.0));
+    let r1 = sqrt(x);
+    let r2 = sqrt(r1);
+    let r3 = sqrt(r2);
+    let r4 = sqrt(r3);
+    let r5 = sqrt(r4);
+    let r6 = sqrt(r5);
+    let r7 = sqrt(r6);
+    let r8 = sqrt(r7);
+    let r9 = sqrt(r8);
+    let r10 = sqrt(r9);
+    let r11 = sqrt(r10);
+    let r12 = sqrt(r11);
+    let r13 = sqrt(r12);
+    let y = r3 * r5 * r9 * r10 * r13;
+    let q = (c1 + c2 * y) / (1.0 + c3 * y);
+    // m2 = 78.84375 = 64 + 8 + 4 + 2 + 1/2 + 1/4 + 1/16 + 1/32.
+    let q2 = q * q;
+    let q4 = q2 * q2;
+    let q8 = q4 * q4;
+    let q16 = q8 * q8;
+    let q32 = q16 * q16;
+    let q64 = q32 * q32;
+    let s1 = sqrt(q);
+    let s2 = sqrt(s1);
+    let s3 = sqrt(s2);
+    let s4 = sqrt(s3);
+    let s5 = sqrt(s4);
+    return q64 * q8 * q4 * q2 * s1 * s2 * s4 * s5;
 }}
 
 fn pm_hlg_inverse_oetf(e: vec3<f32>) -> vec3<f32> {{
