@@ -554,7 +554,7 @@ impl Renderer {
     /// them when present).
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Renderer {
         let pipelines = Pipelines::new(&device);
-        let media = MediaCache::new(&device);
+        let media = MediaCache::new(&device, &queue);
         let text_gpu = crate::text::gpu::TextGpu::new(&device);
         let effects = Effects::new(format!("{}; wgpu 30", std::env::consts::OS));
         Renderer {
@@ -1992,7 +1992,7 @@ impl Renderer {
     pub fn release_project_memory(&mut self) {
         self.clear_draw_reuse();
         self.trim(0);
-        self.media = MediaCache::new(&self.device);
+        self.media = MediaCache::new(&self.device, &self.queue);
         self.vector = crate::vector::cache::VectorCache::new();
         self.vector.set_batching(self.vector_batching);
         self.scene3d = Scene3dRenderer::default();

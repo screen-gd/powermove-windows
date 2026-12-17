@@ -1593,7 +1593,8 @@ const EXACT_STILL_WAIT: std::time::Duration = std::time::Duration::from_millis(5
 pub type Interrupt = (Arc<std::sync::atomic::AtomicU64>, u64);
 
 impl MediaCache {
-    pub fn new(device: &wgpu::Device) -> MediaCache {
+    /// A media cache on this device, using its queue for Direct3D decode uploads.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> MediaCache {
         // Every renderer starts with a small frame cache (export jobs and
         // headless renders read their frames once). The viewer's renderer
         // takes its share of the engine's lease through
@@ -1622,7 +1623,7 @@ impl MediaCache {
             media_pending: false,
             interrupt: None,
             free_frames: Vec::new(),
-            importer: DecodeImporter::new(device).ok(),
+            importer: DecodeImporter::new(device, queue).ok(),
             #[cfg(not(target_os = "macos"))]
             input_planes_read: Vec::new(),
             images: BTreeMap::new(),
@@ -3182,7 +3183,7 @@ mod still_share_tests {
     #[test]
     fn an_empty_image_cache_lends_only_until_a_real_image_is_prepared() {
         let gpu = pm_gpu::Gpu::new("empty-image-cache-loan").unwrap();
-        let mut media = MediaCache::new(&gpu.device);
+        let mut media = MediaCache::new(&gpu.device, &gpu.queue);
         let lease = MediaLease {
             frame_cache: 64 << 10,
             decoders: 64 << 10,
@@ -3247,7 +3248,7 @@ mod still_share_tests {
     #[test]
     fn video_borrows_an_idle_still_reservation_and_yields_before_the_image() {
         let gpu = pm_gpu::Gpu::new("still-reservation-loan").unwrap();
-        let mut media = MediaCache::new(&gpu.device);
+        let mut media = MediaCache::new(&gpu.device, &gpu.queue);
         media.trim_images(0);
         let lease = MediaLease {
             frame_cache: 8 << 20,

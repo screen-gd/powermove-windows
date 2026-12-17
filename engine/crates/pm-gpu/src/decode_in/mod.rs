@@ -16,8 +16,8 @@
 //! decoded frame (and its CoreVideo texture) alive until wgpu is done.
 //!
 //! On Windows (Direct3D 12) the planes are uploaded through the device's
-//! queue ([`crate::device::queue_for`]) into textures of the same formats,
-//! so the normalization pass and every reader see the same textures.
+//! queue into textures of the same formats, so the normalization pass and
+//! every reader see the same textures.
 
 pub mod deinterlace;
 
@@ -239,17 +239,14 @@ unsafe impl Send for SlotBuffer {}
 unsafe impl Sync for SlotBuffer {}
 
 impl DecodeImporter {
-    pub fn new(device: &wgpu::Device) -> Result<DecodeImporter> {
+    /// Import decoded frames on this device, using its queue for Direct3D uploads.
+    pub fn new(device: &wgpu::Device, _queue: &wgpu::Queue) -> Result<DecodeImporter> {
         if !device
             .features()
             .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
         {
             return Err(ImportError::No16BitNorm);
         }
-        #[cfg(not(target_os = "macos"))]
-        let queue = crate::device::queue_for(device).ok_or_else(|| {
-            ImportError::Unsupported("the device was not made by pm-gpu (no upload queue)".into())
-        })?;
         #[cfg(target_os = "macos")]
         let mtl = unsafe {
             let hal = device
@@ -307,7 +304,7 @@ impl DecodeImporter {
             #[cfg(target_os = "macos")]
             cache,
             #[cfg(not(target_os = "macos"))]
-            queue,
+            queue: _queue.clone(),
             pipeline: std::sync::OnceLock::new(),
             luma_pipeline: std::sync::OnceLock::new(),
             dummy: small(
