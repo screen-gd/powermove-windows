@@ -10,13 +10,18 @@
 //!   `Projects` folder and points the copy at the clones. Sign-ins and the
 //!   main app's session in flight are never copied ([`OWN`], [`SKIPPED`]).
 //!   Media keeps its original path and is only read.
-//! - **Never writes to the main app.** [`Guard`] is one process-wide macOS
-//!   sandbox rule, applied at startup before anything opens, that refuses
+//! - **Never writes to the main app.** [`Guard`] uses macOS Seatbelt or Windows
+//!   mandatory integrity control at startup before anything opens, refusing
 //!   every write under the main and original profiles and to the original
 //!   project files (and the files saving one makes beside it), for the app
 //!   and every process it starts.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+#[cfg(target_os = "macos")]
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+#[path = "preview_windows.rs"]
+mod isolation;
 #[cfg(target_os = "macos")]
 use std::{ffi::CString, os::unix::ffi::OsStrExt};
 use std::{
@@ -187,7 +192,14 @@ pub fn copy_from_main(main: &Path, preview: &Path) -> Result<Record> {
     } else {
         None
     };
+    #[cfg(not(windows))]
     let staging = parent.join(format!(".{name}.copying"));
+    // Low integrity cannot create siblings under Application Data. Stage
+    // inside Preview and publish the completed copy marker last.
+    #[cfg(windows)]
+    let staging = target.join(format!(".{name}.copying"));
+    #[cfg(windows)]
+    fs::create_dir_all(&target)?;
     remove(&staging)?;
     fs::create_dir(&staging)?;
     let mut files = 0;
@@ -216,7 +228,16 @@ pub fn copy_from_main(main: &Path, preview: &Path) -> Result<Record> {
         projects,
     };
     fs::write(staging.join(RECORD), serde_json::to_vec_pretty(&record)?)?;
-    // Swap, then bring Preview's own sign-ins and state across.
+    #[cfg(windows)]
+    isolation::publish(&target, &staging)?;
+    #[cfg(not(windows))]
+    swap(parent, &name, &target, &staging)?;
+    Ok(record)
+}
+
+/// Swap, then bring Preview's own sign-ins and state across.
+#[cfg(not(windows))]
+fn swap(parent: &Path, name: &str, target: &Path, staging: &Path) -> Result<()> {
     let old = parent.join(format!(".{name}.replaced"));
     remove(&old)?;
     let had = target.exists();
@@ -238,7 +259,7 @@ pub fn copy_from_main(main: &Path, preview: &Path) -> Result<Record> {
         }
         remove(&old)?;
     }
-    Ok(record)
+    Ok(())
 }
 fn remove(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
@@ -517,7 +538,9 @@ fn rewrite(bytes: &[u8], map: &[Mapping]) -> Option<Vec<u8>> {
             for j in candidates {
                 let end = found + map[j].from.len();
                 let next = bytes.get(end).copied();
-                let fits = next == Some(b'"') || map[j].prefix && next == Some(b'/');
+                let separator = next == Some(b'/')
+                    || cfg!(windows) && bytes[end..].starts_with(br"\\");
+                let fits = next == Some(b'"') || map[j].prefix && separator;
                 if fits {
                     out.extend_from_slice(&bytes[at..found]);
                     out.extend_from_slice(&map[j].to);
@@ -564,6 +587,8 @@ fn own_media_storage(staging: &Path, source: &Path) -> Result<()> {
 pub const GUARDED: &str = "PM_PREVIEW_GUARDED";
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Guard {
+    #[cfg(windows)]
+    preview: PathBuf,
     /// Folders nothing under may change (the main and original profiles).
     pub folders: Vec<PathBuf>,
     /// Project files in the person's folders, and what saving one makes
@@ -586,6 +611,10 @@ impl Guard {
     /// copy came from, and every project file the main library names now.
     pub fn for_preview(profiles: &[PathBuf], preview: &Path, unguarded: &[PathBuf]) -> Self {
         let mut guard = Self::default();
+        #[cfg(windows)]
+        {
+            guard.preview = preview.to_owned();
+        }
         for profile in profiles {
             guard.folders.extend(spellings(profile));
             for project in library_projects(profile) {
@@ -714,13 +743,11 @@ impl Guard {
         Ok(())
     }
 
-    /// Windows has no inherited process-wide file-write sandbox equivalent to
-    /// the macOS Seatbelt profile. Refuse rather than run Preview unguarded;
-    /// the real AppContainer/restricted-token implementation is a Windows
-    /// port workstream.
+    /// Lower the primary token, including future threads and children.
+    /// Unlike Seatbelt, this also denies writes to ordinary external files.
     #[cfg(windows)]
     pub fn apply(&self) -> Result<()> {
-        bail!("Powermove Preview's write guard is not implemented on Windows yet")
+        isolation::apply(self).context("Powermove Preview couldn't protect Powermove's library")
     }
 }
 /// A path as given and as the file system resolves it (the rule matches the
@@ -842,6 +869,8 @@ mod tests {
     #[test]
     fn the_guard_names_profiles_projects_and_their_save_files() {
         let guard = Guard {
+            #[cfg(windows)]
+            preview: "/P".into(),
             folders: vec!["/m/prof".into()],
             projects: vec!["/o/My \"Cut\".pmv".into()],
             unguarded: vec!["/App/MacOS/pm-store-helper".into()],

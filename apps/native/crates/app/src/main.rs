@@ -790,6 +790,8 @@ fn main() -> Result<()> {
     let jobs_broker = broker.clone();
     let (actor, engine, mcp_host, tools) = std::thread::spawn(move || -> Result<_> {
         let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
+            #[cfg(windows)]
+            lock_root: preview::lock_root(&worker_profile),
             journal_root: Some(worker_profile.join("journals")),
             text: Some(text_host::text_host(&text_fonts)),
             backup_root: Some(worker_profile.join("backups")),

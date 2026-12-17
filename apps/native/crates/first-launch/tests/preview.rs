@@ -157,6 +157,9 @@ fn the_copy_brings_the_library_and_never_sign_ins_or_the_session_in_flight() {
     fs::create_dir_all(p.join("cloud")).unwrap();
     fs::write(p.join("cloud/secrets"), b"preview session").unwrap();
     fs::write(p.join("store/preview-only.json"), b"{}").unwrap();
+    // A previous Windows launch leaves its lock carrier in the store.
+    #[cfg(windows)]
+    fs::write(p.join("store/library.lock"), b"preview lock").unwrap();
     fs::write(p.join("Projects/Cut.pmv"), b"edited in preview").unwrap();
     preview::request(p).unwrap();
     assert!(preview::needs_copy(p));
@@ -167,6 +170,8 @@ fn the_copy_brings_the_library_and_never_sign_ins_or_the_session_in_flight() {
         b"preview session"
     );
     assert!(!p.join("store/preview-only.json").exists());
+    #[cfg(windows)]
+    assert_eq!(fs::read(p.join("store/library.lock")).unwrap(), b"preview lock");
     assert_eq!(
         fs::read(p.join("Projects/Cut.pmv")).unwrap(),
         b"{\"project\":\"cut\"}"
@@ -197,22 +202,42 @@ fn guard_child() {
         // it again finds it in force.
         guard.apply().unwrap();
         // A child of a guarded process: in force already, and still refused.
+        #[cfg(unix)]
         let child = Command::new("/bin/sh")
             .args(["-c", "echo x >> \"$0\"; echo $?"])
             .arg(paths("writes")[0].clone())
             .output()
             .unwrap();
+        #[cfg(unix)]
         println!("CHILD {}", String::from_utf8_lossy(&child.stdout).trim());
+        #[cfg(windows)]
+        {
+            let mut child = spec.clone();
+            child["guard"] = json!(false);
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "guard_child", "--nocapture", "--test-threads=1"])
+                .env("PM_PREVIEW_GUARD_SPEC", child.to_string())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let result = stdout.lines().find_map(|l| l.split_once("OUTCOME ").map(|(_, r)| r)).unwrap();
+            println!("CHILD {result}");
+        }
         assert_eq!(std::env::var(preview::GUARDED).as_deref(), Ok("1"));
     }
     let outcome: Vec<bool> = paths("writes")
         .iter()
         .map(|path| {
-            fs::OpenOptions::new()
+            let opened = fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(path)
-                .is_ok()
+                .open(path);
+            #[cfg(windows)]
+            if let Err(error) = &opened {
+                assert_eq!(error.raw_os_error(), Some(5), "{path:?}: {error}");
+            }
+            opened.is_ok()
         })
         .collect();
     println!("OUTCOME {}", serde_json::to_string(&outcome).unwrap());
@@ -233,9 +258,6 @@ fn guarded_writes(guard: bool, f: &Fixture, writes: &[PathBuf]) -> Vec<bool> {
     serde_json::from_str(line).unwrap()
 }
 
-// The write guard is the macOS Seatbelt implementation; its Windows
-// AppContainer/restricted-token counterpart is a port workstream.
-#[cfg(target_os = "macos")]
 #[test]
 fn the_guard_refuses_every_write_to_the_main_app_and_allows_preview_its_own() {
     let f = fixture();
@@ -249,6 +271,8 @@ fn the_guard_refuses_every_write_to_the_main_app_and_allows_preview_its_own() {
         f.owner
             .join(".Cut.pmv.0b7c2c2e-2f0e-4c39-9d5b-1d8d4c3b2a10.tmp"),
         f.owner.join("Cut.pmvlock"),
+        #[cfg(windows)]
+        f.owner.join("Cut.pmvlock.owner"),
     ];
     let own_writes = vec![
         f.preview.join("store/new.json"),
@@ -266,7 +290,11 @@ fn the_guard_refuses_every_write_to_the_main_app_and_allows_preview_its_own() {
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    #[cfg(unix)]
     assert!(stdout.contains("CHILD 1"), "{stdout}");
+    #[cfg(windows)]
+    assert!(stdout.contains(&format!("CHILD {}", json!(guarded))), "{stdout}");
     assert_eq!(
         guarded,
         [vec![false; main_writes.len()], vec![true; own_writes.len()]].concat(),

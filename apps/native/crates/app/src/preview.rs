@@ -13,6 +13,13 @@ use std::{
 /// A failed copy's reason, shown in Settings › Storage.
 pub const COPY_ERROR: &str = "preview-copy-error.txt";
 
+/// The shared user lock folder is not writable at Low integrity. Preview's
+/// editor and headless host must take the same locks for their cloned files.
+#[cfg(windows)]
+pub fn lock_root(profile: &Path) -> Option<PathBuf> {
+    preview::identity().preview.then(|| profile.join("project-locks"))
+}
+
 /// This process's identity, from its bundle. Development builds may be made
 /// Preview without its bundle (`PM_NATIVE_PREVIEW=1`), for lanes and tests.
 pub fn identify(info_plist: Option<&str>) -> Identity {
