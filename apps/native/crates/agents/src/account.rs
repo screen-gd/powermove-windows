@@ -1283,7 +1283,10 @@ mod tests {
             let runtime = dir.join(format!("{name}.cmd"));
             std::fs::write(
                 &runtime,
-                format!("@echo off\r\npython \"%~dp0{name}.py\" %*\r\n"),
+                format!(
+                    "@echo off\r\n\"{}\" \"%~dp0{name}.py\" %*\r\n",
+                    crate::platform::test_python().display()
+                ),
             )
             .unwrap();
             runtime

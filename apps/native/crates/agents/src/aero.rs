@@ -3086,6 +3086,14 @@ mod limits_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
+        // cmd.exe treats a semicolon as echo text, so use its command separator.
+        #[cfg(windows)]
+        let sleep_command = |marker: &str| {
+            format!("echo {marker} & powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 30")
+        };
+        #[cfg(unix)]
+        let sleep_command = |marker: &str| format!("echo {marker}; sleep 30");
+
         // 1. Stop kills `sleep 30` promptly.
         let step = Arc::new(AtomicUsize::new(0));
         let handle = start(
@@ -3097,7 +3105,7 @@ mod limits_tests {
                     if step.fetch_add(1, Ordering::SeqCst) == 0 {
                         Reply::Tool {
                             name: "shell".into(),
-                            args: json!({"command":"echo STARTED_STOP; sleep 30"}),
+                            args: json!({"command":sleep_command("STARTED_STOP")}),
                         }
                     } else {
                         Reply::Text("done".into())
@@ -3142,7 +3150,7 @@ mod limits_tests {
                     if step2.fetch_add(1, Ordering::SeqCst) == 0 {
                         Reply::Tool {
                             name: "shell".into(),
-                            args: json!({"command":"echo STARTED_PAUSE; sleep 30"}),
+                            args: json!({"command":sleep_command("STARTED_PAUSE")}),
                         }
                     } else {
                         if String::from_utf8_lossy(body).contains("paused") {

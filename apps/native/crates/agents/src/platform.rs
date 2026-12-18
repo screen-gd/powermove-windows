@@ -116,3 +116,12 @@ pub(crate) fn executable(path: &Path) -> bool {
             })
     }
 }
+
+/// Resolve the test interpreter before the agent clears the child's PATH.
+#[cfg(all(test, windows))]
+pub(crate) fn test_python() -> std::path::PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+        .map(|dir| dir.join("python.exe"))
+        .find(|path| path.is_file())
+        .expect("Python is required for agent fixtures")
+}

@@ -711,17 +711,20 @@ mod outbox_tests {
     fn only_a_subscriber_that_takes_nothing_for_the_stall_limit_ends_the_run() {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut out = Outbox::new(tx);
-        out.stall = Duration::from_millis(30);
+        out.stall = Duration::from_secs(1);
         out.push(warning(0)).unwrap();
         out.push(warning(1)).unwrap();
-        thread::sleep(Duration::from_millis(20));
-        // Progress resets the stall clock.
+        // Simulate an overdue subscriber without relying on timer resolution.
+        out.blocked = Some(Instant::now() - out.stall);
         rx.try_recv().unwrap();
         out.flush().unwrap();
+        assert!(out.blocked.is_none());
         out.push(warning(2)).unwrap();
-        thread::sleep(Duration::from_millis(20));
+        let blocked = out.blocked.expect("a full mailbox starts the stall clock");
         out.flush().unwrap();
-        thread::sleep(Duration::from_millis(20));
+        assert!(out.waiting());
+        assert_eq!(out.blocked, Some(blocked));
+        out.blocked = Some(Instant::now() - out.stall);
         let err = out.flush().unwrap_err();
         assert!(err.to_string().contains("not draining"));
         assert!(!out.waiting());
