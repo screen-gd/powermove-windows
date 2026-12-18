@@ -4202,6 +4202,7 @@ impl Editor {
     /// or Minimize). It paints nothing: the window's ground (and on Home the
     /// sidebar's glass) runs on under the toolbar, so the title bar is the
     /// chrome's one tone, never a third band of its own.
+    #[cfg(not(windows))]
     fn titlebar_band(top: f32) -> Div {
         div()
             .absolute()
@@ -4239,14 +4240,16 @@ impl Editor {
             .as_ref()
             .map_or(0., |h| h.borrow().sidebar_width());
         let host = self.host.clone();
-        div()
+        let root = div()
             .id("editor")
             .role(Role::Group)
             .accessibility_id("shell.editor")
             .aria_label("Powermove editor")
             .size_full()
-            .relative()
-            .child(Self::titlebar_band(top))
+            .relative();
+        #[cfg(not(windows))]
+        let root = root.child(Self::titlebar_band(top));
+        root
             .child(
                 canvas(
                     |_, _, _| (),
@@ -4482,6 +4485,7 @@ impl Editor {
             #[cfg(windows)]
             if let Some(host) = &self.host {
                 crate::win::popup::drain(host, w, cx);
+                self.motion.frame(w);
                 let kit =
                     crate::kit::Kit::new(&t, &self.motion, |v: &mut Editor| &mut v.motion, w, cx)
                         .with_controls(&self.controls);
@@ -4496,10 +4500,18 @@ impl Editor {
                     self.motion.values.as_ref(),
                     w,
                 ));
-                if let Some(sheet) =
-                    crate::win::sheet::overlay(host, &kit, self.motion.values.as_ref(), w, cx)
-                {
-                    rendered = rendered.child(sheet);
+                if let Some(sheet) = crate::win::sheet::overlay(host, &kit, w, cx) {
+                    // Home returns before the workspace's modal key handler.
+                    rendered = rendered
+                        .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                            if let Some(host) = &this.host
+                                && crate::win::sheet::key(host.as_ref(), e)
+                            {
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(sheet);
                 }
                 rendered = rendered.child(crate::win::overlay::easing_element(host.clone(), t.clone()));
             }
@@ -7980,9 +7992,7 @@ impl Editor {
                 self.motion.values.as_ref(),
                 w,
             ));
-            if let Some(sheet) =
-                crate::win::sheet::overlay(host, &kit, self.motion.values.as_ref(), w, cx)
-            {
+            if let Some(sheet) = crate::win::sheet::overlay(host, &kit, w, cx) {
                 root = root.child(sheet);
             }
             root = root.child(crate::win::overlay::easing_element(host.clone(), t.clone()));

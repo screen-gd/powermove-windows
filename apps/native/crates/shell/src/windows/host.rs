@@ -354,6 +354,12 @@ fn key_replay_message(hwnd: HWND, token: u64) -> LRESULT {
 /// consumed or held by the resolver; `None` forwards it unchanged.
 fn key_down_message(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     let host = for_hwnd(hwnd)?;
+    // Let the modal's default and cancel buttons take precedence over editor shortcuts.
+    if matches!(VIRTUAL_KEY(wparam.0 as u16), VK_RETURN | VK_ESCAPE)
+        && host.borrow().sheet_attached()
+    {
+        return None;
+    }
     if host.borrow().recording.get() {
         return None;
     }
@@ -2818,7 +2824,7 @@ impl Host {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use pm_design::{Accessibility, Scheme};
 
@@ -2837,7 +2843,7 @@ mod tests {
     }
 
     /// An unregistered host: enough state to exercise the resolver without a window.
-    fn test_host() -> (Host, async_channel::Receiver<Command>) {
+    pub(in crate::win) fn test_host() -> (Host, async_channel::Receiver<Command>) {
         let (sender, rx) = async_channel::unbounded();
         (
             Host::new(

@@ -273,6 +273,26 @@ impl Open {
             scroll: Cell::new(0.),
         }
     }
+    /// Drive each sheet from its presentation time, even on Home without an
+    /// editor animation tick.
+    fn slide_progress(&self, now: Instant, reduce_motion: bool) -> f32 {
+        let elapsed = now.saturating_duration_since(self.opened).as_secs_f64();
+        let duration = SLIDE_MS as f64 / 1000.;
+        if reduce_motion || elapsed >= duration {
+            return 1.;
+        }
+        let spring = pm_design::motion::Spring::settling(duration);
+        let slide = pm_design::motion::Analytic {
+            from: 0.,
+            velocity: 0.,
+            target: 1.,
+            mass: 1.,
+            stiffness: spring.stiffness.into(),
+            damping: spring.damping.into(),
+        };
+        slide.sample(elapsed).0 as f32
+    }
+
     /// Enqueue `id` the way the AppKit `control:` target does.
     pub fn send(&self, id: &str) {
         if let Some(f) = &self.on_action {
@@ -423,36 +443,14 @@ fn popup_entries(items: &[String]) -> Vec<crate::host_model::MenuEntry> {
 
 /// The sheet overlay: the scrim, then the card dropping from under the
 /// toolbar. Drawn inside the editor window (`render_workspace`'s last child).
-/// `toolbar` is the toolbar's height (the sheet's top edge rests under it).
 pub fn overlay(
     host: &Rc<RefCell<crate::win::host::Host>>,
     kit: &Kit,
-    values: &RefCell<std::collections::HashMap<u64, pm_design::motion::Animated<1>>>,
     w: &mut Window,
     cx: &mut Context<Editor>,
 ) -> Option<gpui::AnyElement> {
     let t = kit.t.clone();
     let (c, m) = (&t.colors, &t.metrics);
-    // The card drops in from `DROP` points up on the layout spring (a new
-    // key starts at 0 so a fresh sheet always makes the drop).
-    let drop_key = kit::key("sheet-drop");
-    let at = {
-        let mut values = values.borrow_mut();
-        let a = values
-            .entry(drop_key)
-            .or_insert_with(|| pm_design::motion::Animated::unit(0.));
-        if a.target[0] != 1. {
-            a.to(
-                1.,
-                if t.accessibility.reduce_motion {
-                    pm_design::motion::Spring::SNAP
-                } else {
-                    pm_design::motion::Spring::settling(SLIDE_MS as f64 / 1000.)
-                },
-            );
-        }
-        a.get()
-    };
     let borrow = host.borrow();
     let mut open_ref = borrow.sheet.borrow_mut();
     // An ended alert's action already ran; the overlay comes down here, the
@@ -461,12 +459,17 @@ pub fn overlay(
         open_ref.take();
     }
     let open = open_ref.as_mut()?;
+    let at = open.slide_progress(Instant::now(), t.accessibility.reduce_motion);
+    if at < 1. {
+        w.request_animation_frame();
+    }
     let d = open.spec.dims.clone();
     let title = open.spec.title.clone();
     let footer_message = open.spec.footer_message.clone();
     let buttons: Vec<SheetButton> = open.spec.buttons.clone();
     let scrim = div()
         .id("sheet-scrim")
+        .occlude()
         .absolute()
         .inset_0()
         .bg(kit::ink(0x000000, 0.28))
@@ -1078,6 +1081,19 @@ fn parse_hex(s: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[::core::prelude::v1::test]
+    fn sheet_slide_progress_uses_presentation_time_without_motion_ticks() {
+        let (actions, _) = async_channel::unbounded();
+        let open = Open::new(Spec::default(), actions);
+        let start = open.opened;
+        assert_eq!(open.slide_progress(start, false), 0.);
+        let midway = open.slide_progress(start + Duration::from_millis(100), false);
+        assert!(midway > 0. && midway < 1., "midway was {midway}");
+        assert_eq!(open.slide_progress(start + Duration::from_millis(250), false), 1.);
+        assert_eq!(open.slide_progress(start, true), 1.);
+    }
 
     /// `show_row` removes the row itself, not only its contents: an omitted
     /// row reserves no height in the card.

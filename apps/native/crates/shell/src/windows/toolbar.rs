@@ -561,6 +561,8 @@ fn toolbar_paint_rect(
 }
 
 /// Wraps a toolbar item so prepaint records its actual bounds in logical points.
+/// The wrapper occludes the bar's native Drag hitbox: without it GPUI's hit
+/// test still finds Drag under the item and Windows treats the press as caption.
 fn measured(
     id: &str,
     item: AnyElement,
@@ -570,6 +572,7 @@ fn measured(
 ) -> AnyElement {
     let id = id.to_owned();
     div()
+        .occlude()
         .flex_none()
         .flex()
         .items_center()
@@ -1849,6 +1852,7 @@ fn menubar_titles(
     // Anchors repopulate during this frame's prepaint.
     host.borrow_mut().menubar_anchors.borrow_mut().clear();
     let mut row = div()
+        .occlude()
         .absolute()
         .top_0()
         .left_0()
@@ -2149,6 +2153,7 @@ pub fn caption_button(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .occlude()
         .flex_none()
         .w(px(CAPTION))
         .h_full()
@@ -2303,9 +2308,12 @@ mod tests {
         toolbar_tool_segments,
     };
     use crate::host_model::{self, ExtensionToolbarMod, VECTOR_TOOLS};
-    use gpui::{Context, IntoElement, ParentElement, Render, Styled, TestAppContext, Window, div, px};
+    use gpui::{
+        Context, InteractiveElement, IntoElement, Modifiers, MouseButton, ParentElement, Render,
+        StatefulInteractiveElement, Styled, TestAppContext, Window, WindowControlArea, div, point, px,
+    };
     use serde_json::{Value, json};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::{BTreeMap, BTreeSet};
     use std::rc::Rc;
 
@@ -2558,5 +2566,55 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(bounds.borrow().is_empty());
+    }
+
+    struct HitFixture {
+        background: Rc<Cell<usize>>,
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for HitFixture {
+        fn render(&mut self, w: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let background = self.background.clone();
+            let clicks = self.clicks.clone();
+            let item = div()
+                .id("test-item")
+                .size(px(30.))
+                .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                .into_any_element();
+            let t = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+            div()
+                .w(px(500.))
+                .h(px(52.))
+                .flex()
+                .window_control_area(WindowControlArea::Drag)
+                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    background.set(background.get() + 1)
+                })
+                .child(measured("item", item, Rc::default(), 500., 52.))
+                .child(super::caption_controls(false, 1., 52., &t, w))
+        }
+    }
+
+    #[gpui::test]
+    fn toolbar_drag_only_reaches_empty_space(cx: &mut TestAppContext) {
+        let background = Rc::new(Cell::new(0));
+        let clicks = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| HitFixture {
+            background: background.clone(),
+            clicks: clicks.clone(),
+        });
+        cx.run_until_parked();
+
+        cx.simulate_click(point(px(15.), px(15.)), Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_click(point(px(475.), px(25.)), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(clicks.get(), 1);
+        assert_eq!(background.get(), 0);
+
+        cx.simulate_click(point(px(250.), px(25.)), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(background.get(), 1);
     }
 }

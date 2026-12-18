@@ -886,14 +886,12 @@ impl Popup {
                 if let Some(f) = self.pick.as_ref().and_then(|p| p.borrow_mut().take()) {
                     f(Some(index), cx);
                 }
-                self.dismiss = None;
-                // A leaf ends the whole chain, flyout included.
-                close_all(cx);
-                return;
+            } else {
+                self.host.borrow().send_command(&command, args);
             }
-            self.host.borrow().send_command(&command, args);
             self.dismiss = None;
-            close_all(cx);
+            // Closing the chain updates this popup too. Wait until its click handler returns.
+            cx.defer(close_all);
             return;
         }
         enum Act {
@@ -1632,6 +1630,10 @@ impl Render for Popup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.watching {
             self.watching = true;
+            self.activated = window.is_window_active();
+            if self.search.is_none() {
+                window.focus(&self.focus, cx);
+            }
             cx.observe_window_activation(window, |this, window, cx| {
                 // Clicking elsewhere deactivates the pop-up; close it (the
                 // flyout is `focus: false`, so opening one never fires
@@ -1648,6 +1650,9 @@ impl Render for Popup {
         let t = self.host.borrow().tokens.clone();
         let (m, c) = (t.metrics, &t.colors);
         let alpha = self.opacity(&t);
+        if alpha < 1. {
+            window.request_animation_frame();
+        }
         let (card_r, row_inset) = match self.surface {
             Surface::Palette => (PALETTE_RADIUS, ROW_INSET),
             _ => (t.radius.lg, t.space.sm),
@@ -2263,4 +2268,41 @@ fn open_guest<V: 'static>(
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Body, Open, Popup, Surface, menu_rows, note, showing};
+    use crate::host_model::MenuEntry;
+    use gpui::TestAppContext;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[gpui::test]
+    fn choosing_a_menu_item_closes_after_its_click_handler(cx: &mut TestAppContext) {
+        let (host, rx) = crate::win::host::tests::test_host();
+        let host = Rc::new(RefCell::new(host));
+        let (popup, cx) = cx.add_window_view(|_, cx| {
+            Popup::new(
+                host,
+                Surface::Menu,
+                Body::Menu(menu_rows(&[MenuEntry::item("Shape", "newShape")])),
+                None,
+                None,
+                None,
+                None,
+                cx,
+            )
+        });
+        cx.update(|window, cx| {
+            note(Open {
+                window: window.window_handle(),
+                entity: popup.downgrade(),
+            });
+            popup.update(cx, |popup, cx| popup.choose(0, window, cx));
+        });
+        cx.run_until_parked();
+        assert!(!showing());
+        assert_eq!(rx.try_recv().unwrap().name, "newShape");
+    }
 }
