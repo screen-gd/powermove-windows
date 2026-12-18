@@ -610,7 +610,7 @@ pub struct Engine {
     #[cfg(windows)]
     present_layout: wgpu::BindGroupLayout,
     #[cfg(windows)]
-    present_uniform: wgpu::Buffer,
+    present_uniform: [wgpu::Buffer; 2],
     pool: Vec<Arc<ExportedSurface>>,
     pub(crate) fonts: Option<pm_render::text::host::RenderFonts>,
     font_generation: Option<u64>,
@@ -1885,11 +1885,15 @@ impl Engine {
                         multiview_mask: None,
                         cache: None,
                     });
-            let present_uniform = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("viewer present params"),
-                size: size_of::<crate::OverlayParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
+            // Both passes can be submitted together. Queue writes run before
+            // either pass, so a capture must not overwrite the SDR display mode.
+            let present_uniform = ["viewer present params", "viewer capture params"].map(|label| {
+                gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: size_of::<crate::OverlayParams>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
             });
             (present_layout, present_pipeline, present_uniform)
         };
@@ -3538,7 +3542,7 @@ impl Engine {
                 &self.gpu.device,
                 &self.present_layout,
                 &self.present_pipeline,
-                &self.present_uniform,
+                &self.present_uniform[0],
                 &self.gpu.queue,
                 destination,
                 &params,
@@ -3612,7 +3616,7 @@ impl Engine {
                     &self.gpu.device,
                     &self.present_layout,
                     &self.present_pipeline,
-                    &self.present_uniform,
+                    &self.present_uniform[1],
                     &self.gpu.queue,
                     target,
                     &crate::OverlayParams {

@@ -1,8 +1,7 @@
 // Presentation pass: viewer.metal's vs/fs in WGSL for the Windows/DX12
 // backend. Same math, same Params layout (crate::OverlayParams, repr(C)).
-// The source is the engine's premultiplied extended-linear P3 RGBA16F
-// surface; the output is sRGB-encoded premultiplied RGBA16F for CPU readback
-// (WindowServer's EDR mapping has no counterpart here — phase 1 is SDR).
+// Engine samples are premultiplied extended sRGB. The Windows SDR viewer
+// takes premultiplied sRGB, while a capture keeps extended linear P3.
 
 struct Line {
     ends: vec4f,
@@ -61,8 +60,20 @@ fn hlg(l: f32) -> f32 {
     }
     return 0.17883277 * log(12.0 * l - 0.28466892) + 0.55991073;
 }
+// Guide colours blend in linear Display P3. Convert the result back to
+// sRGB before GPUI samples it, just as for an unobstructed SDR pixel.
+fn overlay_srgb(p: vec3f) -> vec3f {
+    let c = clamp(vec3f(1.2249402 * p.r - 0.2249402 * p.g,
+                        -0.042056955 * p.r + 1.042057 * p.g,
+                        -0.019637555 * p.r - 0.07863605 * p.g + 1.0982736 * p.b),
+                  vec3f(0.0), vec3f(1.0));
+    return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, 12.92 * c, c <= vec3f(0.0031308));
+}
 fn mastering(p: vec3f, o: vec4f) -> vec3f {
-    if o.x == 0.0 || o.x == 3.0 {
+    if o.x == 3.0 {
+        return overlay_srgb(p);
+    }
+    if o.x == 0.0 {
         return p;
     }
     var c = vec3f(0.753833 * p.r + 0.198597 * p.g + 0.047570 * p.b,
@@ -174,6 +185,12 @@ fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
             v = mix(v, vec3f(0.0, 1.0, 0.0), 0.6);
         }
     }
+    // The SDR sample is already display encoded. Only pixels under a guide
+    // need the round trip through linear P3 for blending.
+    let sdr = vec4f(v * c.a, c.a);
+    if u.output.x == 3.0 && u.count == 0u {
+        return sdr;
+    }
     v = vec3f(dec(v.r), dec(v.g), dec(v.b));
     v = vec3f(0.8224621 * v.r + 0.1775380 * v.g,
               0.0331941 * v.r + 0.9668058 * v.g,
@@ -190,6 +207,9 @@ fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
             let mixed = o.rgb * o.a + v * c.a * (1.0 - o.a);
             return vec4f(mastering(select(vec3f(0.0), mixed / alpha, alpha > 0.0), u.output) * alpha, alpha);
         }
+    }
+    if u.output.x == 3.0 {
+        return sdr;
     }
     return vec4f(mastering(v, u.output) * c.a, c.a);
 }
