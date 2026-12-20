@@ -1,16 +1,21 @@
 use pm_proxy::{SequenceFrame, SequenceManifest, SequenceRate};
 
 fn sequence() -> SequenceManifest {
+    let root = if cfg!(windows) {
+        "C:/original"
+    } else {
+        "/original"
+    };
     SequenceManifest {
         powermove_sequence: 1,
         rate: SequenceRate { num: 24, den: 1 },
         frames: vec![
             SequenceFrame {
-                path: "/original/frame1.png".into(),
+                path: format!("{root}/frame1.png").into(),
                 hash: "ab".repeat(32),
             },
             SequenceFrame {
-                path: "/original/frame2.png".into(),
+                path: format!("{root}/frame2.png").into(),
                 hash: "cd".repeat(32),
             },
         ],
@@ -21,8 +26,13 @@ fn sequence() -> SequenceManifest {
 fn sequence_identity_survives_moves_and_hex_case_changes() {
     let original = sequence();
     let mut moved = original.clone();
+    let relinked = if cfg!(windows) {
+        "C:/relinked/another-name.png"
+    } else {
+        "/relinked/another-name.png"
+    };
     for frame in &mut moved.frames {
-        frame.path = "/relinked/another-name.png".into();
+        frame.path = relinked.into();
         frame.hash = frame.hash.to_ascii_uppercase();
     }
     assert_eq!(

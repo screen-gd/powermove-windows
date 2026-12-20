@@ -93,6 +93,9 @@ pub fn preset(id: &str) -> Option<Value> {
                         panel("fxbrowser", Some(DEFAULT_EFFECTS)),
                         // Easing tabs with Effects, under Properties.
                         tab("easing"),
+                        // The Agent starts pinned to the workspace; closing
+                        // it returns it to the toolbar popover.
+                        panel("agent", Some(DEFAULT_AGENT)),
                     ],
                 ),
             ],
@@ -570,6 +573,11 @@ pub fn layout(record: &Value) -> Layout {
                 .collect()
         })
         .unwrap_or_default();
+    // Where hidden panes sat, so showing one again puts it back.
+    let closed = record
+        .pointer("/layout/closedPanels")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
     Layout {
         flex_bases,
         version: 1,
@@ -578,6 +586,7 @@ pub fn layout(record: &Value) -> Layout {
         full_width_bottom,
         horizontal_docks,
         row_groups,
+        closed,
     }
 }
 
@@ -708,6 +717,30 @@ pub fn write(layout: &Layout, record: &Value) -> Value {
         .cloned()
         .unwrap_or_default();
     l.insert("docks".into(), docks.into());
+    if layout.closed.is_empty() {
+        l.remove("closedPanels");
+    } else {
+        // Sizes as the kernel stores them (`rounded`): a float that reads
+        // back as an integer would make every later write look stale.
+        let size = |n: Option<f32>| n.map_or(Value::Null, rounded);
+        let closed: Map<String, Value> = layout
+            .closed
+            .iter()
+            .map(|(id, p)| {
+                (
+                    id.clone(),
+                    json!({
+                        "dock": p.dock,
+                        "dock_size": size(p.dock_size),
+                        "group": p.group,
+                        "tab": p.tab,
+                        "size": size(p.size),
+                    }),
+                )
+            })
+            .collect();
+        l.insert("closedPanels".into(), Value::Object(closed));
+    }
     if layout.full_width_bottom {
         l.insert("fullWidthBottom".into(), true.into());
     } else {
@@ -906,7 +939,11 @@ impl Store {
                 self.records.retain(|r| record_id(r) != Some(id));
                 self.trashed.push(id.clone());
             }
-            Write::Default(id) => self.default = Some(id.clone()),
+            Write::Default(id) => self.default = id.clone(),
+            Write::Catalog { after, trash, .. } => {
+                self.records = after.clone();
+                self.trashed = trash.clone();
+            }
         }
     }
 }
@@ -922,8 +959,11 @@ pub enum Write {
     Upsert(Value),
     /// Moves a record to `workspaceTrash` (v1's `WS.remove`).
     Archive(String),
+    /// A control-plane catalog change. The kernel applies only the record
+    /// changes between these snapshots, preserving unrelated workspace edits.
+    Catalog { before: Vec<Value>, after: Vec<Value>, trash: Vec<String> },
     /// New projects start with this workspace (`defaultWorkspace`).
-    Default(String),
+    Default(Option<String>),
 }
 
 #[cfg(test)]
@@ -1061,6 +1101,18 @@ mod tests {
         assert_eq!(back, w);
         assert_eq!(w["layout"]["docks"][0]["size"], json!(312));
         assert_eq!(w["layout"]["docks"][3]["size"], json!(287.3));
+        // A hidden pane's place too: its sizes as integers when whole, or
+        // every later write would look stale against the kernel's copy.
+        let mut custom = l.clone();
+        custom.workspace = "mine".into();
+        let tl = custom.open_panels().into_iter().find(|id| *id == "timeline").unwrap().to_owned();
+        custom.close_panel(&tl).unwrap();
+        assert!(custom.closed.contains_key("timeline"));
+        let w = write(&custom, &preset("edit").unwrap());
+        let text = w.to_string();
+        let back: Value = serde_json::from_str(&text.replace(".0,", ",").replace(".0}", "}")).unwrap();
+        assert_eq!(back, w, "{text}");
+        assert_eq!(layout(&w).closed, custom.closed);
     }
 
     #[test]

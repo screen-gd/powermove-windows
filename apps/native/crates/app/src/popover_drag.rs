@@ -133,6 +133,92 @@ pub(crate) mod native {
     }
 }
 
+#[cfg(windows)]
+pub(crate) mod native {
+    use super::Area;
+    use crate::platform::Native;
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetSystemMetrics, GetWindowRect, SetWindowPos, HWND_TOP, SM_CYSCREEN,
+        SWP_NOSIZE, SWP_NOZORDER,
+    };
+
+    // Screen space here matches Cocoa's: origin bottom-left, y grows up.
+    fn screen_height() -> f64 {
+        unsafe { GetSystemMetrics(SM_CYSCREEN) as f64 }
+    }
+    fn hwnd(window: &Native) -> HWND {
+        window.0
+    }
+    /// The pointer on screen.
+    pub fn pointer() -> (f64, f64) {
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+        }
+        (p.x as f64, screen_height() - p.y as f64)
+    }
+    pub fn frame(window: &Native) -> Area {
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(hwnd(window), &mut r);
+        }
+        Area {
+            x: r.left as f64,
+            y: screen_height() - r.bottom as f64,
+            w: (r.right - r.left) as f64,
+            h: (r.bottom - r.top) as f64,
+        }
+    }
+    /// The content area on screen (no client-vs-frame split yet: the frame).
+    pub fn content(window: &Native) -> Area {
+        frame(window)
+    }
+    pub fn move_to(window: &Native, origin: (f64, f64)) {
+        let top = (screen_height() - origin.1 - frame(window).h) as i32;
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd(window),
+                Some(HWND_TOP),
+                origin.0 as i32,
+                top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
+    }
+    /// See-through over a dock target, so the drop preview under it shows
+    /// (the Mac's `alphaValue` 0.55; a layered window's `LWA_ALPHA`). GPUI
+    /// windows are DirectComposition, so the layered flag rides on the
+    /// frame: layered alpha applies to the HWND's own surface.
+    pub fn see_through(window: &Native, on: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes,
+            SetWindowLongPtrW, WS_EX_LAYERED,
+        };
+        let hwnd = hwnd(window);
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let layered = style & WS_EX_LAYERED.0 as isize != 0;
+            let key = windows::Win32::Foundation::COLORREF(0);
+            match (on, layered) {
+                (true, false) => {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+                    let _ = SetLayeredWindowAttributes(hwnd, key, (0.55 * 255.) as u8, LWA_ALPHA);
+                }
+                (true, true) => {
+                    let _ = SetLayeredWindowAttributes(hwnd, key, (0.55 * 255.) as u8, LWA_ALPHA);
+                }
+                (false, true) => {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

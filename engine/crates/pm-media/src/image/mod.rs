@@ -15,14 +15,32 @@
 pub mod animation;
 pub mod avif;
 pub mod exr;
+/// Gain-map stills read as HDR (Windows; ImageIO applies them on macOS).
+#[cfg(windows)]
+mod gain_map;
+/// HEIF through FFmpeg's HEVC decoder (Windows).
+#[cfg(windows)]
+mod heif;
 pub mod icc;
+#[cfg(target_os = "macos")]
 pub mod imageio;
+/// WIC, with ImageIO's functions (Windows).
+#[cfg(windows)]
+#[path = "wic.rs"]
+pub mod imageio;
+mod unit;
 pub mod jpeg;
 pub mod png_color;
+/// Photoshop composites (Windows; ImageIO reads them on macOS).
+#[cfg(windows)]
+mod psd;
 pub mod raster;
 pub mod sequence;
 pub mod svg;
 mod svg_broken;
+/// Truevision TGA (Windows; ImageIO reads it on macOS).
+#[cfg(windows)]
+mod tga;
 
 use crate::error::{MediaError, Result};
 use crate::frame::{
@@ -488,16 +506,22 @@ pub fn orient<T: Copy>(
 /// DPX and other single-image formats FFmpeg reads: the first frame,
 /// decoded into pool memory (planar RGB or Y′CbCr at native depth).
 pub fn ffmpeg_still(path: &Path, pool: &FramePool) -> Result<StillImage> {
-    use crate::ff::{Input, PacketReader};
+    use crate::ff::Input;
     let input = Input::open(path)?;
     let v = input
         .best_video()
         .ok_or_else(|| MediaError::invalid("no image stream"))?;
     let info = input.codec_info(v);
+    #[cfg(not(windows))]
     let idx = crate::index::build(path, &input, v)?;
     let mut dec = crate::ff::decoder::FfDecoder::new(&input, v, None, pool.clone(), 1)?;
-    let mut reader = PacketReader::new(path, v)?;
-    let pkts = reader.read(&idx, &idx.decode_plan_for_frame(0))?;
+    #[cfg(not(windows))]
+    let pkts = {
+        let mut reader = crate::ff::PacketReader::new(path, v)?;
+        reader.read(&idx, &idx.decode_plan_for_frame(0))?
+    };
+    #[cfg(windows)]
+    let pkts = [input.still_packet(v)?];
     let mut out = Vec::new();
     for p in &pkts {
         dec.send(Some(p), &mut out)?;
@@ -516,8 +540,8 @@ pub fn ffmpeg_still(path: &Path, pool: &FramePool) -> Result<StillImage> {
         v => u8::try_from(v).unwrap_or(255),
     };
     let cicp = [
-        tagged(info.color_primaries, 1),
-        tagged(info.color_trc, 13),
+        tagged(info.color_primaries as u32, 1),
+        tagged(info.color_trc as u32, 13),
         0,
         1,
     ];

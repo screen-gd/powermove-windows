@@ -10,17 +10,22 @@
 //!   `Projects` folder and points the copy at the clones. Sign-ins and the
 //!   main app's session in flight are never copied ([`OWN`], [`SKIPPED`]).
 //!   Media keeps its original path and is only read.
-//! - **Never writes to the main app.** [`Guard`] is one process-wide macOS
-//!   sandbox rule, applied at startup before anything opens, that refuses
+//! - **Never writes to the main app.** [`Guard`] uses macOS Seatbelt or Windows
+//!   mandatory integrity control at startup before anything opens, refusing
 //!   every write under the main and original profiles and to the original
 //!   project files (and the files saving one makes beside it), for the app
 //!   and every process it starts.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+#[cfg(target_os = "macos")]
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+#[path = "preview_windows.rs"]
+mod isolation;
+#[cfg(target_os = "macos")]
+use std::{ffi::CString, os::unix::ffi::OsStrExt};
 use std::{
-    ffi::CString,
     fs,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -187,7 +192,14 @@ pub fn copy_from_main(main: &Path, preview: &Path) -> Result<Record> {
     } else {
         None
     };
+    #[cfg(not(windows))]
     let staging = parent.join(format!(".{name}.copying"));
+    // Low integrity cannot create siblings under Application Data. Stage
+    // inside Preview and publish the completed copy marker last.
+    #[cfg(windows)]
+    let staging = target.join(format!(".{name}.copying"));
+    #[cfg(windows)]
+    fs::create_dir_all(&target)?;
     remove(&staging)?;
     fs::create_dir(&staging)?;
     let mut files = 0;
@@ -216,7 +228,16 @@ pub fn copy_from_main(main: &Path, preview: &Path) -> Result<Record> {
         projects,
     };
     fs::write(staging.join(RECORD), serde_json::to_vec_pretty(&record)?)?;
-    // Swap, then bring Preview's own sign-ins and state across.
+    #[cfg(windows)]
+    isolation::publish(&target, &staging)?;
+    #[cfg(not(windows))]
+    swap(parent, &name, &target, &staging)?;
+    Ok(record)
+}
+
+/// Swap, then bring Preview's own sign-ins and state across.
+#[cfg(not(windows))]
+fn swap(parent: &Path, name: &str, target: &Path, staging: &Path) -> Result<()> {
     let old = parent.join(format!(".{name}.replaced"));
     remove(&old)?;
     let had = target.exists();
@@ -238,7 +259,7 @@ pub fn copy_from_main(main: &Path, preview: &Path) -> Result<Record> {
         }
         remove(&old)?;
     }
-    Ok(record)
+    Ok(())
 }
 fn remove(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
@@ -269,21 +290,53 @@ fn clone_tree(from: &Path, to: &Path, root: bool, files: &mut usize) -> Result<(
             clone_file(&src, &dst)?;
             *files += 1;
         } else if kind.is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(&src)?, &dst)?;
+            copy_symlink(&src, &dst)?;
         }
         // Sockets and pipes belong to a running process: never copied.
     }
     Ok(())
 }
+/// Recreate `src`'s symlink at `dst`. Windows needs the link's target type;
+/// read it from the link's directory attribute, or from a live target when
+/// that attribute is unavailable.
+fn copy_symlink(src: &Path, dst: &Path) -> Result<()> {
+    let target = fs::read_link(src)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, dst)?;
+    #[cfg(windows)]
+    {
+        let resolved = if target.is_absolute() {
+            target.clone()
+        } else {
+            src.parent().unwrap_or_else(|| Path::new("")).join(&target)
+        };
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_DIRECTORY.
+        let link_directory = fs::symlink_metadata(src)
+            .map(|meta| meta.file_attributes() & 0x10 != 0)
+            .unwrap_or(false);
+        let target_directory = fs::metadata(resolved)
+            .map(|meta| meta.is_dir())
+            .unwrap_or(link_directory);
+        if target_directory {
+            std::os::windows::fs::symlink_dir(target, dst)?;
+        } else {
+            std::os::windows::fs::symlink_file(target, dst)?;
+        }
+    }
+    Ok(())
+}
 /// `<sys/clonefile.h>`: clone a link itself, never its target.
+#[cfg(target_os = "macos")]
 const CLONE_NOFOLLOW: u32 = 0x0001;
 /// An APFS clone (shared blocks, its own copy of the metadata); a plain copy
 /// on a volume without clones.
+#[cfg(target_os = "macos")]
 fn clone_file(from: &Path, to: &Path) -> Result<()> {
     let (a, b) = (c_path(from)?, c_path(to)?);
     // SAFETY: two owned NUL-terminated paths; CLONE_NOFOLLOW clones a link itself.
     if unsafe { libc::clonefile(a.as_ptr(), b.as_ptr(), CLONE_NOFOLLOW) } == 0 {
-        return Ok(());
+        return Ok(())
     }
     let error = std::io::Error::last_os_error();
     match error.raw_os_error() {
@@ -294,6 +347,14 @@ fn clone_file(from: &Path, to: &Path) -> Result<()> {
         _ => Err(anyhow::Error::new(error).context(format!("cloning {}", from.display()))),
     }
 }
+/// Windows has no APFS clonefile. `fs::copy` is the durable file copy and may
+/// still use the operating system's copy offload where the volume supports it.
+#[cfg(not(target_os = "macos"))]
+fn clone_file(from: &Path, to: &Path) -> Result<()> {
+    fs::copy(from, to)?;
+    Ok(())
+}
+#[cfg(target_os = "macos")]
 fn c_path(path: &Path) -> Result<CString> {
     CString::new(path.as_os_str().as_bytes()).context("path holds a NUL byte")
 }
@@ -366,8 +427,8 @@ fn clone_projects(source: &Path, target: &Path, staging: &Path) -> Result<Vec<Co
         let file = meta["file"].as_object_mut().unwrap();
         file.insert("path".into(), copy.to_string_lossy().into_owned().into());
         // The rename into place keeps the clone's device and inode.
-        if let Ok(stat) = fs::metadata(&staged) {
-            use std::os::unix::fs::MetadataExt;
+        if let Ok(stat) = pm_native_migrate::platform::stat(&staged) {
+            use pm_native_migrate::platform::MetadataExt;
             if file.contains_key("dev") {
                 file.insert("dev".into(), stat.dev().to_string().into());
             }
@@ -477,7 +538,9 @@ fn rewrite(bytes: &[u8], map: &[Mapping]) -> Option<Vec<u8>> {
             for j in candidates {
                 let end = found + map[j].from.len();
                 let next = bytes.get(end).copied();
-                let fits = next == Some(b'"') || map[j].prefix && next == Some(b'/');
+                let separator = next == Some(b'/')
+                    || cfg!(windows) && bytes[end..].starts_with(br"\\");
+                let fits = next == Some(b'"') || map[j].prefix && separator;
                 if fits {
                     out.extend_from_slice(&bytes[at..found]);
                     out.extend_from_slice(&map[j].to);
@@ -524,6 +587,8 @@ fn own_media_storage(staging: &Path, source: &Path) -> Result<()> {
 pub const GUARDED: &str = "PM_PREVIEW_GUARDED";
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Guard {
+    #[cfg(windows)]
+    preview: PathBuf,
     /// Folders nothing under may change (the main and original profiles).
     pub folders: Vec<PathBuf>,
     /// Project files in the person's folders, and what saving one makes
@@ -546,6 +611,10 @@ impl Guard {
     /// copy came from, and every project file the main library names now.
     pub fn for_preview(profiles: &[PathBuf], preview: &Path, unguarded: &[PathBuf]) -> Self {
         let mut guard = Self::default();
+        #[cfg(windows)]
+        {
+            guard.preview = preview.to_owned();
+        }
         for profile in profiles {
             guard.folders.extend(spellings(profile));
             for project in library_projects(profile) {
@@ -673,6 +742,13 @@ impl Guard {
         unsafe { std::env::set_var(GUARDED, "1") };
         Ok(())
     }
+
+    /// Lower the primary token, including future threads and children.
+    /// Unlike Seatbelt, this also denies writes to ordinary external files.
+    #[cfg(windows)]
+    pub fn apply(&self) -> Result<()> {
+        isolation::apply(self).context("Powermove Preview couldn't protect Powermove's library")
+    }
 }
 /// A path as given and as the file system resolves it (the rule matches the
 /// resolved path; `/tmp` is `/private/tmp`).
@@ -793,6 +869,8 @@ mod tests {
     #[test]
     fn the_guard_names_profiles_projects_and_their_save_files() {
         let guard = Guard {
+            #[cfg(windows)]
+            preview: "/P".into(),
             folders: vec!["/m/prof".into()],
             projects: vec!["/o/My \"Cut\".pmv".into()],
             unguarded: vec!["/App/MacOS/pm-store-helper".into()],

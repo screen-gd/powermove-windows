@@ -429,7 +429,7 @@ fn area_average(p: vec2<u32>, input_dims: vec2<u32>, dims: vec2<u32>) -> vec4<f3
 }
 
 fn half_boundary(v: f32, epsilon: f32) -> bool {
-    return quantizeToF16(v - epsilon) != quantizeToF16(v + epsilon);
+    return pm_scene_nearest_half(v - epsilon) != pm_scene_nearest_half(v + epsilon);
 }
 
 fn storage_boundary(rgb: vec3<f32>) -> bool {
@@ -442,6 +442,14 @@ fn storage_boundary(rgb: vec3<f32>) -> bool {
     }
     let codes = fract(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0);
     return any(abs(codes - vec3<f32>(0.5)) <= vec3<f32>(255.0 * epsilon));
+}
+
+fn unorm8_store(c: vec4<f32>) -> vec4<f32> {
+    // Quantize once in the shader, then hold the value a quarter-code above
+    // the integer. Backends disagree on whether a float stored to unorm is
+    // rounded or truncated, but both conversions preserve that integer.
+    let codes = floor(clamp(c, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0 + 0.5);
+    return (codes + vec4<f32>(0.25)) / 255.0;
 }
 
 @compute @workgroup_size(8, 8)
@@ -478,7 +486,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 mix(working(decoded(c)), working(decoded(d)), t.x), t.y);
     }
     if ((P.c.z & 1u) != 0u) {
-        w = vec4<f32>(quantizeToF16(w.r), quantizeToF16(w.g), quantizeToF16(w.b), quantizeToF16(w.a));
+        w = pm_scene_half_color(w);
+    }
+    if (OUT_BITS == 8u) {
+        w = unorm8_store(w);
     }
     textureStore(out, xy, w);
 }

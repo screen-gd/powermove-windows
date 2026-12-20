@@ -2,7 +2,7 @@
 
 use super::*;
 use std::collections::{HashMap, HashSet};
-use std::sync::Weak;
+use std::sync::{Condvar, Mutex, OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::JoinHandle;
@@ -11,24 +11,42 @@ use std::time::Duration;
 const MAX_PENDING: usize = 16;
 const MAX_PREPARED_SESSIONS: usize = 8;
 const MAX_ACTIVE_WORKERS: usize = 2;
-static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static WORKER_SLOTS: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+
+fn worker_slots() -> &'static (Mutex<usize>, Condvar) {
+    WORKER_SLOTS.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
 
 struct WorkerSlot;
 
 impl WorkerSlot {
-    fn acquire() -> Option<Self> {
-        ACTIVE_WORKERS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < MAX_ACTIVE_WORKERS).then_some(active + 1)
-            })
-            .ok()
-            .map(|_| Self)
+    fn acquire_until(stop: &AtomicBool) -> Option<Self> {
+        let (lock, cvar) = worker_slots();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            if *active < MAX_ACTIVE_WORKERS {
+                *active += 1;
+                return Some(Self);
+            }
+            // Wait on the condvar instead of spinning at 1 kHz; bounded
+            // timeout ensures cancellation is noticed promptly.
+            let (next, _) = cvar
+                .wait_timeout(active, Duration::from_millis(25))
+                .unwrap_or_else(|e| e.into_inner());
+            active = next;
+        }
     }
 }
 
 impl Drop for WorkerSlot {
     fn drop(&mut self) {
-        ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        let (lock, cvar) = worker_slots();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        cvar.notify_one();
     }
 }
 
@@ -88,14 +106,8 @@ impl BackgroundPrepare {
                         break;
                     }
                     // Idle renderers hold no global startup capacity.
-                    let _slot = loop {
-                        if stop.load(Ordering::Relaxed) {
-                            break 'work;
-                        }
-                        if let Some(slot) = WorkerSlot::acquire() {
-                            break slot;
-                        }
-                        std::thread::sleep(Duration::from_millis(1));
+                    let Some(_slot) = WorkerSlot::acquire_until(&stop) else {
+                        break 'work;
                     };
                     let route = (job.key.path.clone(), job.stamp);
                     let existing = sources.get(&route).and_then(Weak::upgrade);
@@ -558,7 +570,7 @@ mod tests {
     #[test]
     fn playing_preparation_opens_the_source_without_a_competing_decoder() {
         let gpu = pm_gpu::Gpu::new("playing-source-preparation").unwrap();
-        let mut media = MediaCache::new(&gpu.device);
+        let mut media = MediaCache::new(&gpu.device, &gpu.queue);
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/vp9-opus.webm");
         assert!(
             media
@@ -604,7 +616,7 @@ mod tests {
     #[test]
     fn active_video_preparation_leaves_the_display_decoder_alone() {
         let gpu = pm_gpu::Gpu::new("active-video-preparation").unwrap();
-        let mut media = MediaCache::new(&gpu.device);
+        let mut media = MediaCache::new(&gpu.device, &gpu.queue);
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/vp9-opus.webm");
         media.source(&path).unwrap();
         media.video_seen.insert((path.clone(), 7), media.frame_epoch);

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub type Id = u64;
 pub type Props = Map<String, Value>;
@@ -93,11 +94,12 @@ pub struct Node {
     pub props: Props,
     pub text: String,
     pub listeners: Listeners,
-    pub input: Option<InputState>,
+    pub input: Option<Box<InputState>>,
 }
 impl Node {
     fn new(id: Id, kind: String) -> Self {
-        let input = matches!(kind.as_str(), "input" | "textarea").then(InputState::default);
+        let input = matches!(kind.as_str(), "input" | "textarea")
+            .then(|| Box::new(InputState::default()));
         Self {
             id,
             r#type: kind,
@@ -147,7 +149,7 @@ impl Default for Limits {
 #[derive(Clone, Debug)]
 pub struct Surface {
     revision: u64,
-    nodes: BTreeMap<Id, Node>,
+    nodes: BTreeMap<Id, Arc<Node>>,
     // Acknowledged IDs are never recycled: queued events cannot alias a new element (N7).
     high_id: Id,
     /// The revision that last changed each node's props, text, listeners,
@@ -165,7 +167,7 @@ impl Default for Surface {
     fn default() -> Self {
         Self {
             revision: 0,
-            nodes: BTreeMap::from([(0, Node::new(0, "root".into()))]),
+            nodes: BTreeMap::from([(0, Arc::new(Node::new(0, "root".into())))]),
             high_id: 0,
             changed: BTreeMap::new(),
             last_changed: false,
@@ -183,11 +185,11 @@ impl Surface {
     pub fn last_commit_changed(&self) -> bool {
         self.last_changed
     }
-    pub fn nodes(&self) -> &BTreeMap<Id, Node> {
+    pub fn nodes(&self) -> &BTreeMap<Id, Arc<Node>> {
         &self.nodes
     }
     pub fn node(&self, id: Id) -> Option<&Node> {
-        self.nodes.get(&id)
+        self.nodes.get(&id).map(Arc::as_ref)
     }
     pub fn apply_json(&mut self, wire: &str) -> Result<Vec<Diagnostic>, Rejected> {
         if wire.len() > self.limits.bytes {
@@ -205,7 +207,7 @@ impl Surface {
         if commit.ops.len() > self.limits.ops {
             return Err(reject(None, "commit operation limit"));
         }
-        if serde_json::to_vec(&commit).map_or(true, |b| b.len() > self.limits.bytes) {
+        if !commit_fits_bytes(&commit, self.limits.bytes) {
             return Err(reject(None, "commit byte limit"));
         }
         let mut next = self.clone();
@@ -214,32 +216,28 @@ impl Surface {
             .revision
             .checked_add(1)
             .ok_or_else(|| reject(None, "revision exhausted"))?;
-        let mut changed = false;
+        let mut touched_ids = BTreeSet::new();
+        let mut moved_ids = BTreeSet::new();
         for (index, op) in commit.ops.into_iter().enumerate() {
-            let touched = next.touched(&op);
-            let before: Vec<Option<Node>> = touched
-                .iter()
-                .map(|id| next.nodes.get(id).cloned())
-                .collect();
-            // A node moved within its parent is itself unchanged; its place
-            // is not, and an event planned where it was must not land.
-            let moved = match &op {
-                Op::InsertBefore { id, .. } => Some((*id, next.place(*id))),
-                _ => None,
-            };
+            next.record_touched(&op, &mut touched_ids, &mut moved_ids);
             next.apply_op(op, &mut diagnostics)
                 .map_err(|reason| reject(Some(index), &reason))?;
-            // Only what the op really changed: an event planned on the last
-            // revision still lands on a node a commit set to what it was.
-            for (id, was) in touched.into_iter().zip(before) {
-                if next.nodes.get(&id) != was.as_ref() {
-                    next.changed.insert(id, revision);
-                    changed = true;
-                }
+        }
+        // Only what the commit really changed compared to `self`: an event
+        // planned on the last revision still lands on a node a commit set to
+        // what it was, and we compare each unique touched node once instead of
+        // cloning nodes on every op.
+        let mut changed = false;
+        for id in touched_ids {
+            if next.nodes.get(&id) != self.nodes.get(&id) {
+                next.changed.insert(id, revision);
+                changed = true;
             }
-            if let Some((id, was)) = moved
-                && next.place(id) != was
-            {
+        }
+        // A node moved within its parent is itself unchanged; its place is not,
+        // and an event planned where it was must not land.
+        for id in moved_ids {
+            if next.place(id) != self.place(id) {
                 next.changed.insert(id, revision);
                 changed = true;
             }
@@ -254,19 +252,35 @@ impl Surface {
         *self = next;
         Ok(diagnostics)
     }
-    /// Nodes whose own state an op changes: the node, and any parent whose
-    /// children it adds to or takes from.
-    fn touched(&self, op: &Op) -> Vec<Id> {
+    /// Records nodes whose own state an op may change: the node, and any parent
+    /// whose children it adds to or takes from.
+    fn record_touched(
+        &self,
+        op: &Op,
+        touched: &mut BTreeSet<Id>,
+        moved: &mut BTreeSet<Id>,
+    ) {
         let parent = |id: &Id| self.nodes.get(id).and_then(|n| n.parent);
         match op {
-            Op::Create { id, .. } => vec![*id],
-            Op::InsertBefore { parent: to, id, .. } => [Some(*id), Some(*to), parent(id)]
-                .into_iter()
-                .flatten()
-                .collect(),
-            Op::Remove { id } => parent(id).into_iter().collect(),
-            Op::SetProps { id, .. } | Op::SetText { id, .. } | Op::SetListeners { id, .. } => {
-                vec![*id]
+            Op::Create { id, .. }
+            | Op::SetProps { id, .. }
+            | Op::SetText { id, .. }
+            | Op::SetListeners { id, .. } => {
+                touched.insert(*id);
+            }
+            Op::InsertBefore { parent: to, id, .. } => {
+                touched.insert(*id);
+                touched.insert(*to);
+                if let Some(prev) = parent(id) {
+                    touched.insert(prev);
+                }
+                moved.insert(*id);
+            }
+            Op::Remove { id } => {
+                touched.insert(*id);
+                if let Some(prev) = parent(id) {
+                    touched.insert(prev);
+                }
             }
         }
     }
@@ -311,7 +325,7 @@ impl Surface {
                     return Err("node limit".into());
                 }
                 self.high_id = id;
-                self.nodes.insert(id, Node::new(id, r#type));
+                self.nodes.insert(id, Arc::new(Node::new(id, r#type)));
             }
             Op::InsertBefore { parent, id, before } => {
                 if id == 0 || id == parent {
@@ -341,12 +355,12 @@ impl Surface {
                     ancestor = self.nodes[&a].parent;
                 }
                 self.detach(id);
-                let children = &mut self.nodes.get_mut(&parent).unwrap().children;
+                let children = &mut Arc::make_mut(self.nodes.get_mut(&parent).unwrap()).children;
                 let at = before.map_or(children.len(), |b| {
                     children.iter().position(|c| *c == b).unwrap()
                 });
                 children.insert(at, id);
-                self.nodes.get_mut(&id).unwrap().parent = Some(parent);
+                Arc::make_mut(self.nodes.get_mut(&id).unwrap()).parent = Some(parent);
             }
             Op::Remove { id } => {
                 if id == 0 {
@@ -356,7 +370,8 @@ impl Surface {
                 self.detach(id);
                 let mut pending = vec![id];
                 while let Some(id) = pending.pop() {
-                    pending.extend(self.nodes.remove(&id).unwrap().children);
+                    let removed = self.nodes.remove(&id).unwrap();
+                    pending.extend(removed.children.iter().copied());
                 }
             }
             Op::SetText { id, text } => {
@@ -441,22 +456,22 @@ impl Surface {
     fn require(&self, id: Id) -> Result<&Node, String> {
         self.nodes
             .get(&id)
+            .map(Arc::as_ref)
             .ok_or_else(|| format!("missing element {id}"))
     }
     fn node_mut(&mut self, id: Id) -> Result<&mut Node, String> {
         self.nodes
             .get_mut(&id)
+            .map(Arc::make_mut)
             .ok_or_else(|| format!("missing element {id}"))
     }
     fn detach(&mut self, id: Id) {
         if let Some(parent) = self.nodes[&id].parent {
-            self.nodes
-                .get_mut(&parent)
-                .unwrap()
+            Arc::make_mut(self.nodes.get_mut(&parent).unwrap())
                 .children
                 .retain(|c| *c != id);
         }
-        self.nodes.get_mut(&id).unwrap().parent = None;
+        Arc::make_mut(self.nodes.get_mut(&id).unwrap()).parent = None;
     }
     fn validate(&self) -> Result<(), String> {
         let mut seen = BTreeSet::new();
@@ -603,4 +618,27 @@ fn validate_prop(key: &str, value: &Value) -> Result<(), String> {
         crate::style::validate_style(value.as_object().unwrap())?;
     }
     Ok(())
+}
+
+/// Checks `commit`'s serialized JSON byte length against `limit` without
+/// allocating a temporary byte buffer.
+fn commit_fits_bytes(commit: &Commit, limit: usize) -> bool {
+    struct Counter {
+        written: usize,
+        limit: usize,
+    }
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written = self.written.saturating_add(buf.len());
+            if self.written > self.limit {
+                return Err(std::io::Error::other("limit"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter { written: 0, limit };
+    serde_json::to_writer(&mut counter, commit).is_ok()
 }

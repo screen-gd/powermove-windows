@@ -3,13 +3,17 @@ use crate::{Error, Result, extensions::Stage};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     io::Read,
+    path::{Component, Path, PathBuf},
+};
+#[cfg(unix)]
+use std::{
+    fs::File,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     },
-    path::{Component, Path, PathBuf},
 };
 
 #[derive(Debug, Deserialize)]
@@ -144,10 +148,39 @@ fn read_workspace_image(root: &Path, path: &Path) -> Result<Vec<u8>> {
         path
     };
     let mut parts = relative.components().peekable();
+    #[cfg(unix)]
     let mut parent = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
         .open(root)?;
+    // Windows has no openat: each component is checked for a link with
+    // `symlink_metadata`, and the leaf opens with FILE_FLAG_OPEN_REPARSE_POINT
+    // (crate::platform). A rename can still race the checks.
+    #[cfg(windows)]
+    let parent = {
+        let root_metadata = root.symlink_metadata()?;
+        if !root_metadata.is_dir() || crate::platform::is_reparse_point(&root_metadata) {
+            return Err(outside());
+        }
+        let mut current = root.to_path_buf();
+        while let Some(part) = parts.next() {
+            let Component::Normal(name) = part else {
+                return Err(outside());
+            };
+            current.push(name);
+            let metadata = current.symlink_metadata().map_err(|_| outside())?;
+            if crate::platform::is_reparse_point(&metadata)
+                || (parts.peek().is_some() && !metadata.is_dir())
+            {
+                return Err(outside());
+            }
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        crate::platform::no_follow(&mut options);
+        options.open(&current).map_err(|_| outside())?
+    };
+    #[cfg(unix)]
     while let Some(part) = parts.next() {
         let Component::Normal(name) = part else {
             return Err(outside());
@@ -174,6 +207,10 @@ fn read_workspace_image(root: &Path, path: &Path) -> Result<Vec<u8>> {
     }
     const MAX_BYTES: u64 = 32 * 1024 * 1024;
     let metadata = parent.metadata()?;
+    #[cfg(windows)]
+    if crate::platform::is_reparse_point(&metadata) {
+        return Err(outside());
+    }
     if !metadata.is_file() || metadata.len() > MAX_BYTES {
         return Err(Error::invalid(
             "Use a regular workspace image up to 32 MiB.",

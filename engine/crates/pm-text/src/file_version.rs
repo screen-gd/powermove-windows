@@ -37,9 +37,15 @@ impl FileVersion {
     /// The version of the file at `path` now; `None` when it cannot be
     /// looked at.
     pub fn of(path: &Path) -> Option<Self> {
+        #[cfg(windows)]
+        return windows::version(path);
+        #[cfg(unix)]
         std::fs::metadata(path).ok().map(|meta| Self::read(&meta))
     }
 
+    /// Reads a version from already-collected metadata. Prefer [`Self::of`]
+    /// where the path is available: Windows file identity comes from the
+    /// file's handle, not stable `std::fs::Metadata` accessors.
     pub fn read(meta: &std::fs::Metadata) -> Self {
         let modified = meta
             .modified()
@@ -51,7 +57,7 @@ impl FileVersion {
             use std::os::unix::fs::MetadataExt;
             (meta.dev(), meta.ino(), (meta.ctime(), meta.ctime_nsec()))
         };
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         let (device, inode, changed) = (0, 0, (0, 0));
         Self {
             len: meta.len(),
@@ -63,7 +69,74 @@ impl FileVersion {
     }
 }
 
-#[cfg(all(test, unix))]
+
+/// Handle metadata on Windows. Desired access zero asks for no data access,
+/// so a file's identity can be read even when its bytes cannot.
+#[cfg(windows)]
+mod windows {
+    use super::FileVersion;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+    use windows::Win32::Foundation::{FILETIME, HANDLE};
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx,
+    };
+
+    /// FILETIME ticks before the Unix epoch.
+    const EPOCH_TICKS: u64 = 11_644_473_600 * 10_000_000;
+
+    fn ticks(time: FILETIME) -> u64 {
+        ((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64
+    }
+
+    fn unix_nanos(filetime: u64) -> u64 {
+        filetime.saturating_sub(EPOCH_TICKS).saturating_mul(100)
+    }
+
+    fn unix_parts(filetime: i64) -> (i64, i64) {
+        let filetime = (filetime as u64).saturating_sub(EPOCH_TICKS);
+        (
+            (filetime / 10_000_000) as i64,
+            ((filetime % 10_000_000) * 100) as i64,
+        )
+    }
+
+    pub(super) fn version(path: &Path) -> Option<FileVersion> {
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0)
+            // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE.
+            .share_mode(7)
+            .open(path)
+            .ok()?;
+        let handle = HANDLE(file.as_raw_handle());
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a live file handle and correctly sized output storage.
+        unsafe { GetFileInformationByHandle(handle, &mut info) }.ok()?;
+        let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: the same handle, the matching FILE_BASIC_INFO class and
+        // correctly sized output storage.
+        unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileBasicInfo,
+                (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        }
+        .ok()?;
+        Some(FileVersion {
+            len: ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64,
+            modified: unix_nanos(ticks(info.ftLastWriteTime)),
+            device: info.dwVolumeSerialNumber as u64,
+            inode: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+            changed: unix_parts(basic.ChangeTime),
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -102,6 +175,7 @@ mod tests {
             .unwrap()
             .set_modified(modified)
             .unwrap();
+        std::fs::remove_file(&path).unwrap();
         std::fs::rename(&other, &path).unwrap();
         let replaced = FileVersion::of(&path).unwrap();
         assert_eq!(

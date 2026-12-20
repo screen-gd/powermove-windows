@@ -690,6 +690,7 @@ const HANDLES: [(f64, f64); 8] = [
 ];
 /// The turn cursor: a curved double arrow whose arc wraps a corner pointing
 /// `degrees` on screen (x right, y down), made once per 15° and kept.
+#[cfg(target_os = "macos")]
 pub(crate) fn rotate_cursor(degrees: f64) -> CursorStyle {
     use objc2::AnyThread;
     use objc2_app_kit::{NSCursor, NSImage};
@@ -706,6 +707,73 @@ pub(crate) fn rotate_cursor(degrees: f64) -> CursorStyle {
         ))
     })
 }
+/// The Windows turn cursor, at the foreground window's DPI. Its id carries
+/// both the 15° step and bitmap side so a DPI change registers its own image.
+#[cfg(windows)]
+pub(crate) fn rotate_cursor(degrees: f64) -> CursorStyle {
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let step = ((degrees / 15.).round() as i64).rem_euclid(24) as u64;
+    let foreground = unsafe { GetForegroundWindow() };
+    let dpi = if foreground.0.is_null() {
+        96
+    } else {
+        match unsafe { GetDpiForWindow(foreground) } {
+            0 => 96,
+            dpi => dpi,
+        }
+    };
+    let side = (24 * dpi + 48) / 96;
+    gpui_windows::register_cursor((1 << 40) | (u64::from(side) << 8) | step, || {
+        let png = pm_shell::icons::rotate_cursor_png(step as f32 * 15.)?;
+        let rgba = image::load_from_memory(&png).ok()?.to_rgba8();
+        Some(image::imageops::resize(
+            &rgba,
+            side,
+            side,
+            image::imageops::FilterType::Triangle,
+        ))
+    })
+}
+
+#[cfg(all(test, windows))]
+mod rotate_cursor_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn artwork() -> Option<image::RgbaImage> {
+        let png = pm_shell::icons::rotate_cursor_png(0.)?;
+        image::load_from_memory(&png).ok().map(|image| image.to_rgba8())
+    }
+
+    #[::core::prelude::v1::test]
+    fn windows_rotate_cursor_quantizes_wraps_and_changes_with_angle() {
+        let top_right = rotate_cursor(-45.);
+        assert!(matches!(top_right, CursorStyle::Custom(_)));
+        assert_eq!(rotate_cursor(-45.), top_right);
+        assert_eq!(rotate_cursor(315.), top_right);
+        assert_ne!(rotate_cursor(45.), top_right);
+        if let CursorStyle::Custom(id) = top_right {
+            assert_eq!(id & 0xff, 21);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn windows_custom_cursor_registration_is_cached() {
+        let calls = Cell::new(0);
+        let id = (1u64 << 63) | 77;
+        let register = || {
+            gpui_windows::register_cursor(id, || {
+                calls.set(calls.get() + 1);
+                artwork()
+            })
+        };
+        assert!(matches!(register(), CursorStyle::Custom(_)));
+        assert!(matches!(register(), CursorStyle::Custom(_)));
+        assert_eq!(calls.get(), 1);
+    }
+}
+
 /// The Anchor tool grabs only near the anchor (viewer.ts startAnchorTool).
 const ANCHOR_REACH: f64 = 12.;
 /// Smallest scale a handle drag reaches, percent (viewer.ts calculateResize).
@@ -2616,12 +2684,14 @@ impl GizmoSurface {
     }
     /// Content and handles reach the compositor as one navigation frame.
     fn zoom_view(&mut self, change: Navigate, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
         unsafe {
             let _: () = objc2::msg_send![objc2::class!(CATransaction), begin];
             let _: () = objc2::msg_send![objc2::class!(CATransaction), setDisableActions:true];
         }
         self.host.navigate(change, cx);
         self.draw(cx);
+        #[cfg(target_os = "macos")]
         unsafe { let _: () = objc2::msg_send![objc2::class!(CATransaction), commit]; }
     }
     fn on_wheel(&mut self, event: &ScrollWheelEvent, line: Pixels, cx: &mut Context<Self>) {
@@ -4477,6 +4547,13 @@ impl Render for GizmoSurface {
             .size_full()
             .track_focus(&focus)
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
+                // A canvas text session owns the keyboard on Windows; on
+                // macOS its slot gets the keys inside AppKit instead.
+                #[cfg(windows)]
+                if s.text_session_input(e, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if matches!(e.keystroke.key.as_str(), "backspace" | "delete") && s.effects_delete(cx) { cx.stop_propagation(); }
                 if e.keystroke.key=="escape" && s.effect_picker.is_some() {s.cancel(cx);cx.stop_propagation();}
             }))
@@ -4614,7 +4691,7 @@ impl Render for GizmoSurface {
                                 s.pen_paint(frame, window, cx);
                                 s.marquee_paint(frame, window);
                                 s.guides_paint(frame, window);
-                                s.text_paint(frame, window);
+                                s.text_paint(frame, window, cx);
                                 s.rulers_paint(frame, window, cx);
                             }
                         });
@@ -5187,6 +5264,10 @@ mod layer_drag_profile {
         let mut uncached = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         let mut cached = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         let mut phases = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for id in ids {
+            select(id);
+            refresh(cx, false);
+        }
         for _ in 0..(fixture::STEPS / ids.len()) {
             for (i, id) in ids.into_iter().enumerate() {
                 let publication = select(id);

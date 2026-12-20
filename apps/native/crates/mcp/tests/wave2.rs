@@ -854,12 +854,13 @@ fn exporter_adapter_matches_frozen_tagged_options_and_results() {
         }
         let mut expected = fixture["result"].clone();
         expected["projectId"] = json!(f.id);
-        expected["path"] = json!(
+        expected["path"] = json!(f.root.join("exports").join(
             expected["path"]
                 .as_str()
                 .unwrap()
-                .replace("$exports", f.root.join("exports").to_str().unwrap())
-        );
+                .strip_prefix("$exports/")
+                .unwrap()
+        ));
         // w244: the result also says the file's size (frozen results predate it).
         let mut got = ok(raw);
         assert!(got["bytes"].as_u64().is_some_and(|b| b > 0) && got["megabytes"].is_number(), "{got}");

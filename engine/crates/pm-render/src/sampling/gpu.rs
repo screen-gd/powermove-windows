@@ -20,12 +20,14 @@ pub(crate) struct ResampleUniform {
     pub origin: [f32; 4],
     pub edges: [[f32; 4]; MAX_EDGES],
     pub bounds: [f32; 4],
+    /// x: write opaque non-finite pixels again without hardware blending.
+    pub flags: [f32; 4],
 }
 
 /// Both quad and resample draws use one dynamic-uniform binding per 256-byte
 /// slot. The resample uniform is the larger of the two structures.
 pub(crate) const DRAW_UNIFORM_SIZE: u64 = size_of::<ResampleUniform>() as u64;
-const _: () = assert!(DRAW_UNIFORM_SIZE == 224);
+const _: () = assert!(DRAW_UNIFORM_SIZE == 240);
 const _: () = assert!(DRAW_UNIFORM_SIZE <= crate::pipelines::UNIFORM_STRIDE);
 
 /// A quad clipped at the camera plane has at most 5 edges.
@@ -398,6 +400,8 @@ pub(crate) struct Resampler {
     trilinear: wgpu::Sampler,
     /// `[format][blend]`: rgba16float, rgba32float, rgba8unorm × over, additive.
     draw: [[crate::pipelines::LazyRenderPipeline; 2]; 3],
+    /// Unblended replacement of opaque non-finite pixels, per format.
+    patch: [crate::pipelines::LazyRenderPipeline; 3],
     down: [Vec<crate::pipelines::LazyComputePipeline>; 3],
 }
 
@@ -441,17 +445,22 @@ impl Resampler {
                 count: None,
             }],
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pm-render resample"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!(
-                    "{}\n{}",
-                    crate::nearest_half::NEAREST_HALF_WGSL,
-                    include_str!("../shaders/resample.wgsl")
-                )
-                .into(),
-            ),
-        });
+        let module = {
+            let device = device.clone();
+            Arc::new(crate::pipelines::LazyShaderModule::new(move || {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("pm-render resample"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        format!(
+                            "{}\n{}",
+                            crate::nearest_half::NEAREST_HALF_WGSL,
+                            include_str!("../shaders/resample.wgsl")
+                        )
+                        .into(),
+                    ),
+                })
+            }))
+        };
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -537,7 +546,7 @@ impl Resampler {
             }
         };
         let pipeline = |layout: &wgpu::PipelineLayout,
-                        module: &wgpu::ShaderModule,
+                        module: &Arc<crate::pipelines::LazyShaderModule>,
                         vs: &'static str,
                         fs: &'static str,
                         format: wgpu::TextureFormat,
@@ -546,11 +555,12 @@ impl Resampler {
             let module = module.clone();
             let layout = layout.clone();
             crate::pipelines::LazyRenderPipeline::new(move || {
+                let module = module.get();
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(fs),
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
-                        module: &module,
+                        module,
                         entry_point: Some(vs),
                         compilation_options: Default::default(),
                         buffers: &[],
@@ -563,7 +573,7 @@ impl Resampler {
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
                     fragment: Some(wgpu::FragmentState {
-                        module: &module,
+                        module,
                         entry_point: Some(fs),
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
@@ -592,6 +602,20 @@ impl Resampler {
                     Some(blend(b)),
                 )
             })
+        });
+        let patch = FORMATS.map(|f| {
+            pipeline(
+                &draw_layout,
+                &module,
+                "vs",
+                if f == wgpu::TextureFormat::Rgba16Float {
+                    "fs_resample_patch_half"
+                } else {
+                    "fs_resample_patch"
+                },
+                f,
+                None,
+            )
         });
         let down = std::array::from_fn(|i| {
             let (storage, store) = match MIP_FORMATS[i] {
@@ -653,6 +677,7 @@ impl Resampler {
             mip_layouts,
             trilinear,
             draw,
+            patch,
             down,
         }
     }
@@ -793,6 +818,11 @@ impl Resampler {
             PassBlend::Additive => 1,
         }]
         .get()
+    }
+
+    /// The unblended pass that writes opaque non-finite pixels exactly.
+    pub fn patch_pipeline(&self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
+        self.patch[format_index(format)].get()
     }
 
     #[cfg(test)]
@@ -1099,6 +1129,7 @@ impl Placement {
                 bounds[0] as f32,
                 bounds[3] as f32,
             ],
+            flags: [0.0; 4],
         };
         // Normalize and rebase the edges in f64 before uploading them.
         for (k, e) in self.edges.iter().take(MAX_EDGES).enumerate() {

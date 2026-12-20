@@ -10,13 +10,18 @@
 //! the kernel's published changes, by origin and path. A script that never
 //! writes the viewed composition never lights it; nor does one that ends
 //! before the edit has run for `delay`.
+#[cfg(target_os = "macos")]
 use foreign_types::ForeignType;
+#[cfg(target_os = "macos")]
 use objc2::{rc::Retained, runtime::AnyObject};
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImage, CGImageAlphaInfo,
     CGImageByteOrderInfo,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSNumber, NSPoint, NSRect, NSSize, NSString};
+#[cfg(target_os = "macos")]
 use objc2_quartz_core::{
     CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CASpringAnimation,
     CATransaction, kCAMediaTimingFunctionEaseInEaseOut,
@@ -196,6 +201,7 @@ pub struct Texture {
 
 /// The layers: a container at the bottom of the viewer's clipping root
 /// (under the picture), holding the four corners.
+#[cfg(target_os = "macos")]
 struct Layers {
     root: Retained<CALayer>,
     container: Retained<CALayer>,
@@ -211,6 +217,7 @@ pub struct Glow {
     pub trigger: Trigger,
     /// A window's tick loop is running.
     ticking: bool,
+    #[cfg(target_os = "macos")]
     layers: Option<Layers>,
     look: Option<Look>,
     /// When the last fade out ends: then the layers hide.
@@ -218,8 +225,15 @@ pub struct Glow {
     /// The picture layers carrying the surround as their background while
     /// the glow is up (a zoom stages one under the one on screen), and that
     /// colour.
+    #[cfg(target_os = "macos")]
     backed: Vec<metal::MetalLayer>,
+    #[cfg(target_os = "macos")]
     backed_colour: u32,
+    /// The Windows blob key last asked for, and its decoded GPUI image.
+    #[cfg(windows)]
+    texture: Option<Texture>,
+    #[cfg(windows)]
+    image: Option<std::sync::Arc<gpui::RenderImage>>,
 }
 
 impl Glow {
@@ -232,6 +246,7 @@ impl Glow {
     /// edit is under way (`warm`) the layers and their texture are made
     /// ahead, so the fade starts with the glow ready. Returns a texture to
     /// make (off the main thread) when there is none for this size yet.
+    #[cfg(target_os = "macos")]
     pub fn show(
         &mut self,
         look: Look,
@@ -278,7 +293,98 @@ impl Glow {
         missing
     }
 
-    /// A texture made for `texture` arrived.
+    /// Windows: place the glow state on the shell overlay and ask for the
+    /// corner texture the viewer's current size and DPI need.
+    #[cfg(windows)]
+    pub fn show(
+        &mut self,
+        look: Look,
+        warm: bool,
+        host: &pm_shell::Host,
+        glow: &AgentGlow,
+        reduce_motion: bool,
+        now: Instant,
+    ) -> Option<Texture> {
+        if look == Look::Off && !warm {
+            // The end of the edit is final: never let a size or colour key
+            // change ask for another blob now. Fade the texture already there,
+            // then keep ticking only until that fade has ended.
+            let shown = self.look.is_some_and(|l| l != Look::Off);
+            if shown {
+                self.look = Some(Look::Off);
+                let spring = if reduce_motion {
+                    Spring::settling(glow.reduced)
+                } else {
+                    glow.fade_out
+                };
+                host.set_agent_glow(self.image.clone(), 0., spring, reduce_motion, now);
+                let ends = if reduce_motion {
+                    Duration::from_secs_f64(glow.reduced)
+                } else {
+                    Duration::from_millis(800)
+                };
+                self.off_at = Some(now + ends);
+            } else if self.off_at.is_none_or(|at| now >= at) {
+                self.off_at = None;
+                self.look = None;
+                self.texture = None;
+                self.image = None;
+                host.set_agent_glow(None, 0., Spring::SNAP, reduce_motion, now);
+            }
+            return None;
+        }
+        let wanted = windows_texture(host, glow);
+        if self.texture != wanted {
+            self.texture = wanted;
+            self.image = None;
+        }
+        let missing = wanted.filter(|_| self.image.is_none());
+        if missing.is_some() {
+            return missing;
+        }
+        let previous = self.look.replace(look);
+        let (target, spring) = match look {
+            Look::On => (1., glow.fade_in),
+            Look::Off => (0., glow.fade_out),
+            Look::Hidden => (0., glow.hide),
+        };
+        let spring = if reduce_motion {
+            Spring::settling(glow.reduced)
+        } else {
+            spring
+        };
+        host.set_agent_glow(self.image.clone(), target, spring, reduce_motion, now);
+        if previous != Some(look) {
+            self.off_at = (target == 0.).then(|| {
+                now + if reduce_motion {
+                    Duration::from_secs_f64(glow.reduced)
+                } else {
+                    Duration::from_millis(800)
+                }
+            });
+            if target != 0. {
+                self.off_at = None;
+            }
+        }
+        missing
+    }
+
+    /// A Windows blob made for `texture` arrived. GPUI sprites are straight
+    /// BGRA, while `blob` is premultiplied RGBA.
+    #[cfg(windows)]
+    pub fn texture(&mut self, texture: Texture, pixels: &[u8]) {
+        if self.texture != Some(texture) {
+            return;
+        }
+        let Some(buffer) = straight_bgra(pixels, texture.pixels) else {
+            return;
+        };
+        self.image = Some(std::sync::Arc::new(gpui::RenderImage::new([
+            image::Frame::new(buffer),
+        ])));
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn texture(&mut self, texture: Texture, pixels: &[u8]) {
         let Some(layers) = &mut self.layers else {
             return;
@@ -303,6 +409,7 @@ impl Glow {
     /// background (under its pixels, in its own frame): a transparent
     /// composition shows the surround there, as it does without the glow,
     /// never the glow. Also for a layer staged for zoom or pan, at once.
+    #[cfg(target_os = "macos")]
     pub fn back(&mut self, picture: &metal::MetalLayer, surround: u32) {
         if self.layers.is_none() {
             return;
@@ -324,6 +431,7 @@ impl Glow {
         CATransaction::commit();
         self.backed.push(picture.clone());
     }
+    #[cfg(target_os = "macos")]
     fn unback(&mut self) {
         if self.backed.is_empty() {
             return;
@@ -337,6 +445,7 @@ impl Glow {
     }
 
     /// Fully off: hidden, still, its texture released.
+    #[cfg(target_os = "macos")]
     fn rest(&mut self) {
         self.unback();
         let Some(layers) = &mut self.layers else {
@@ -357,6 +466,7 @@ impl Glow {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for Layers {
     fn drop(&mut self) {
         CATransaction::begin();
@@ -366,6 +476,7 @@ impl Drop for Layers {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Layers {
     fn new(host: &pm_shell::Host) -> Option<Self> {
         let view = host.viewer_view();
@@ -532,14 +643,56 @@ impl Layers {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn picture_layer(layer: &metal::MetalLayer) -> &CALayer {
     // SAFETY: a CAMetalLayer is a CALayer, alive as long as `layer`.
     unsafe { &*(layer.as_ptr() as *const CALayer) }
 }
 
+/// The Windows texture key for the shell's viewer rectangle: physical pixels,
+/// in whole 16-pixel steps so small resizes reuse the blob, capped at 1024.
+#[cfg(windows)]
+fn windows_texture(host: &pm_shell::Host, glow: &AgentGlow) -> Option<Texture> {
+    let rect = host.viewer_rect.get()?;
+    if rect.w < 1. || rect.h < 1. {
+        return None;
+    }
+    let side = corner_side(rect.w as f64, rect.h as f64, glow) * host.scale();
+    let pixels = ((side / 16.).ceil() * 16.) as usize;
+    (pixels > 0).then_some(Texture {
+        pixels: pixels.min(1024),
+        color: glow.color,
+        ember: glow.ember,
+        peak: glow.peak,
+    })
+}
+
+/// Premultiplied RGBA as the straight-alpha BGRA GPUI sprites expect.
+#[cfg(windows)]
+fn straight_bgra(pixels: &[u8], size: usize) -> Option<image::RgbaImage> {
+    if size == 0 || pixels.len() != size * size * 4 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pixels.len());
+    for pixel in pixels.chunks_exact(4) {
+        let [r, g, b, a] = [pixel[0], pixel[1], pixel[2], pixel[3]];
+        let straight = |channel: u8| {
+            if a == 0 {
+                0
+            } else {
+                ((channel as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8
+            }
+        };
+        out.extend([straight(b), straight(g), straight(r), a]);
+    }
+    image::RgbaImage::from_raw(size as u32, size as u32, out)
+}
+
 /// Which way each corner sits from the centre (Core Animation's y is up):
 /// bottom-left, bottom-right, top-left, top-right.
+#[cfg(target_os = "macos")]
 const CORNER_SIGNS: [[f64; 2]; 4] = [[-1., -1.], [1., -1.], [-1., 1.], [1., 1.]];
+#[cfg(target_os = "macos")]
 fn corners(size: NSSize) -> [[f64; 2]; 4] {
     CORNER_SIGNS.map(|[sx, sy]| {
         [
@@ -550,6 +703,7 @@ fn corners(size: NSSize) -> [[f64; 2]; 4] {
 }
 
 /// An sRGB CGImage of premultiplied RGBA `pixels`, `size` square.
+#[cfg(target_os = "macos")]
 fn image(pixels: &[u8], size: usize) -> Option<impl std::ops::Deref<Target = CGImage>> {
     if size == 0 || pixels.len() != size * size * 4 {
         return None;

@@ -13,17 +13,31 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+#[cfg(not(windows))]
 const EXE: &str = "/Applications/Powermove.app/Contents/MacOS/Powermove";
+#[cfg(windows)]
+const EXE: &str = r"C:\Program Files\Powermove\Powermove.exe";
 const CLIENTS: &[(&str, &str)] = &[
     ("claude-code", ".claude.json"),
     ("codex", ".codex/config.toml"),
     (
         "claude-desktop",
-        "Library/Application Support/Claude/claude_desktop_config.json",
+        if cfg!(windows) {
+            "AppData/Roaming/Claude/claude_desktop_config.json"
+        } else {
+            "Library/Application Support/Claude/claude_desktop_config.json"
+        },
     ),
     ("gemini-cli", ".gemini/settings.json"),
     ("cursor", ".cursor/mcp.json"),
-    ("vscode", "Library/Application Support/Code/User/mcp.json"),
+    (
+        "vscode",
+        if cfg!(windows) {
+            "AppData/Roaming/Code/User/mcp.json"
+        } else {
+            "Library/Application Support/Code/User/mcp.json"
+        },
+    ),
     ("windsurf", ".codeium/windsurf/mcp_config.json"),
     ("lm-studio", ".lmstudio/mcp.json"),
     ("opencode", ".config/opencode/opencode.json"),
@@ -424,7 +438,11 @@ fn native_bundle_executable_remains_owned_after_connect_and_can_disconnect() {
     f.service = Registration::new(
         f.root.join("home"),
         f.root.join("profile"),
-        "/Applications/Powermove Native.app/Contents/MacOS/powermove-native".into(),
+        if cfg!(windows) {
+            r"C:\Program Files\Powermove Native\powermove-native.exe".into()
+        } else {
+            "/Applications/Powermove Native.app/Contents/MacOS/powermove-native".into()
+        },
         f.root.join("applications"),
     )
     .unwrap();

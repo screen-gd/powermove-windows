@@ -16,6 +16,7 @@
 //! (`cargo test -p pm-kernel --test hostile_open -- --ignored
 //! hostile_projects_answer_within_the_deadline`).
 
+mod common;
 mod hostile;
 
 use pm_kernel::session::{SessionSource, ShellCall, ShellReply};

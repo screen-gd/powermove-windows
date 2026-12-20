@@ -1,11 +1,12 @@
+// Powermove notice: Windows libfx uses host-managed session storage.
 const std = @import("std");
 const config_runtime = @import("../config/config_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const artifact_digest = @import("artifact_digest.zig");
 
 const Allocator = std.mem.Allocator;
-const private_dir_permissions = std.Io.File.Permissions.fromMode(0o700);
-const private_file_permissions = std.Io.File.Permissions.fromMode(0o600);
+const private_dir_permissions = io_mod.private_dir_permissions;
+const private_file_permissions = io_mod.private_file_permissions;
 
 pub const subagent_relationship_index_file = "relationship-index.bin";
 
@@ -278,11 +279,13 @@ const CapabilityImpl = struct {
         }
     }
 
+    /// Resolves a standalone session's managed child directory.
     fn route(
         self: *CapabilityImpl,
         kind: ManagedChildKind,
         create_if_missing: bool,
     ) !?*io_mod.VerifiedDir {
+        if (@import("../hosts/target.zig").windows_libfx) return error.SessionChildStoreFailed;
         if (self.allowed_kind) |allowed| {
             if (kind != allowed) return error.SessionChildStoreFailed;
         }
@@ -1498,7 +1501,7 @@ fn validateName(name: []const u8) !void {
 fn verifyPrivateDirectory(dir: std.Io.Dir) !void {
     const stat = try dir.stat(io_mod.getIo());
     if (stat.kind != .directory) return error.SessionPathUnsafe;
-    if (stat.permissions.toMode() & 0o777 != 0o700) {
+    if (!io_mod.hasPrivateMode(stat.permissions, 0o700)) {
         return error.PrivateStatePermissionsUnsupported;
     }
 }
@@ -1520,7 +1523,7 @@ fn verifyPrivateOpenedStat(
 ) !void {
     io_mod.verifyOpenedRegularFile(stat, mode) catch
         return error.SessionPathUnsafe;
-    if (stat.permissions.toMode() & 0o777 != 0o600) {
+    if (!io_mod.hasPrivateMode(stat.permissions, 0o600)) {
         return error.PrivateStatePermissionsUnsupported;
     }
 }
@@ -1529,7 +1532,7 @@ fn verifyPrivateStat(stat: std.Io.File.Stat) !void {
     if (stat.kind != .file or stat.nlink != 1) {
         return error.SessionPathUnsafe;
     }
-    if (stat.permissions.toMode() & 0o777 != 0o600) {
+    if (!io_mod.hasPrivateMode(stat.permissions, 0o600)) {
         return error.PrivateStatePermissionsUnsupported;
     }
 }

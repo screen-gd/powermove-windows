@@ -9,8 +9,10 @@ import {createHash} from 'node:crypto';
 const input=JSON.parse(fs.readFileSync(0,'utf8'));
 const root=path.resolve(input.root??'/synthetic-unused-root');
 const checked=file=>{
-  if(file==='/Library/Application Support/Adobe/CEP/extensions'||file.startsWith('/Library/Application Support/Adobe/CEP/extensions/'))file=path.join(root,'system-cep',file.slice('/Library/Application Support/Adobe/CEP/extensions'.length));
-  if(file!==root&&!file.startsWith(root+'/'))throw Object.assign(Error('Outside synthetic fixture'),{code:'ENOENT'});
+  const system=path.normalize('/Library/Application Support/Adobe/CEP/extensions');
+  file=path.normalize(file);
+  if(file===system||file.startsWith(system+path.sep))file=path.join(root,'system-cep',file.slice(system.length));
+  if(file!==root&&!file.startsWith(root+path.sep))throw Object.assign(Error('Outside synthetic fixture'),{code:'ENOENT'});
   return file;
 };
 const api=evaluate(tag('apps/desktop/src/main/creative-workspace.ts'),['parseAfterEffectsWorkspace','inspectCreativeWorkspace','inspectCreativeExtension'],{

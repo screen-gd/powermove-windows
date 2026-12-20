@@ -4,14 +4,19 @@
 //! `-[NSUndoTyping undoRedo:]`). Now the field's undo holds nothing from the
 //! sent prompt, and ⌘Z goes on to the project's undo. The real composer text
 //! view, in a window that is never shown; this binary keeps the main thread.
+#[cfg(target_os = "macos")]
 use gpui_macos::native_text::{NativeTextSlot, TextKind};
+#[cfg(target_os = "macos")]
 use objc2::{MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSResponder, NSView,
     NSWindow, NSWindowStyleMask,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSUndoManager};
 
+#[cfg(target_os = "macos")]
 fn type_text(view: &NSView, text: &str) {
     for word in text.split_inclusive(' ') {
         // SAFETY: NSTextView's typing entry point, on the main thread.
@@ -23,6 +28,7 @@ fn type_text(view: &NSView, text: &str) {
 
 /// One turn of the run loop: AppKit closes the typing's undo group at the
 /// end of the event, as the app's loop does.
+#[cfg(target_os = "macos")]
 fn settle() {
     // SAFETY: Foundation's run loop and date, on the main thread.
     unsafe {
@@ -34,6 +40,7 @@ fn settle() {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn main() {
     let mtm = MainThreadMarker::new().expect("the test binary keeps the main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -107,3 +114,6 @@ fn main() {
     window.close();
     println!("composer_undo: ok");
 }
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}

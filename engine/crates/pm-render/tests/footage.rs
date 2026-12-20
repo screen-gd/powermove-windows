@@ -38,13 +38,7 @@ use support::doc::*;
 use support::ticks;
 
 fn formats(rel: &str) -> Option<PathBuf> {
-    let base = std::env::var_os("PM_MEDIA_CORPUS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/media-corpus")
-        })
-        .join("formats");
+    let base = support::media_corpus().join("formats");
     let p = base.join(rel);
     if p.exists() {
         Some(p)
@@ -543,8 +537,7 @@ fn deinterlaces_like_bwdif(path: &Path, order: &str) {
     let input = tmp.join(format!("pm-render-bwdif-in-{id}.raw"));
     let raw = tmp.join(format!("pm-render-bwdif-{id}.raw"));
     std::fs::write(&input, &decoded).unwrap();
-    let ffmpeg = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .join("Library/Caches/powermove-engine/ffmpeg/out/bin/ffmpeg");
+    let ffmpeg = support::ffmpeg_tool("ffmpeg");
     let parity = if order == "topFirst" { "tff" } else { "bff" };
     let ok = std::process::Command::new(ffmpeg)
         .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", pix_fmt])
@@ -638,8 +631,7 @@ fn rotations_and_clean_aperture_are_exact() {
     let plain = render(&mut r, &doc, (w as u32, h as u32), t, &res);
     // FFmpeg's autorotate defines the direction: the CLI's rotated luma
     // equals our mapping of the unrotated luma.
-    let ffmpeg = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .join("Library/Caches/powermove-engine/ffmpeg/out/bin/ffmpeg");
+    let ffmpeg = support::ffmpeg_tool("ffmpeg");
     let gray = |path: &Path, autorotate: bool| {
         let mut c = std::process::Command::new(&ffmpeg);
         c.args(["-v", "error"]);
@@ -827,10 +819,7 @@ fn banded_clip(
     let input = dir.join("codes.yuv");
     std::fs::write(&input, raw).unwrap();
     let output = dir.join(name);
-    let ffmpeg = PathBuf::from(
-        std::env::var_os("PM_FFMPEG_DIR").expect("source engine/env.sh before this test"),
-    )
-    .join("bin/ffmpeg");
+    let ffmpeg = support::ffmpeg_tool("ffmpeg");
     let status = std::process::Command::new(ffmpeg)
         .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p"])
         .args(["-s", "64x48", "-r", "25", "-i"])
@@ -917,10 +906,8 @@ fn a_range_override_reads_the_codes_the_file_holds() {
 /// at full size), or the generator's refusal.
 fn proxy_of(dir: &Path, original: &Path) -> PathBuf {
     use pm_protocol::priority::{ProxyFormat, ProxySize};
-    let codecs = PathBuf::from(
-        std::env::var_os("PM_FFMPEG_DIR").expect("source engine/env.sh before this test"),
-    )
-    .join("bin");
+    let ffmpeg = support::ffmpeg_tool("ffmpeg");
+    let ffprobe = support::ffmpeg_tool("ffprobe");
     let store = pm_proxy::ProxyStore::open(dir.join("store")).unwrap();
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let hash = blake3::hash(&std::fs::read(original).unwrap())
@@ -932,8 +919,8 @@ fn proxy_of(dir: &Path, original: &Path) -> PathBuf {
             source_hash: &hash,
             format: ProxyFormat::ProResProxy,
             size: ProxySize::Full,
-            ffmpeg: &codecs.join("ffmpeg"),
-            ffprobe: &codecs.join("ffprobe"),
+            ffmpeg: &ffmpeg,
+            ffprobe: &ffprobe,
             store: &store,
             control: pm_proxy::GenerationControl {
                 cancel: &cancel,
@@ -1050,7 +1037,7 @@ fn an_interpretation_reads_a_generated_proxy_as_it_reads_the_original() {
     // QuickTime Animation, tagged as such files are (a Y′CbCr matrix in the
     // tag, R′G′B′ in the samples).
     let graphics = dir.path().join("graphics.mov");
-    let ffmpeg = PathBuf::from(std::env::var_os("PM_FFMPEG_DIR").unwrap()).join("bin/ffmpeg");
+    let ffmpeg = support::ffmpeg_tool("ffmpeg");
     let status = std::process::Command::new(ffmpeg)
         .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24"])
         .args(["-s", "64x48", "-r", "25", "-i"])
@@ -1122,10 +1109,7 @@ fn untagged_hd_clip(dir: &Path) -> PathBuf {
     let input = dir.join("hd.rgb");
     std::fs::write(&input, row.repeat(h * 4)).unwrap();
     let output = dir.join("untagged-hd.mkv");
-    let ffmpeg = PathBuf::from(
-        std::env::var_os("PM_FFMPEG_DIR").expect("source engine/env.sh before this test"),
-    )
-    .join("bin/ffmpeg");
+    let ffmpeg = support::ffmpeg_tool("ffmpeg");
     let status = std::process::Command::new(ffmpeg)
         .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24"])
         .args(["-s", "1280x720", "-r", "25", "-i"])
@@ -1456,11 +1440,22 @@ fn adobe_to_linear_709(c: [f64; 3]) -> [f64; 3] {
     apply(&inv, apply(&adobe, lin))
 }
 
-/// A 64 × 8 RGBA8 PNG tagged with macOS's Adobe RGB (1998) profile: varied
-/// colors per column, alpha from 255 down to 0 per row (straight in the
-/// file). None where the system profile is missing.
+/// A 64 × 8 RGBA8 PNG tagged with the Adobe RGB (1998) profile (macOS's
+/// system profile; the bundled AVIF fixture's on Windows): varied colors
+/// per column, alpha from 255 down to 0 per row (straight in the file).
+/// None where the profile is missing.
 fn adobe_png_with_alpha() -> Option<(PathBuf, Vec<[u8; 4]>)> {
+    #[cfg(not(windows))]
     let profile = std::fs::read("/System/Library/ColorSync/Profiles/AdobeRGB1998.icc").ok()?;
+    #[cfg(windows)]
+    let profile = pm_media::image::read(
+        &support::repo_root().join("engine/fixtures/still-avif-icc-adobe-alpha.avif"),
+        &pm_media::pool::FramePool::new(0),
+    )
+    .unwrap()
+    .color
+    .icc
+    .expect("Adobe RGB profile in AVIF fixture");
     let alphas = [255u8, 230, 180, 128, 90, 64, 20, 0];
     let (w, h) = (64usize, alphas.len());
     let mut px = Vec::with_capacity(w * h);

@@ -4,15 +4,19 @@
 //! overlays and output transforms are drawn by engine-service in its final
 //! display pass, never by GPUI.
 use crate::session::Controller;
+#[cfg(target_os = "macos")]
 use foreign_types::ForeignType;
 use gpui::{App, Context, WeakEntity};
+#[cfg(target_os = "macos")]
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
     runtime::AnyObject, sel,
 };
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSBackingStoreType, NSMenu, NSMenuDelegate, NSMenuItem, NSView, NSWindow, NSWindowStyleMask,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use pm_engine_service::{Channels, MediaMode, OverlayGeometry, OverlayLine, color::Mastering};
 use std::{cell::RefCell, rc::Rc};
@@ -282,6 +286,9 @@ impl Action {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod menu {
+    use super::*;
 struct MenuIvars {
     actions: async_channel::Sender<Action>,
 }
@@ -354,152 +361,13 @@ pub fn install(entity: &gpui::Entity<Controller>, cx: &mut App) {
                 init
             ]
         };
-        let mut items = vec![];
-        let mut skim_delegate = None;
-        if let Some(view) = view_menu(mtm) {
-            view.addItem(&NSMenuItem::separatorItem(mtm));
-            let output =
-                NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Viewer Output"));
-            for mode in OutputMode::ALL {
-                let item = menu_item(mtm, mode.label(), Action::Output(mode), &target, "");
-                output.addItem(&item);
-                items.push((Action::Output(mode), item));
-            }
-            let parent = menu_item(
-                mtm,
-                "Viewer Output",
-                Action::Output(OutputMode::Sdr),
-                &target,
-                "",
-            );
-            unsafe { parent.setAction(None) };
-            parent.setSubmenu(Some(&output));
-            view.addItem(&parent);
-            let media =
-                NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Viewer Media"));
-            for (mode, label) in MEDIA_MODES {
-                let item = menu_item(mtm, label, Action::Media(mode), &target, "");
-                media.addItem(&item);
-                items.push((Action::Media(mode), item));
-            }
-            let parent = menu_item(
-                mtm,
-                "Viewer Media",
-                Action::Media(MediaMode::Automatic),
-                &target,
-                "",
-            );
-            unsafe { parent.setAction(None) };
-            parent.setSubmenu(Some(&media));
-            view.addItem(&parent);
-            let channels =
-                NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Channels"));
-            for (mode, label, _) in CHANNELS {
-                let item = menu_item(mtm, label, Action::Channels(mode), &target, "");
-                channels.addItem(&item);
-                items.push((Action::Channels(mode), item));
-            }
-            let parent = menu_item(
-                mtm,
-                "Channels",
-                Action::Channels(Channels::Rgb),
-                &target,
-                "",
-            );
-            unsafe { parent.setAction(None) };
-            parent.setSubmenu(Some(&channels));
-            view.addItem(&parent);
-            for (label, action) in [
-                ("Toggle Proxies", Action::ToggleProxies),
-                ("Show Rulers", Action::Rulers),
-                ("Show Grid", Action::Grid),
-                ("Clear Guides", Action::ClearGuides),
-                GUIDE_TOGGLES[0],
-                GUIDE_TOGGLES[1],
-                ("Show Safe Areas", Action::SafeAreas),
-                ("Show Guides", Action::Guides),
-                ("Popout Viewer", Action::Popout),
-            ] {
-                let item = menu_item(mtm, label, action, &target, "");
-                view.addItem(&item);
-                items.push((action, item));
-            }
-            view.addItem(&NSMenuItem::separatorItem(mtm));
-            for (label, action) in [
-                ("Render Selection", Action::RenderSelection),
-                ("Keep Rendered", Action::KeepRendered),
-                ("Delete Rendered Frames", Action::DeleteRendered),
-            ] {
-                view.addItem(&menu_item(mtm, label, action, &target, ""));
-            }
-            view.addItem(&NSMenuItem::separatorItem(mtm));
-            let skim = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Skimming"));
-            let display_only: Retained<DisplayOnly> =
-                unsafe { msg_send![DisplayOnly::alloc(mtm), init] };
-            skim.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(
-                &*display_only,
-            )));
-            for (label, action, shift) in [
-                ("Skimming", Action::Skimming, false),
-                ("Audio Skimming", Action::AudioSkimming, true),
-            ] {
-                let item = menu_item(mtm, label, action, &target, "s");
-                let mut mask = objc2_app_kit::NSEventModifierFlags::Option;
-                if shift {
-                    mask |= objc2_app_kit::NSEventModifierFlags::Shift;
-                }
-                item.setKeyEquivalentModifierMask(mask);
-                skim.addItem(&item);
-                items.push((action, item));
-            }
-            let parent = menu_item(mtm, "Skimming", Action::Skimming, &target, "");
-            unsafe { parent.setAction(None) };
-            parent.setSubmenu(Some(&skim));
-            view.addItem(&parent);
-            skim_delegate = Some(display_only);
-            view.addItem(&NSMenuItem::separatorItem(mtm));
-            view.addItem(&menu_item(mtm, "Apply LUT…", Action::ApplyLut, &target, ""));
-            view.addItem(&menu_item(
-                mtm,
-                "Interpret Footage…",
-                Action::InterpretFootage,
-                &target,
-                "",
-            ));
-            let interpret = NSMenu::initWithTitle(
-                NSMenu::alloc(mtm),
-                &NSString::from_str("Interpret Selection As"),
-            );
-            interpret.addItem(&menu_item(
-                mtm,
-                "As the File Says",
-                Action::Interpret(None),
-                &target,
-                "",
-            ));
-            for (index, log) in crate::colour::CAMERA_LOGS.iter().enumerate() {
-                let action = Action::Interpret(Some(index));
-                interpret.addItem(&menu_item(mtm, log.label, action, &target, ""));
-            }
-            interpret.addItem(&NSMenuItem::separatorItem(mtm));
-            interpret.addItem(&menu_item(
-                mtm,
-                "Crop to Clean Aperture",
-                Action::CleanAperture,
-                &target,
-                "",
-            ));
-            let parent = menu_item(
-                mtm,
-                "Interpret Selection As",
-                Action::Interpret(None),
-                &target,
-                "",
-            );
-            unsafe { parent.setAction(None) };
-            parent.setSubmenu(Some(&interpret));
-            view.addItem(&parent);
-        }
+        let (items, skim_delegate) = match view_menu(mtm) {
+            Some(view) => add_section(mtm, &view, &target),
+            None => (vec![], None),
+        };
+        // The shell builds the menu bar again when a mod renames its words
+        // or the keymap changes: the section goes back into the new View menu.
+        pm_shell::on_menus_installed(Box::new(reinstall_section));
         MENU.with(|m| {
             *m.borrow_mut() = Some(Menu {
                 _target: target,
@@ -524,13 +392,198 @@ pub fn install(entity: &gpui::Entity<Controller>, cx: &mut App) {
             m.controllers.push(weak);
         }
     });
+    // The checkmarks say the choice from the start: it may have loaded
+    // before this menu existed, and they were only set when it changed.
+    let skimming = entity.read(cx).skimming;
+    update_skim_checks(skimming.on, skimming.audio);
 }
+/// The Viewer section of View: output, media, channels, guides, rendering,
+/// Skimming and interpretation. Returns the items whose checks follow state.
+fn add_section(
+    mtm: MainThreadMarker,
+    view: &NSMenu,
+    target: &MenuTarget,
+) -> (Vec<(Action, Retained<NSMenuItem>)>, Option<Retained<DisplayOnly>>) {
+    let mut items = vec![];
+    let mut skim_delegate = None;
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    let output =
+        NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Viewer Output"));
+    for mode in OutputMode::ALL {
+        let item = menu_item(mtm, mode.label(), Action::Output(mode), &target, "");
+        output.addItem(&item);
+        items.push((Action::Output(mode), item));
+    }
+    let parent = menu_item(
+        mtm,
+        "Viewer Output",
+        Action::Output(OutputMode::Sdr),
+        &target,
+        "",
+    );
+    unsafe { parent.setAction(None) };
+    parent.setSubmenu(Some(&output));
+    view.addItem(&parent);
+    let media =
+        NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Viewer Media"));
+    for (mode, label) in MEDIA_MODES {
+        let item = menu_item(mtm, label, Action::Media(mode), &target, "");
+        media.addItem(&item);
+        items.push((Action::Media(mode), item));
+    }
+    let parent = menu_item(
+        mtm,
+        "Viewer Media",
+        Action::Media(MediaMode::Automatic),
+        &target,
+        "",
+    );
+    unsafe { parent.setAction(None) };
+    parent.setSubmenu(Some(&media));
+    view.addItem(&parent);
+    let channels =
+        NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Channels"));
+    for (mode, label, _) in CHANNELS {
+        let item = menu_item(mtm, label, Action::Channels(mode), &target, "");
+        channels.addItem(&item);
+        items.push((Action::Channels(mode), item));
+    }
+    let parent = menu_item(
+        mtm,
+        "Channels",
+        Action::Channels(Channels::Rgb),
+        &target,
+        "",
+    );
+    unsafe { parent.setAction(None) };
+    parent.setSubmenu(Some(&channels));
+    view.addItem(&parent);
+    for (label, action) in [
+        ("Toggle Proxies", Action::ToggleProxies),
+        ("Show Rulers", Action::Rulers),
+        ("Show Grid", Action::Grid),
+        ("Clear Guides", Action::ClearGuides),
+        GUIDE_TOGGLES[0],
+        GUIDE_TOGGLES[1],
+        ("Show Safe Areas", Action::SafeAreas),
+        ("Show Guides", Action::Guides),
+        ("Popout Viewer", Action::Popout),
+    ] {
+        let item = menu_item(mtm, label, action, &target, "");
+        view.addItem(&item);
+        items.push((action, item));
+    }
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    for (label, action) in [
+        ("Render Selection", Action::RenderSelection),
+        ("Keep Rendered", Action::KeepRendered),
+        ("Delete Rendered Frames", Action::DeleteRendered),
+    ] {
+        view.addItem(&menu_item(mtm, label, action, &target, ""));
+    }
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    let skim = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Skimming"));
+    let display_only: Retained<DisplayOnly> =
+        unsafe { msg_send![DisplayOnly::alloc(mtm), init] };
+    skim.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(
+        &*display_only,
+    )));
+    for (label, action, shift) in [
+        ("Skimming", Action::Skimming, false),
+        ("Audio Skimming", Action::AudioSkimming, true),
+    ] {
+        let item = menu_item(mtm, label, action, &target, "s");
+        let mut mask = objc2_app_kit::NSEventModifierFlags::Option;
+        if shift {
+            mask |= objc2_app_kit::NSEventModifierFlags::Shift;
+        }
+        item.setKeyEquivalentModifierMask(mask);
+        skim.addItem(&item);
+        items.push((action, item));
+    }
+    let parent = menu_item(mtm, "Skimming", Action::Skimming, &target, "");
+    unsafe { parent.setAction(None) };
+    parent.setSubmenu(Some(&skim));
+    view.addItem(&parent);
+    skim_delegate = Some(display_only);
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    view.addItem(&menu_item(mtm, "Apply LUT…", Action::ApplyLut, &target, ""));
+    view.addItem(&menu_item(
+        mtm,
+        "Interpret Footage…",
+        Action::InterpretFootage,
+        &target,
+        "",
+    ));
+    let interpret = NSMenu::initWithTitle(
+        NSMenu::alloc(mtm),
+        &NSString::from_str("Interpret Selection As"),
+    );
+    interpret.addItem(&menu_item(
+        mtm,
+        "As the File Says",
+        Action::Interpret(None),
+        &target,
+        "",
+    ));
+    for (index, log) in crate::colour::CAMERA_LOGS.iter().enumerate() {
+        let action = Action::Interpret(Some(index));
+        interpret.addItem(&menu_item(mtm, log.label, action, &target, ""));
+    }
+    interpret.addItem(&NSMenuItem::separatorItem(mtm));
+    interpret.addItem(&menu_item(
+        mtm,
+        "Crop to Clean Aperture",
+        Action::CleanAperture,
+        &target,
+        "",
+    ));
+    let parent = menu_item(
+        mtm,
+        "Interpret Selection As",
+        Action::Interpret(None),
+        &target,
+        "",
+    );
+    unsafe { parent.setAction(None) };
+    parent.setSubmenu(Some(&interpret));
+    view.addItem(&parent);
+    (items, skim_delegate)
+}
+
+/// After the shell rebuilt the menu bar: the section again, its checks as
+/// they were.
+fn reinstall_section() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(view) = view_menu(mtm) else { return };
+    MENU.with(|m| {
+        if let Some(m) = &mut *m.borrow_mut() {
+            let (items, delegate) = add_section(mtm, &view, &m._target);
+            m.items = items;
+            m._skim_delegate = delegate;
+        }
+    });
+    let (on, audio) = LAST_SKIM.with(|s| s.get());
+    update_skim_checks(on, audio);
+    if let Some((output, media, channels, rulers_grid, safe, guides, popout)) =
+        LAST_CHECKS.with(|c| c.get())
+    {
+        update_checks(output, media, channels, rulers_grid, safe, guides, popout);
+    }
+}
+thread_local! { static LAST_SKIM: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((true, true)) }; }
+type Checks = (OutputMode, MediaMode, Channels, [bool; 2], bool, bool, bool);
+thread_local! { static LAST_CHECKS: std::cell::Cell<Option<Checks>> = const { std::cell::Cell::new(None) }; }
+
 fn view_menu(_: MainThreadMarker) -> Option<Retained<NSMenu>> {
     let app = objc2_app_kit::NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
     app.mainMenu()?
         .itemArray()
         .iter()
-        .find(|i| i.title().to_string() == "View")?
+        .find(|i| {
+            let title = i.title().to_string();
+            title == "View" || title == pm_shell::strings::apply("View")
+        })?
         .submenu()
 }
 fn menu_item(
@@ -565,7 +618,7 @@ fn focused(cx: &mut App) -> Option<gpui::Entity<Controller>> {
         .find(|c| {
             let v = c.read(cx);
             v.host.borrow().window.isKeyWindow()
-                || v.popout.as_ref().is_some_and(|p| p.window.isKeyWindow())
+                || v.popout.as_ref().is_some_and(|p| p.is_key())
         })
         .or(live.first())
         .cloned()
@@ -580,6 +633,9 @@ pub fn update_checks(
     guides: bool,
     popout: bool,
 ) {
+    LAST_CHECKS.with(|c| {
+        c.set(Some((output, media, channels, [rulers, grid], safe, guides, popout)))
+    });
     MENU.with(|m| {
         if let Some(m) = &*m.borrow() {
             for (action, item) in &m.items {
@@ -616,6 +672,7 @@ pub fn update_checks(
 
 /// Checkmarks of View ▸ Skimming.
 pub fn update_skim_checks(skimming: bool, audio: bool) {
+    LAST_SKIM.with(|s| s.set((skimming, audio)));
     MENU.with(|m| {
         if let Some(m) = &*m.borrow() {
             for (action, item) in &m.items {
@@ -629,6 +686,8 @@ pub fn update_skim_checks(skimming: bool, audio: bool) {
     });
 }
 
+}
+#[cfg(target_os = "macos")]
 struct ViewIvars {
     layer: metal::MetalLayer,
     closed: async_channel::Sender<()>,
@@ -636,6 +695,105 @@ struct ViewIvars {
     /// (top-left origin) and scroll deltas.
     input: std::cell::RefCell<Option<async_channel::Sender<PaneInput>>>,
 }
+#[cfg(windows)]
+mod menu {
+    use super::*;
+    /// The View ▸ Viewer section the Mac's `install` injects into the
+    /// NSMenu, registered once for the Windows menubar (`set_viewer_menu`;
+    /// the menubar rebuilds it each open, with MenuState checkmarks).
+    /// Rows carry command strings — the menubar's own dispatch sends them,
+    /// so no target pump is needed.
+    pub fn install(_entity: &gpui::Entity<Controller>, _cx: &mut App) {
+        use pm_shell::MenuEntry as E;
+        let item = |label: &str, command: &str| {
+            let mut e = E::item(label, command);
+            e.shortcut = pm_shell::menu::chord_for(command);
+            e
+        };
+        let entries = vec![
+            E::separator(),
+            E::submenu(
+                "Viewer Output",
+                OutputMode::ALL
+                    .iter()
+                    .map(|m| item(m.label(), &format!("viewer.output:{}", m.name())))
+                    .collect(),
+            ),
+            E::submenu(
+                "Viewer Media",
+                MEDIA_MODES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, label))| item(label, &format!("viewer.media:{i}")))
+                    .collect(),
+            ),
+            E::submenu(
+                "Channels",
+                CHANNELS
+                    .iter()
+                    .map(|(_, label, command)| item(label, command))
+                    .collect(),
+            ),
+            item("Toggle Proxies", "viewer.toggleProxies"),
+            item("Show Rulers", "viewer.rulers"),
+            item("Show Grid", "viewer.grid"),
+            item("Clear Guides", "viewer.clearGuides"),
+            item(GUIDE_TOGGLES[0].0, "viewer.lockGuides"),
+            item(GUIDE_TOGGLES[1].0, "viewer.snapping"),
+            item("Show Safe Areas", "viewer.safeAreas"),
+            item("Show Guides", "viewer.guides"),
+            item("Popout Viewer", "viewer.popout"),
+            E::separator(),
+            item("Render Selection", "viewer.renderSelection"),
+            item("Keep Rendered", "viewer.keepRendered"),
+            item("Delete Rendered Frames", "viewer.deleteRendered"),
+            E::separator(),
+            E::submenu(
+                "Skimming",
+                vec![
+                    item("Skimming", "toggleSkimming"),
+                    item("Audio Skimming", "toggleAudioSkimming"),
+                ],
+            ),
+            E::separator(),
+            item("Apply LUT…", "viewer.applyLut"),
+            item("Interpret Footage…", "viewer.interpretFootage"),
+            E::submenu(
+                "Interpret Selection As",
+                std::iter::once(item("As the File Says", "viewer.interpretFile"))
+                    .chain(
+                        crate::colour::CAMERA_LOGS
+                            .iter()
+                            .enumerate()
+                            .map(|(i, log)| item(log.label, &format!("viewer.interpret:{i}"))),
+                    )
+                    .chain(std::iter::once(E::separator()))
+                    .chain(std::iter::once(item(
+                        "Crop to Clean Aperture",
+                        "viewer.cleanAperture",
+                    )))
+                    .collect(),
+            ),
+        ];
+        pm_shell::set_viewer_menu(entries);
+    }
+    /// Checkmarks under View, mirrored from the viewer's state.
+    pub fn update_checks(
+        _output: OutputMode,
+        _media: MediaMode,
+        _channels: Channels,
+        _overlay: [bool; 2],
+        _safe: bool,
+        _guides: bool,
+        _popout: bool,
+    ) {
+    }
+    /// The Skimming menu items' checkmarks.
+    pub fn update_skim_checks(_skimming: bool, _audio: bool) {}
+}
+#[cfg(any(target_os = "macos", windows))]
+pub use menu::*;
+
 /// Pointer input on an embedded pane (Studio 3D views).
 #[derive(Clone, Copy, Debug)]
 pub enum PaneInput {
@@ -644,6 +802,9 @@ pub enum PaneInput {
     Up([f64; 2]),
     Scroll(f64),
 }
+#[cfg(target_os = "macos")]
+mod popout {
+    use super::*;
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
@@ -1066,6 +1227,854 @@ pub fn screens() -> Vec<serde_json::Value> {
         .collect()
 }
 
+}
+#[cfg(windows)]
+mod popout {
+    use super::*;
+
+    /// An embedded pane's state shared between the controller and its view.
+    struct Embed {
+        owner: crate::platform::Native,
+        /// The pane window.
+        hwnd: std::cell::Cell<windows::Win32::Foundation::HWND>,
+        input: RefCell<Option<async_channel::Sender<PaneInput>>>,
+        /// The picture rect inside the pane window, logical px.
+        picture: std::cell::Cell<[f64; 4]>,
+        /// The tile in editor content coords, logical px (the menu anchor).
+        tile: std::cell::Cell<[f64; 4]>,
+        /// The last physical screen rect the pane was placed at.
+        placed: std::cell::Cell<Option<[i32; 4]>>,
+        shown: std::cell::Cell<bool>,
+        menu: RefCell<Option<PaneMenu>>,
+        /// The view needs a re-render (the pump notifies).
+        dirty: std::cell::Cell<bool>,
+    }
+    /// A pane's pull-down: the title shown in its corner, the rows
+    /// (`v4_native::menu_at` options) and what a picked row index does.
+    pub struct PaneMenu {
+        pub title: String,
+        pub options: Vec<serde_json::Value>,
+        pub pick: Rc<dyn Fn(usize)>,
+    }
+
+    /// A second viewer on the same engine device, following the editor's
+    /// publications and transport. Its window is an owned GPUI window (it
+    /// rides above the editor and dies with it, as the Mac's child-ish
+    /// titled popout); its frames are the viewer's presented pictures,
+    /// polled on a display-phase timer — the Windows analog of the Mac's
+    /// layer + display link + output binding. An embedded pane is the same
+    /// viewer in a borderless `PopUp` window owned by the editor and kept
+    /// exactly over its viewer tile: NOT a WS_CHILD window, because GPUI's
+    /// DirectComposition target is created topmost
+    /// (`CreateTargetForHwnd(hwnd, true)`), so the editor's composition
+    /// paints over any child HWND.
+    pub struct Popout {
+        /// The popout's window.
+        pub window: crate::platform::Native,
+        /// The presentation identity its frames route under.
+        pub layer: pm_engine_service::Layer,
+        pub viewer: Rc<RefCell<Option<pm_engine_service::Viewer>>>,
+        /// The output the engine renders for (`view.resize` keeps it true).
+        pub output: Rc<std::cell::Cell<Option<pm_engine_service::Output>>>,
+        /// Last transport state mirrored from the editor: (playing, ticks).
+        pub mirrored: Option<(bool, i64)>,
+        /// Some for a Studio 3D pane embedded over the editor's viewer tile.
+        embed: Option<Rc<Embed>>,
+    }
+
+    /// The latest frame a `PopoutView` has been handed: the shared GPU
+    /// surface when the engine presents GPU frames, the CPU picture
+    /// otherwise — the editor viewer's two paths (`presented_gpu` /
+    /// `presented_frame` in `playback.rs`).
+    #[derive(Default)]
+    struct PopoutFrame {
+        gpu: Option<gpui::WindowsSharedFrame>,
+        cpu: Option<std::sync::Arc<gpui::RenderImage>>,
+        /// The last status's `presented` count: a new number means a new
+        /// frame is in hand (status copies are cheap enough at vsync).
+        seen: u64,
+        /// Frame pixels, for contain-fitting.
+        pixels: (f32, f32),
+    }
+
+    /// The popout window's root: contain-fits the latest frame on the
+    /// viewer's ground; the window's own close reaches `closed` so the
+    /// editor retires the popout's viewer (the Mac's `windowWillClose:`).
+    struct PopoutView {
+        frame: Rc<RefCell<PopoutFrame>>,
+        viewer: Rc<RefCell<Option<pm_engine_service::Viewer>>>,
+        output: Rc<std::cell::Cell<Option<pm_engine_service::Output>>>,
+        closed: async_channel::Sender<()>,
+        ground: gpui::Rgba,
+        /// Some for an embedded pane: its picture rect, input and pull-down.
+        embed: Option<Rc<Embed>>,
+    }
+    impl PopoutView {
+        /// Pulls the viewer's newest presented frame into `frame` and asks
+        /// for a repaint when it changed. Runs on a timer, so it is the
+        /// display tick the Windows viewer doesn't get from a link.
+        fn pump(&mut self, cx: &mut gpui::Context<Self>) {
+            if self.embed.as_ref().is_some_and(|e| e.dirty.replace(false)) {
+                cx.notify();
+            }
+            let Some(viewer) = self.viewer.borrow().clone() else {
+                return;
+            };
+            let status = viewer.status();
+            let Some(report) = status.frame.as_ref() else {
+                return;
+            };
+            if status.presented == self.frame.borrow().seen {
+                return;
+            }
+            let mut frame = self.frame.borrow_mut();
+            frame.seen = status.presented;
+            if let Some(shared) = report.presented_gpu.clone() {
+                frame.pixels = (shared.width as f32, shared.height as f32);
+                frame.gpu = Some(gpui::WindowsSharedFrame {
+                    texture: shared.texture,
+                    fence: shared.fence,
+                    value: shared.value,
+                    generation: shared.generation,
+                    size: gpui::size(
+                        gpui::DevicePixels(shared.width as i32),
+                        gpui::DevicePixels(shared.height as i32),
+                    ),
+                });
+            } else if let Some(cpu) = report.presented.clone() {
+                let mut bgra = cpu.rgba.clone();
+                for p in bgra.chunks_exact_mut(4) {
+                    p.swap(0, 2);
+                }
+                if let Some(raw) = image::RgbaImage::from_raw(cpu.width, cpu.height, bgra) {
+                    frame.pixels = (cpu.width as f32, cpu.height as f32);
+                    frame.cpu = Some(std::sync::Arc::new(gpui::RenderImage::new(vec![
+                        image::Frame::new(raw),
+                    ])));
+                    frame.gpu = None;
+                }
+            }
+            drop(frame);
+            cx.notify();
+        }
+    }
+    impl gpui::Render for PopoutView {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{IntoElement as _, InteractiveElement as _, ParentElement as _, Styled as _};
+            let frame = self.frame.borrow().clone_view();
+            let canvas = gpui::canvas(
+                move |_, _, _| frame,
+                move |bounds, frame, window, _| {
+                    let Some(frame) = frame else {
+                        return;
+                    };
+                    let (iw, ih) = frame.pixels;
+                    if iw <= 0. || ih <= 0. {
+                        return;
+                    }
+                    let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                    let fit = (bw / iw).min(bh / ih);
+                    let (w, h) = (iw * fit, ih * fit);
+                    let image_bounds = gpui::Bounds::new(
+                        gpui::point(
+                            bounds.origin.x + gpui::px((bw - w) / 2.),
+                            bounds.origin.y + gpui::px((bh - h) / 2.),
+                        ),
+                        gpui::size(gpui::px(w), gpui::px(h)),
+                    );
+                    if let Some(gpu) = frame.gpu {
+                        window.paint_surface(
+                            image_bounds,
+                            gpui::SurfaceSource::WindowsShared(gpu),
+                        );
+                    } else if let Some(cpu) = frame.cpu {
+                        let _ = window.paint_image(
+                            bounds,
+                            image_bounds,
+                            gpui::Corners::all(gpui::px(0.)),
+                            0.,
+                            cpu,
+                            0,
+                            false,
+                        );
+                    }
+                },
+            )
+            .size_full();
+            let Some(embed) = self.embed.clone() else {
+                return gpui::div()
+                    .size_full()
+                    .bg(self.ground)
+                    .child(canvas)
+                    .into_any_element();
+            };
+            // An embedded pane covers its whole tile and paints the
+            // viewer's ground; the picture is contain-fitted inside the
+            // picture rect (the Mac's backdrop view and fitted NSView).
+            let picture = embed.picture.get();
+            let mut root = gpui::div()
+                .relative()
+                .size_full()
+                .bg(self.ground)
+                .child(
+                    gpui::div()
+                        .absolute()
+                        .left(gpui::px(picture[0] as f32))
+                        .top(gpui::px(picture[1] as f32))
+                        .w(gpui::px(picture[2].max(1.) as f32))
+                        .h(gpui::px(picture[3].max(1.) as f32))
+                        .child(canvas),
+                )
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, e: &gpui::MouseDownEvent, _, _| {
+                        this.send_input(PaneInput::Down(this.uv(e.position)));
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, _| {
+                    if e.pressed_button == Some(gpui::MouseButton::Left) {
+                        this.send_input(PaneInput::Drag(this.uv(e.position)));
+                    }
+                }))
+                .on_mouse_up(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, e: &gpui::MouseUpEvent, _, _| {
+                        this.send_input(PaneInput::Up(this.uv(e.position)));
+                    }),
+                )
+                .on_scroll_wheel(cx.listener(|this, e: &gpui::ScrollWheelEvent, _, _| {
+                    // A mouse wheel reports lines; a trackpad reports points.
+                    let dy = match e.delta {
+                        gpui::ScrollDelta::Lines(l) => l.y * 10.,
+                        gpui::ScrollDelta::Pixels(p) => f32::from(p.y),
+                    };
+                    this.send_input(PaneInput::Scroll(dy as f64));
+                }));
+            if let Some(menu) = embed.menu.borrow().as_ref() {
+                // The pull-down opens in the EDITOR window: `menu_at` needs
+                // a window with an installed pm_shell host, and a menu is a
+                // topmost PopUp itself, so it shows above this pane.
+                let title = menu.title.clone();
+                let options = menu.options.clone();
+                let pick = menu.pick.clone();
+                let owner = embed.owner;
+                let tile = embed.tile.get();
+                let at = [tile[0] + picture[0] + 6., tile[1] + picture[1] + 6.];
+                root = root.child(
+                    gpui::div()
+                        .absolute()
+                        .left(gpui::px((picture[0] + 6.) as f32))
+                        .top(gpui::px((picture[1] + 6.) as f32))
+                        .px(gpui::px(6.))
+                        .py(gpui::px(2.))
+                        .rounded(gpui::px(4.))
+                        .bg(gpui::rgba(0x00000099))
+                        .text_color(gpui::rgb(0xffffff))
+                        .text_size(gpui::px(11.))
+                        .child(title)
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |_this, _e, _window, cx| {
+                                cx.stop_propagation();
+                                let options = options.clone();
+                                let pick = pick.clone();
+                                cx.defer(move |cx| {
+                                    let handle = cx.windows().into_iter().find(|handle| {
+                                        handle
+                                            .update(cx, |_, window, _| {
+                                                matches!(
+                                                    raw_window_handle::HasWindowHandle::window_handle(window).map(|h| h.as_raw()),
+                                                    Ok(raw_window_handle::RawWindowHandle::Win32(h))
+                                                        if h.hwnd.get() as *mut std::ffi::c_void == owner.0.0
+                                                )
+                                            })
+                                            .unwrap_or(false)
+                                    });
+                                    let Some(handle) = handle else {
+                                        return;
+                                    };
+                                    let bounds = gpui::Bounds::new(
+                                        gpui::point(
+                                            gpui::px(at[0] as f32),
+                                            gpui::px(at[1] as f32),
+                                        ),
+                                        gpui::size(gpui::px(1.), gpui::px(20.)),
+                                    );
+                                    let _ = handle.update(cx, move |_, window, cx| {
+                                        crate::v4_native::menu_at(
+                                            window,
+                                            &options,
+                                            crate::v4_native::Place::Below(bounds),
+                                            cx,
+                                            move |i, _| {
+                                                if let Some(i) = i {
+                                                    pick(i);
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            }),
+                        ),
+                );
+            }
+            root.into_any_element()
+        }
+    }
+    impl PopoutView {
+        /// A pointer position as the pane's normalized coordinates
+        /// (top-left origin) inside its picture.
+        fn uv(&self, position: gpui::Point<gpui::Pixels>) -> [f64; 2] {
+            let picture = self.embed.as_ref().map_or([0., 0., 1., 1.], |e| e.picture.get());
+            [
+                ((f32::from(position.x) as f64 - picture[0]) / picture[2].max(1.)).clamp(0., 1.),
+                ((f32::from(position.y) as f64 - picture[1]) / picture[3].max(1.)).clamp(0., 1.),
+            ]
+        }
+        /// One pane input event to the controller's channel (dropped when
+        /// nobody listens, as the Mac's `input` ivar).
+        fn send_input(&self, input: PaneInput) {
+            let Some(embed) = &self.embed else {
+                return;
+            };
+            if let Some(tx) = &*embed.input.borrow() {
+                let _ = tx.try_send(input);
+            }
+        }
+    }
+    /// The owned frame struct behind `Rc<RefCell<_>>`: cloned views are
+    /// snapshots for the canvas closure.
+    impl PopoutFrame {
+        fn clone_view(&self) -> Option<Self> {
+            (self.gpu.is_some() || self.cpu.is_some()).then(|| Self {
+                gpu: self.gpu.clone(),
+                cpu: self.cpu.clone(),
+                seen: self.seen,
+                pixels: self.pixels,
+            })
+        }
+    }
+
+    impl Popout {
+        /// A titled, resizable window owned by the editor (the Mac's
+        /// Titled|Closable|Resizable|Miniaturizable at 640Ã—360), its
+        /// content the frame the popout's viewer presents.
+        pub fn open<D>(
+            _device: &D,
+            title: &str,
+            owner: crate::platform::Native,
+            cx: &mut gpui::App,
+        ) -> anyhow::Result<(Self, async_channel::Receiver<()>)> {
+            use gpui::*;
+            let layer = pm_engine_service::Layer::new();
+            let viewer: Rc<RefCell<Option<pm_engine_service::Viewer>>> = Default::default();
+            let output: Rc<std::cell::Cell<Option<pm_engine_service::Output>>> = Default::default();
+            let frame: Rc<RefCell<PopoutFrame>> = Default::default();
+            let (closed, rx) = async_channel::bounded(1);
+            let ground = gpui::rgb(
+                pm_design::Tokens::new(Default::default(), Default::default())
+                    .colors
+                    .viewer,
+            );
+            let hwnd_out: Rc<std::cell::Cell<crate::platform::Native>> = Rc::new(
+                std::cell::Cell::new(pm_shell::NativeWindow(
+                    windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+                )),
+            );
+            let title = title.to_owned();
+            let (v2, o2, f2) = (viewer.clone(), output.clone(), frame.clone());
+            let hwnd_out2 = hwnd_out.clone();
+            let handle = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(160.), px(160.)),
+                        size(px(640.), px(360.)),
+                    ))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(title.clone().into()),
+                        appears_transparent: false,
+                        traffic_light_position: None,
+                    }),
+                    is_resizable: true,
+                    is_movable: true,
+                    is_minimizable: true,
+                    // A resizable window of its own; ownership is set on
+                    // the HWND after open (GWL_HWNDPARENT), so it rides
+                    // above the editor and dies with it, as the Mac's
+                    // child window.
+                    kind: WindowKind::Normal,
+                    show: true,
+                    focus: true,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    if let Ok(raw_window_handle::RawWindowHandle::Win32(h)) =
+                        raw_window_handle::HasWindowHandle::window_handle(window)
+                            .map(|h| h.as_raw())
+                    {
+                        hwnd_out2.set(pm_shell::NativeWindow(
+                            windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _),
+                        ));
+                        // `options.parent` doesn't reach the HWND for this
+                        // kind; own it directly so it rides above the editor
+                        // and dies with it, as the Mac's child window.
+                        unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                                windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _),
+                                windows::Win32::UI::WindowsAndMessaging::GWL_HWNDPARENT,
+                                owner.0.0 as isize,
+                            );
+                        }
+                    }
+                    window.set_window_title(&title);
+                    let (v3, o3, f3) = (v2.clone(), o2.clone(), f2.clone());
+                    cx.new(|cx| {
+                        // The close button answers `closed` once, then the
+                        // window goes (as `windowWillClose:` on the Mac).
+                        let closed2 = closed.clone();
+                        window.on_window_should_close(cx, move |_, _| {
+                            let _ = closed2.try_send(());
+                            true
+                        });
+                        // Resizes re-render at the new content size.
+                        let o4 = o3.clone();
+                        let v4 = v3.clone();
+                        cx.observe_window_bounds(
+                            window,
+                            move |_view: &mut PopoutView, window, _| {
+                                let scale = window.scale_factor();
+                                let b = window.bounds().size;
+                                let output = pm_engine_service::Output {
+                                    width: (f32::from(b.width) * scale).round().max(1.)
+                                        as u32,
+                                    height: (f32::from(b.height) * scale).round().max(1.)
+                                        as u32,
+                                    display: 0,
+                                    headroom: 1.,
+                                    crop: None,
+                                };
+                                o4.set(Some(output));
+                                if let Some(v) = &*v4.borrow() {
+                                    let _ = v.configure(output);
+                                }
+                                window.refresh();
+                            },
+                        )
+                        .detach();
+                        // The frame pump: vsync-paced polling of the
+                        // viewer's presented status.
+                        cx.spawn(async move |this, cx| {
+                            loop {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(16))
+                                    .await;
+                                if this.update(cx, |v, cx| v.pump(cx)).is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                        PopoutView {
+                            frame: f3,
+                            viewer: v3,
+                            output: o3,
+                            closed,
+                            ground,
+                            embed: None,
+                        }
+                    })
+                },
+            );
+            let _handle = handle?;
+            let popout = Self {
+                window: hwnd_out.get(),
+                layer,
+                viewer,
+                output,
+                mirrored: None,
+                embed: None,
+            };
+            Ok((popout, rx))
+        }
+        /// A Studio 3D pane over the editor's viewer tile: a borderless
+        /// `PopUp` window owned by the editor (never a child window — see
+        /// `Popout`), kept exactly over the tile in screen coordinates by
+        /// `place`. `WS_EX_NOACTIVATE` keeps its clicks from taking
+        /// activation or the keyboard from the editor.
+        pub fn embed<D>(
+            _device: &D,
+            owner: crate::platform::Native,
+            cx: &mut gpui::App,
+        ) -> anyhow::Result<Self> {
+            use gpui::*;
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GWL_EXSTYLE, GWL_HWNDPARENT, GetWindowLongPtrW, HWND_NOTOPMOST, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE,
+            };
+            let layer = pm_engine_service::Layer::new();
+            let viewer: Rc<RefCell<Option<pm_engine_service::Viewer>>> = Default::default();
+            let output: Rc<std::cell::Cell<Option<pm_engine_service::Output>>> = Default::default();
+            let frame: Rc<RefCell<PopoutFrame>> = Default::default();
+            // Panes never close on their own; the channel is only the
+            // shape `open` shares.
+            let (closed, _) = async_channel::bounded(1);
+            let ground = gpui::rgb(
+                pm_design::Tokens::new(Default::default(), Default::default())
+                    .colors
+                    .viewer,
+            );
+            let embed = Rc::new(Embed {
+                owner,
+                hwnd: std::cell::Cell::new(HWND(std::ptr::null_mut())),
+                input: Default::default(),
+                picture: std::cell::Cell::new([0., 0., 1., 1.]),
+                tile: std::cell::Cell::new([0.; 4]),
+                placed: std::cell::Cell::new(None),
+                shown: std::cell::Cell::new(false),
+                menu: Default::default(),
+                dirty: std::cell::Cell::new(true),
+            });
+            let hwnd_out: Rc<std::cell::Cell<crate::platform::Native>> = Rc::new(
+                std::cell::Cell::new(pm_shell::NativeWindow(HWND(std::ptr::null_mut()))),
+            );
+            let (v2, o2, f2) = (viewer.clone(), output.clone(), frame.clone());
+            let hwnd_out2 = hwnd_out.clone();
+            let embed2 = embed.clone();
+            let handle = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(16.), px(9.)),
+                    ))),
+                    titlebar: None,
+                    is_resizable: false,
+                    is_movable: false,
+                    is_minimizable: false,
+                    kind: WindowKind::PopUp,
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    if let Ok(raw_window_handle::RawWindowHandle::Win32(h)) =
+                        raw_window_handle::HasWindowHandle::window_handle(window)
+                            .map(|h| h.as_raw())
+                    {
+                        let hwnd = HWND(h.hwnd.get() as *mut _);
+                        hwnd_out2.set(pm_shell::NativeWindow(hwnd));
+                        embed2.hwnd.set(hwnd);
+                        unsafe {
+                            // Owned by the editor: it rides above it and
+                            // dies with it, as the Mac's in-window view.
+                            SetWindowLongPtrW(hwnd, GWL_HWNDPARENT, owner.0.0 as isize);
+                            // GPUI gives a PopUp WS_EX_TOPMOST, which would
+                            // float the pane over other apps; drop it.
+                            let _ = SetWindowPos(
+                                hwnd,
+                                Some(HWND_NOTOPMOST),
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                            // Clicks never take activation or the keyboard
+                            // from the editor.
+                            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                            SetWindowLongPtrW(
+                                hwnd,
+                                GWL_EXSTYLE,
+                                style | WS_EX_NOACTIVATE.0 as isize,
+                            );
+                        }
+                    }
+                    let (v3, o3, f3) = (v2.clone(), o2.clone(), f2.clone());
+                    let embed3 = embed2.clone();
+                    cx.new(|cx| {
+                        // The frame pump: vsync-paced polling of the
+                        // viewer's presented status.
+                        cx.spawn(async move |this, cx| {
+                            loop {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(16))
+                                    .await;
+                                if this
+                                    .update(cx, |v: &mut PopoutView, cx| v.pump(cx))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                        PopoutView {
+                            frame: f3,
+                            viewer: v3,
+                            output: o3,
+                            closed,
+                            ground,
+                            embed: Some(embed3),
+                        }
+                    })
+                },
+            );
+            let _handle = handle?;
+            Ok(Self {
+                window: hwnd_out.get(),
+                layer,
+                viewer,
+                output,
+                mirrored: None,
+                embed: Some(embed),
+            })
+        }
+        /// Places an embedded pane over its tile: `rect` is the picture and
+        /// `tile` the pane's tile, both `[x, y, w, h]` in editor content
+        /// logical px, top-left origin. The window covers the whole tile in
+        /// screen coordinates; the picture is contain-fitted inside `rect`.
+        /// Cheap to call every display tick: Win32 is touched only on a
+        /// change.
+        pub fn place(&self, rect: [f64; 4], tile: [f64; 4]) {
+            use windows::Win32::Foundation::POINT;
+            use windows::Win32::Graphics::Gdi::ClientToScreen;
+            use windows::Win32::UI::HiDpi::GetDpiForWindow;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                IsIconic, IsWindowVisible, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+                SetWindowPos,
+            };
+            let Some(embed) = &self.embed else {
+                return;
+            };
+            let owner = embed.owner.0;
+            unsafe {
+                if IsIconic(owner).as_bool() || !IsWindowVisible(owner).as_bool() {
+                    self.hide();
+                    return;
+                }
+            }
+            let scale = unsafe { GetDpiForWindow(owner) } as f64 / 96.;
+            let mut origin = POINT::default();
+            unsafe {
+                let _ = ClientToScreen(owner, &mut origin);
+            }
+            let x = (origin.x as f64 + tile[0] * scale).round() as i32;
+            let y = (origin.y as f64 + tile[1] * scale).round() as i32;
+            let w = (tile[2] * scale).round().max(1.) as i32;
+            let h = (tile[3] * scale).round().max(1.) as i32;
+            let physical = [x, y, w, h];
+            if embed.placed.get() != Some(physical) || !embed.shown.get() {
+                unsafe {
+                    let _ = SetWindowPos(
+                        embed.hwnd.get(),
+                        None,
+                        x,
+                        y,
+                        w,
+                        h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+                embed.placed.set(Some(physical));
+                embed.shown.set(true);
+            }
+            let picture = [rect[0] - tile[0], rect[1] - tile[1], rect[2], rect[3]];
+            if embed.picture.get() != picture || embed.tile.get() != tile {
+                embed.picture.set(picture);
+                embed.tile.set(tile);
+                embed.dirty.set(true);
+            }
+            let output = pm_engine_service::Output {
+                width: (rect[2] * scale).round().max(1.) as u32,
+                height: (rect[3] * scale).round().max(1.) as u32,
+                display: 0,
+                headroom: 1.,
+                crop: None,
+            };
+            if self.output.get() != Some(output) {
+                self.output.set(Some(output));
+                if let Some(v) = &*self.viewer.borrow() {
+                    let _ = v.configure(output);
+                }
+            }
+        }
+        /// Takes an embedded pane off screen until it is placed again.
+        pub fn hide(&self) {
+            use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+            let Some(embed) = &self.embed else {
+                return;
+            };
+            if embed.shown.replace(false) {
+                unsafe {
+                    let _ = ShowWindow(embed.hwnd.get(), SW_HIDE);
+                }
+            }
+        }
+        /// Where an embedded pane's pointer input goes.
+        pub fn listen(&self, input: async_channel::Sender<PaneInput>) {
+            if let Some(embed) = &self.embed {
+                *embed.input.borrow_mut() = Some(input);
+            }
+        }
+        /// The pane's pull-down (title, rows, pick); drawn in its corner.
+        pub fn set_menu(&self, menu: PaneMenu) {
+            if let Some(embed) = &self.embed {
+                *embed.menu.borrow_mut() = Some(menu);
+                embed.dirty.set(true);
+            }
+        }
+        /// Attach the popout's viewer to its output; old viewers retire.
+        pub fn bind(&mut self, viewer: pm_engine_service::Viewer, _hz: f64) {
+            if let Some(old) = self.viewer.borrow_mut().replace(viewer) {
+                old.retire();
+            }
+            self.mirrored = None;
+            if let (Some(v), Some(o)) = (&*self.viewer.borrow(), self.output.get()) {
+                let _ = v.configure(o);
+            }
+        }
+        /// Whether the popout's window is key (the editor front check).
+        pub fn is_key(&self) -> bool {
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == self.window.0
+            }
+        }
+        /// Stops feeds and retires the viewer; the window closes (WM_CLOSE
+        /// through the normal path, as the Mac's `window.close()`). A pane
+        /// drops its input channel with it.
+        pub fn shutdown(self) {
+            if let Some(v) = self.viewer.borrow_mut().take() {
+                v.retire();
+            }
+            if let Some(embed) = &self.embed {
+                embed.input.borrow_mut().take();
+            }
+            pm_shell::request_close(&self.window);
+        }
+        /// The engine output the popout's layer presents (its content size
+        /// at open, re-read on resize).
+        pub fn initial_output(&self) -> pm_engine_service::Output {
+            self.output.get().unwrap_or(pm_engine_service::Output {
+                width: 640,
+                height: 360,
+                display: 0,
+                headroom: 1.,
+                crop: None,
+            })
+        }
+        /// The Windows pump pulls presented frames whether or not the
+        /// transport runs (scrubs present while stopped), so there is no
+        /// link to pause — the Mac's `set_link_paused` is a no-op here.
+        pub fn set_link_paused(&self, _paused: bool) {}
+    }
+    /// A display on the system: monitor handle, work area (the Mac's
+    /// `visibleFrame` — the desktop minus taskbars), frame and refresh.
+    struct Screen {
+        monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+        work: windows::Win32::Foundation::RECT,
+        frame: windows::Win32::Foundation::RECT,
+        hz: u32,
+    }
+    /// The system's monitors in enumeration order (`NSScreen.screens`).
+    fn screens_list() -> Vec<Screen> {
+        use windows::Win32::Foundation::LPARAM;
+        use windows::core::BOOL;
+        use windows::Win32::Graphics::Gdi::{
+            DEVMODEW, EnumDisplayMonitors, EnumDisplaySettingsW, ENUM_CURRENT_SETTINGS,
+            GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+        };
+        unsafe extern "system" fn collect(
+            monitor: HMONITOR,
+            _: HDC,
+            _: *mut windows::Win32::Foundation::RECT,
+            data: LPARAM,
+        ) -> BOOL {
+            let list = &mut *(data.0 as *mut Vec<Screen>);
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            let _ = GetMonitorInfoW(monitor, &mut info as *mut _ as *mut _);
+            let mut mode = DEVMODEW::default();
+            mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            let mut hz = 0;
+            let name = &info.szDevice;
+            let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+            let name = windows::core::PCWSTR(name[..len].as_ptr());
+            if EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut mode).as_bool() {
+                hz = mode.dmDisplayFrequency;
+            }
+            list.push(Screen {
+                monitor,
+                work: info.monitorInfo.rcWork,
+                frame: info.monitorInfo.rcMonitor,
+                hz,
+            });
+            BOOL(1)
+        }
+        let mut list = Vec::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(collect),
+                LPARAM(&mut list as *mut _ as isize),
+            );
+        }
+        list
+    }
+    /// Moves a window onto screen `index`, centred on its work area and
+    /// capped to it (`move_to_screen`'s automation on the Mac).
+    pub fn move_to_screen(window: &crate::platform::Native, index: usize) -> anyhow::Result<()> {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SWP_NOZORDER, SetWindowPos};
+        let screens = screens_list();
+        anyhow::ensure!(index < screens.len(), "no screen {index} ({} screens)", screens.len());
+        let visible = screens[index].work;
+        let (vw, vh) = (visible.right - visible.left, visible.bottom - visible.top);
+        unsafe {
+            let mut frame = RECT::default();
+            let _ = GetWindowRect(window.0, &mut frame);
+            let w = (frame.right - frame.left).min(vw);
+            let h = (frame.bottom - frame.top).min(vh);
+            let x = visible.left + (vw - w) / 2;
+            let y = visible.top + (vh - h) / 2;
+            let _ = SetWindowPos(window.0, None, x, y, w, h, SWP_NOZORDER);
+        }
+        Ok(())
+    }
+    /// Screens with their frames and refresh (automation; Windows reports
+    /// no per-screen EDR headroom, so headroom stays 1).
+    pub fn screens() -> Vec<serde_json::Value> {
+        screens_list()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let f = &s.frame;
+                serde_json::json!({
+                    "display": i + 1,
+                    "frame": [f.left, f.top, f.right - f.left, f.bottom - f.top],
+                    "headroom": 1.,
+                    "potential_headroom": 1.,
+                    "max_fps": s.hz,
+                })
+            })
+            .collect()
+    }
+}
+#[cfg(any(target_os = "macos", windows))]
+pub use popout::*;
+
+#[cfg(target_os = "macos")]
+impl Popout {
+    /// Whether the popout's window is key (the editor front check).
+    pub fn is_key(&self) -> bool {
+        self.window.isKeyWindow()
+    }
+}
+
 /// Development builds: a View-menu render action by its menu title, for
 /// on-screen reviews that must not press a menu item.
 #[cfg(debug_assertions)]
@@ -1097,8 +2106,38 @@ pub fn command_action(command: &str) -> Option<Action> {
         "viewer.keepRendered" => Action::KeepRendered,
         "viewer.deleteRendered" => Action::DeleteRendered,
         "viewer.applyLut" => Action::ApplyLut,
-        _ => return None,
+        "viewer.interpretFootage" => Action::InterpretFootage,
+        "viewer.cleanAperture" => Action::CleanAperture,
+        "viewer.interpretFile" => Action::Interpret(None),
+        _ => {
+            if let Some(mode) = command.strip_prefix("viewer.output:") {
+                return OutputMode::parse(mode).map(Action::Output);
+            }
+            if let Some(mode) = command.strip_prefix("viewer.media:") {
+                return mode
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| MEDIA_MODES.get(i).map(|(m, _)| *m))
+                    .map(Action::Media);
+            }
+            if let Some(index) = command.strip_prefix("viewer.interpret:") {
+                return index
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|i| *i < crate::colour::CAMERA_LOGS.len())
+                    .map(|i| Action::Interpret(Some(i)));
+            }
+            return None;
+        }
     })
+}
+/// The View ▸ Viewer Media row's command for `mode`, `None` for a mode the
+/// menu does not list. Checkmarks name the same command the row sends.
+pub(crate) fn media_mode_command(mode: MediaMode) -> Option<String> {
+    MEDIA_MODES
+        .iter()
+        .position(|(m, _)| *m == mode)
+        .map(|i| format!("viewer.media:{i}"))
 }
 
 impl Controller {
@@ -1209,7 +2248,7 @@ impl Controller {
         let Some(parent) = crate::gizmo_layer::layer_of(&host.viewer_view()) else {
             return;
         };
-        let scale = host.window.backingScaleFactor();
+        let scale = crate::platform::backing_scale(&host.window) as f64;
         drop(host);
         self.gizmo_lock.attach(parent);
         self.gizmo_lock.draw(crate::gizmo_layer::Drawing {
@@ -1260,6 +2299,7 @@ impl Controller {
     /// every viewer of this editor (after any viewer is created or an option
     /// changes).
     pub fn apply_viewer_options(&mut self) {
+        #[cfg(target_os = "macos")]
         let mtm = MainThreadMarker::new().unwrap();
         let popout = self.popout.as_ref().and_then(|p| p.viewer.borrow().clone());
         // Selection gizmos belong to the editing viewer alone.
@@ -1273,8 +2313,11 @@ impl Controller {
         ];
         for (viewer, geometry) in geometries {
             let Some(viewer) = viewer else { continue };
-            if let Err(e) = viewer
-                .mastering(mtm, self.output_mode.mastering())
+            #[cfg(target_os = "macos")]
+            let mastering = viewer.mastering(mtm, self.output_mode.mastering());
+            #[cfg(windows)]
+            let mastering = viewer.mastering(self.output_mode.mastering());
+            if let Err(e) = mastering
                 .and_then(|_| viewer.media_mode(self.media_mode))
                 .and_then(|_| viewer.quality(self.quality))
                 .and_then(|_| viewer.focus_group(self.focus_group.clone()))
@@ -1300,8 +2343,18 @@ impl Controller {
             cx.notify();
             return;
         }
+        #[cfg(target_os = "macos")]
         let title = format!("{} — Viewer", self.host.borrow().window.title());
-        match Popout::open(&self.engine.metal_device(), &title) {
+        #[cfg(windows)]
+        let title = format!("{} — Viewer", self.host.borrow().title());
+        #[cfg(target_os = "macos")]
+        let opened = Popout::open(&self.engine.metal_device(), &title);
+        #[cfg(windows)]
+        let opened = {
+            let owner = self.host.borrow().window;
+            Popout::open(&self.engine.device(), &title, owner, cx)
+        };
+        match opened {
             Ok((popout, closed)) => {
                 self.popout = Some(popout);
                 self.rebuild_popout_viewer();

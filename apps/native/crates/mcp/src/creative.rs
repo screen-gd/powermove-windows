@@ -32,15 +32,86 @@ pub struct CreativePaths {
     pub applications: PathBuf,
     pub system_cep: PathBuf,
 }
+/// The signed-in user's home folder, including Windows' standard variables.
+fn user_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .or_else(|| {
+                let mut combined = std::env::var_os("HOMEDRIVE")?;
+                combined.push(std::env::var_os("HOMEPATH")?);
+                Some(combined)
+            })
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+/// Whether two Windows home paths name the same directory, even when one was canonicalized.
+#[cfg(windows)]
+fn same_home(a: &Path, b: &Path) -> bool {
+    a == b || match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Windows' roaming application-data folder, when it is available.
+#[cfg(windows)]
+fn roaming_app_data(home: &Path) -> PathBuf {
+    std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData/Roaming"))
+}
+
+/// Windows' shared CEP extension folder. Both Program Files roots are in use;
+/// prefer one that exists and otherwise use the current 64-bit convention.
+#[cfg(windows)]
+fn windows_system_cep() -> PathBuf {
+    let program_files = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let program_files_x86 = std::env::var_os("ProgramFiles(x86)")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
+    let standard = program_files.join("Common Files/Adobe/CEP/extensions");
+    let x86 = program_files_x86.join("Common Files/Adobe/CEP/extensions");
+    if standard.exists() || !x86.exists() {
+        standard
+    } else {
+        x86
+    }
+}
+
 impl Default for CreativeReader {
     fn default() -> Self {
         #[cfg(target_os = "macos")]
-        let paths = std::env::var_os("HOME").map(|home| CreativePaths {
-            home: PathBuf::from(home),
+        let paths = user_home().map(|home| CreativePaths {
+            home,
             applications: PathBuf::from("/Applications"),
             system_cep: PathBuf::from("/Library/Application Support/Adobe/CEP/extensions"),
         });
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        let paths = user_home().map(|home| {
+            let program_files = std::env::var_os("ProgramFiles")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+            CreativePaths {
+                home,
+                applications: program_files.join("Adobe"),
+                system_cep: windows_system_cep(),
+            }
+        });
+        #[cfg(not(any(target_os = "macos", windows)))]
         let paths = None;
         Self { paths }
     }
@@ -374,21 +445,96 @@ pub(crate) mod bounded_fs {
         Ok(found)
     }
 }
-#[cfg(not(unix))]
+// Windows has no descriptor-anchored open: each component is checked for a
+// link with `symlink_metadata`, and the leaf opens with
+// FILE_FLAG_OPEN_REPARSE_POINT (see crate::platform). A rename can still race
+// the checks, but no stored link is ever followed.
+#[cfg(windows)]
 pub(crate) mod bounded_fs {
     use super::Entry;
-    use std::{fs::File, io, path::Path};
-    pub(super) fn open(_: &Path, _: bool) -> io::Result<File> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "creative source reads require native Unix descriptors",
-        ))
+    use std::{
+        fs::{self, File, OpenOptions},
+        io,
+        path::Path,
+    };
+    fn check_chain(path: &Path) -> io::Result<()> {
+        let mut current = std::path::PathBuf::new();
+        for part in path.components() {
+            current.push(part.as_os_str());
+            if matches!(part, std::path::Component::Prefix(_) | std::path::Component::RootDir) {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(&current)?;
+            if crate::platform::is_reparse_point(&metadata) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "creative inventory path crosses a link",
+                ));
+            }
+        }
+        Ok(())
     }
-    pub(super) fn entries(_: &Path) -> io::Result<Vec<Entry>> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "creative inventory requires native Unix descriptors",
-        ))
+    pub(crate) fn open(path: &Path, directory: bool) -> io::Result<File> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "absolute inventory path required",
+            ));
+        }
+        check_chain(path)?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        if directory {
+            crate::platform::no_follow_directory(&mut options);
+        } else {
+            crate::platform::no_follow(&mut options);
+        }
+        let file = options.open(path)?;
+        let metadata = file.metadata()?;
+        if crate::platform::is_reparse_point(&metadata) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "creative inventory path is a link",
+            ));
+        }
+        if directory && !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "inventory path is not a directory",
+            ));
+        }
+        Ok(file)
+    }
+    pub(super) fn entries(path: &Path) -> io::Result<Vec<Entry>> {
+        entries_with_budget(path, 65_536)
+    }
+    pub(super) fn entries_with_budget(path: &Path, budget: usize) -> io::Result<Vec<Entry>> {
+        open(path, true)?;
+        let mut found = Vec::new();
+        for (index, item) in fs::read_dir(path)?.enumerate() {
+            if index == budget {
+                return Err(io::Error::other(
+                    "Creative inventory directory exceeds the entry budget",
+                ));
+            }
+            let item = item?;
+            // DirEntry::metadata does not traverse links: reparse entries are
+            // left out entirely, matching O_NOFOLLOW.
+            let metadata = item.metadata()?;
+            if crate::platform::is_reparse_point(&metadata) {
+                continue;
+            }
+            let Ok(text) = item.file_name().into_string() else {
+                continue;
+            };
+            found.push(Entry {
+                name: text,
+                file: metadata.is_file(),
+                directory: metadata.is_dir(),
+                bytes: metadata.len(),
+            });
+        }
+        Ok(found)
     }
 }
 fn versions(root: &Path) -> Result<Vec<String>> {
@@ -446,7 +592,50 @@ impl Tool {
 }
 impl CreativePaths {
     fn preferences(&self) -> PathBuf {
-        self.home.join("Library/Preferences/Adobe/After Effects")
+        let mac = self.home.join("Library/Preferences/Adobe/After Effects");
+        #[cfg(windows)]
+        {
+            let under_home = self.home.join("AppData/Roaming/Adobe/After Effects");
+            if user_home()
+                .as_deref()
+                .is_none_or(|actual| !same_home(actual, &self.home))
+                || under_home.exists()
+                || mac.exists()
+            {
+                return if !under_home.exists() && mac.exists() {
+                    mac
+                } else {
+                    under_home
+                };
+            }
+            return roaming_app_data(&self.home).join("Adobe/After Effects");
+        }
+        #[cfg(not(windows))]
+        mac
+    }
+    fn user_cep(&self) -> PathBuf {
+        let mac = self
+            .home
+            .join("Library/Application Support/Adobe/CEP/extensions");
+        #[cfg(windows)]
+        {
+            let under_home = self.home.join("AppData/Roaming/Adobe/CEP/extensions");
+            if user_home()
+                .as_deref()
+                .is_none_or(|actual| !same_home(actual, &self.home))
+                || under_home.exists()
+                || mac.exists()
+            {
+                return if !under_home.exists() && mac.exists() {
+                    mac
+                } else {
+                    under_home
+                };
+            }
+            return roaming_app_data(&self.home).join("Adobe/CEP/extensions");
+        }
+        #[cfg(not(windows))]
+        mac
     }
     fn tools(&self) -> Result<Vec<Tool>> {
         let mut scripts = Vec::new();
@@ -465,7 +654,12 @@ impl CreativePaths {
             .take(12)
         {
             let base = self.applications.join(&app.name);
-            scripts.push((base.join("Scripts/ScriptUI Panels"), "application"));
+            let application_scripts = if cfg!(windows) {
+                base.join("Support Files/Scripts/ScriptUI Panels")
+            } else {
+                base.join("Scripts/ScriptUI Panels")
+            };
+            scripts.push((application_scripts, "application"));
             plugins.extend([base.join("Support Files/Plug-ins"), base.join("Plug-ins")]);
             for bundle in entries(&base)?
                 .into_iter()
@@ -497,11 +691,7 @@ impl CreativePaths {
             }
         }
         for (folder, location) in [
-            (
-                self.home
-                    .join("Library/Application Support/Adobe/CEP/extensions"),
-                "user",
-            ),
+            (self.user_cep(), "user"),
             (self.system_cep.clone(), "system"),
         ] {
             for entry in entries(&folder)?

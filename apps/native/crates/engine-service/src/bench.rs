@@ -114,7 +114,8 @@ pub(crate) fn scene() -> anyhow::Result<(
         ));
     }
     let opening = Instant::now();
-    let opened = pm_kernel::open_project(std::path::Path::new(&project), Default::default())?;
+    let opened =
+        pm_kernel::open_project_deferred(std::path::Path::new(&project), Default::default())?;
     let store = pm_kernel::document::DocumentStore::open(opened);
     OPEN_US.store(
         opening.elapsed().as_micros() as u64,
@@ -943,7 +944,7 @@ fn walk_frames(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     /// The sweep moves at the reported speed (review: `--skim=1` covered
     /// two media seconds in one wall second, then rested).

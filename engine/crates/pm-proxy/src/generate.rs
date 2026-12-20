@@ -400,6 +400,9 @@ fn source_reading(
     ))
 }
 
+/// Encodes the clip, trying Media Foundation hardware before its software
+/// encoder for HEVC on Windows. Other platforms and codecs have one encoder
+/// choice.
 fn transcode(
     request: &GenerationRequest<'_>,
     input: &Value,
@@ -407,6 +410,51 @@ fn transcode(
     recipe: &ProxyRecipe,
     destination: &Path,
     disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
+) -> Result<()> {
+    #[cfg(windows)]
+    let attempts: &[Option<bool>] = if recipe.codec() == "hevc_10" {
+        &[Some(true), Some(false)]
+    } else {
+        &[None]
+    };
+    #[cfg(not(windows))]
+    let attempts: &[Option<bool>] = &[None];
+
+    let mut failures = Vec::new();
+    for &hardware in attempts {
+        match transcode_once(
+            request,
+            input,
+            native_source,
+            recipe,
+            destination,
+            disk_space,
+            hardware,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(ProxyError::Codec(error)) if attempts.len() > 1 => {
+                let encoder = if hardware == Some(true) {
+                    "hardware"
+                } else {
+                    "software"
+                };
+                failures.push(format!("{encoder}: {error}"));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(ProxyError::Codec(failures.join("; ")))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transcode_once(
+    request: &GenerationRequest<'_>,
+    input: &Value,
+    native_source: &pm_media::probe::Probed,
+    recipe: &ProxyRecipe,
+    destination: &Path,
+    disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
+    _mf_hardware: Option<bool>,
 ) -> Result<()> {
     let source_video = video(input)?;
     let mut cmd = Command::new(request.ffmpeg);
@@ -486,12 +534,20 @@ fn transcode(
         "-enc_time_base",
         "demux",
     ]);
+    #[cfg(target_os = "macos")]
     let pix = match recipe.codec() {
         "prores_4444" => "ayuv64le",
         "hevc_10" => "p010le",
         _ => "p216le",
     };
+    #[cfg(windows)]
+    let pix = match recipe.codec() {
+        "prores_4444" => "yuva444p10le",
+        "hevc_10" => "p010le",
+        _ => "yuv422p10le",
+    };
     cmd.args(["-pix_fmt", pix]);
+    #[cfg(target_os = "macos")]
     match recipe.codec() {
         "prores_4444" => {
             cmd.args(["-c:v", "prores_videotoolbox", "-profile:v", "4444"]);
@@ -514,6 +570,44 @@ fn transcode(
                 "-tag:v",
                 "hvc1",
             ]);
+        }
+        _ => return Err(ProxyError::InvalidMedia("unknown codec recipe".into())),
+    }
+    #[cfg(windows)]
+    match recipe.codec() {
+        "prores_4444" => {
+            cmd.args([
+                "-c:v",
+                "prores_ks",
+                "-profile:v",
+                "4444",
+                "-vendor",
+                "apl0",
+                "-alpha_bits",
+                "16",
+            ]);
+        }
+        "prores_proxy" => {
+            cmd.args([
+                "-c:v",
+                "prores_ks",
+                "-profile:v",
+                "proxy",
+                "-vendor",
+                "apl0",
+            ]);
+        }
+        "prores_lt" => {
+            cmd.args(["-c:v", "prores_ks", "-profile:v", "lt", "-vendor", "apl0"]);
+        }
+        "prores_hq" => {
+            cmd.args(["-c:v", "prores_ks", "-profile:v", "hq", "-vendor", "apl0"]);
+        }
+        "hevc_10" => {
+            cmd.args(["-c:v", "hevc_mf", "-bf", "0", "-tag:v", "hvc1"]);
+            if let Some(hardware) = _mf_hardware {
+                cmd.args(["-hw_encoding", if hardware { "1" } else { "0" }]);
+            }
         }
         _ => return Err(ProxyError::InvalidMedia("unknown codec recipe".into())),
     }
@@ -633,10 +727,7 @@ fn transcode(
             last_reason = reason;
         }
         if pause != stopped {
-            signal(
-                &mut child.child,
-                if pause { libc::SIGSTOP } else { libc::SIGCONT },
-            )?;
+            crate::pause::set(&child.child, pause)?;
             stopped = pause;
         }
         thread::sleep(Duration::from_millis(200));
@@ -650,14 +741,6 @@ fn disk_guard_pair(
 ) -> Result<bool> {
     let (free, capacity) = disk_space(root)?;
     Ok(disk_guard_for_job(free, capacity, output_bytes))
-}
-
-fn signal(child: &mut Child, sig: i32) -> Result<()> {
-    // SAFETY: pid belongs to this child, and sig is SIGSTOP or SIGCONT.
-    if unsafe { libc::kill(child.id() as i32, sig) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
 }
 
 struct ChildGuard {
@@ -678,7 +761,7 @@ impl Drop for ChildGuard {
     fn drop(&mut self) {
         if !self.finished {
             // A stopped child must be continued before termination on macOS.
-            let _ = signal(&mut self.child, libc::SIGCONT);
+            let _ = crate::pause::set(&self.child, false);
             let _ = self.child.kill();
             let _ = self.child.wait();
         }

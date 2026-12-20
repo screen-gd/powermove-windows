@@ -1,18 +1,31 @@
+#[cfg(target_os = "macos")]
 mod color;
+#[cfg(target_os = "macos")]
 mod mailbox;
+#[cfg(target_os = "macos")]
 mod metrics;
+#[cfg(target_os = "macos")]
 mod native;
+#[cfg(target_os = "macos")]
 mod pacing;
+#[cfg(target_os = "macos")]
 mod policy;
+#[cfg(target_os = "macos")]
 mod render;
+#[cfg(target_os = "macos")]
 mod trace;
+#[cfg(target_os = "macos")]
 mod worker;
+#[cfg(target_os = "macos")]
 use gpui::{prelude::*, *};
+#[cfg(target_os = "macos")]
 use std::{cell::RefCell, rc::Rc, time::Duration};
+#[cfg(target_os = "macos")]
 struct Viewer {
     native: Rc<RefCell<native::Native>>,
     popout: bool,
 }
+#[cfg(target_os = "macos")]
 impl Render for Viewer {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let host = self.native.clone();
@@ -83,10 +96,12 @@ impl Render for Viewer {
             )
     }
 }
+#[cfg(target_os = "macos")]
 fn arg(name: &str) -> Option<String> {
     let prefix = format!("--{name}=");
     std::env::args().find_map(|a| a.strip_prefix(&prefix).map(str::to_owned))
 }
+#[cfg(target_os = "macos")]
 fn main() -> anyhow::Result<()> {
     let doc = arg("document")
         .ok_or_else(|| anyhow::anyhow!("--document=<corpus document.json> required; see run.sh"))?;
@@ -361,4 +376,11 @@ fn main() -> anyhow::Result<()> {
     });
     anyhow::ensure!(!outcome.get(), "S3 viewer run failed; see stderr");
     Ok(())
+}
+
+/// A macOS spike (AppKit, Metal, WebKit or Seatbelt): elsewhere it only
+/// says so.
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("{} runs on macOS only", env!("CARGO_BIN_NAME"));
 }

@@ -1,5 +1,7 @@
 //! Vector canvas input. Model reads run off the main thread and the kernel
 //! receives one transaction per completed pointer gesture.
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use super::{GizmoSurface, Job, Tool, inverse_point, transform};
 use gpui::{prelude::*, *};
 use pm_kernel::{
@@ -780,6 +782,23 @@ impl GizmoSurface {
         }
     }
 
+    #[cfg(windows)]
+    pub(super) fn pen_cursor_style(&self, at: [f64; 2], scale: f64) -> CursorStyle {
+        if self.pen.as_ref().is_some_and(|p| p.locked) {
+            return CursorStyle::OperationNotAllowed;
+        }
+        let mark = if self.pen_drag.is_none() {
+            self.pen_cursor(at, scale)
+        } else {
+            PenCursor::Pen
+        } as u8;
+        let accent = self.tokens.colors.accent;
+        let key = (u64::from(accent) << 8) | u64::from(mark);
+        // The authored pen cursor image is pending on Windows (`cursor.rs`).
+        CursorStyle::Custom(key)
+    }
+    /// See the Windows variant.
+    #[cfg(target_os = "macos")]
     pub(super) fn pen_cursor_style(&self, at: [f64; 2], scale: f64) -> CursorStyle {
         use objc2::AnyThread;
         use objc2_app_kit::{NSCursor, NSImage};

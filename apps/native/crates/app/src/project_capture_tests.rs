@@ -158,6 +158,7 @@ fn project(media: &Path) -> String {
     )
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "writes PNGs; set PM_PROJECT_MEDIA and PM_PANEL_CAPTURE"]
 fn capture_project_panel() {

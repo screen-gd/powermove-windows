@@ -104,6 +104,12 @@ def main():
         body.extend(chunk)
     # The C entry needs the FetchBridge methods and fields it drives directly.
     text = "\n".join(header + [""] + body) + "\n"
+    # The Unix ready socket is optional for Windows hosts, which poll queues.
+    text = text.replace(
+        "pub const ReadyNotifier = struct {",
+        'pub const ReadyNotifier = if (@import("builtin").os.tag == .windows) '
+        '@import("capi_ready_windows.zig") else struct {',
+    )
     for method in ("open", "statusFn", "retryAfterFn", "next", "close", "markConsumed",
                    "disposition", "startResponse", "pushResponse", "finishResponse",
                    "failResponse", "is_active", "abort", "shutdown", "deinit", "init",

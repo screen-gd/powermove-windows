@@ -64,6 +64,9 @@ pub struct Tools {
     /// another writer landed between one of its writes and the next read.
     script_written: Option<u64>,
     script_interleaved: bool,
+    /// The session's interface revision when this turn began: interface
+    /// changes made by earlier turns are not this turn's to verify.
+    ui_turn_base: u64,
     /// Runs between an edit's write and its check (tests: a competing
     /// writer, a project closed mid-edit).
     #[cfg(test)]
@@ -185,6 +188,7 @@ impl Tools {
             script_baselines: BTreeMap::new(),
             script_written: None,
             script_interleaved: false,
+            ui_turn_base: 0,
             #[cfg(test)]
             after_write: None,
             #[cfg(test)]
@@ -229,6 +233,7 @@ impl Tools {
             .ok_or_else(|| Error::conflict(GONE))
     }
 
+    /// Aero's compact project header. Values at the same index belong to one layer.
     pub fn context(&mut self) -> Result<Value> {
         let mut state = self.session.dispatch(
             "get_project_state",
@@ -236,10 +241,28 @@ impl Tools {
                 "indexOnly":true,"layerLimit":20
             }),
         )?;
+        // Send the index as columns so a 20-layer page pays for each field name once.
+        // Keep row order and include optional fields even when only a later layer has them.
+        let layers = state["layers"]
+            .as_array()
+            .ok_or_else(|| Error::invalid("Missing layer index"))?;
+        let mut columns = BTreeMap::new();
+        for (index, layer) in layers.iter().enumerate() {
+            for (key, value) in layer
+                .as_object()
+                .ok_or_else(|| Error::invalid("Invalid layer index"))?
+            {
+                let column = columns
+                    .entry(key)
+                    .or_insert_with(|| vec![Value::Null; layers.len()]);
+                column[index] = value.clone();
+            }
+        }
+        let layer_columns = json!(columns);
         Ok(json!({
             "composition": state["composition"].take(),
             "selection": state["selection"].take(),
-            "layers": state["layers"].take(),
+            "layerColumns": layer_columns,
             "layerCount": state["layerCount"].take(),
         }))
     }
@@ -1127,7 +1150,7 @@ impl Tools {
         serde_json::to_writer(&mut file, plan).map_err(|e| Error::invalid(e.to_string()))?;
         file.as_file().sync_all()?;
         file.persist(&self.plan_path).map_err(|e| e.error)?;
-        fs::File::open(parent)?.sync_all()?;
+        crate::platform::open_dir(parent)?.sync_all()?;
         Ok(())
     }
 
@@ -1219,6 +1242,19 @@ impl Tools {
                     format!("Extension health is unavailable: {error}"),
                 )),
             }
+        }
+        // Interface work is checked in the real window, not by the model's
+        // say-so: a change after the last whole-window capture fails.
+        let ui = self.session.ui_verification();
+        if ui.revision > self.ui_turn_base && ui.unverified() {
+            failures.push(failure(
+                Failing::UiUnverified,
+                format!(
+                    "{} Changed since the last capture: {}.",
+                    pm_agents::ui_gate::UNVERIFIED,
+                    ui.pending.join(", ")
+                ),
+            ));
         }
         failures
     }
@@ -1566,11 +1602,14 @@ fn merge(own: &mut Vec<Value>, added: Vec<Value>) {
 
 /// Keeps the stage's baseline beside it, owner-only, replaced atomically.
 fn save_stage(path: &Path, stage: &Stage) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let parent = path.parent().unwrap_or(Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
     serde_json::to_writer(
         &mut file,
         &SavedStage {
@@ -1581,7 +1620,7 @@ fn save_stage(path: &Path, stage: &Stage) -> Result<()> {
     .map_err(|e| Error::invalid(e.to_string()))?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;
-    fs::File::open(parent)?.sync_all()?;
+    crate::platform::open_dir(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -1767,8 +1806,12 @@ impl pm_agents::aero::Session for Tools {
     fn failures(&mut self) -> Vec<Failure> {
         Tools::failures(self)
     }
+    fn ui_changed(&self) -> bool {
+        self.session.ui_verification().revision > self.ui_turn_base
+    }
     fn begin(&mut self) {
         self.own.clear();
+        self.ui_turn_base = self.session.ui_verification().revision;
     }
     fn finish(&mut self) -> std::result::Result<(), String> {
         Tools::finish(self).map_err(|e| e.to_string())
@@ -2456,11 +2499,14 @@ mod tests {
                 pm_agents::agent_surface::Aero::Op(..) => None,
             })
             .collect();
-        // Every tool `pm` calls in a script must be reachable from Aero.
+        // Every tool `pm` calls in a script must be reachable from Aero, or
+        // intentionally absent: pm.project.settings.get optionally calls
+        // manage_project list and tolerates its absence on Aero.
         for tool in crate::script::api_tools() {
             assert!(
-                script_route(&tool).is_some(),
-                "pm calls {tool} which is missing from Aero ROUTES"
+                script_route(&tool).is_some()
+                    || excluded.iter().any(|(name, _)| *name == tool),
+                "pm calls {tool} which is neither routed nor intentionally excluded"
             );
         }
         // The catalog, run_script included.

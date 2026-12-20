@@ -1,3 +1,4 @@
+// Powermove notice: report unknown Windows host tools like the native dispatcher.
 const std = @import("std");
 const toolbox = @import("toolbox.zig");
 const observation = @import("../agent/runtime/observation.zig");
@@ -703,8 +704,12 @@ pub fn executeHostToolCallAuthorized(
     ctx: Context,
     request: tool_contracts.ToolExecutionRequest,
 ) !ToolExecutionResult {
-    const spec = ctx.tool_registry.lookup(request.call.name) orelse
+    const spec = ctx.tool_registry.lookup(request.call.name) orelse {
+        if (@import("../hosts/target.zig").windows_libfx) {
+            return semanticFailure(try request.result_allocator.print("Unsupported tool: {f}", .{model_context_encoding.scalar(request.call.name)}));
+        }
         return error.InvalidToolArguments;
+    };
     if (spec.executor_kind != .host) return error.InvalidToolArguments;
 
     var execution_ctx = ctx;

@@ -19,6 +19,7 @@ struct Fixture {
     host: Arc<Mutex<Automation>>,
     project: String,
     revision: u64,
+    turn_limit: Duration,
 }
 
 impl Fixture {
@@ -58,6 +59,7 @@ impl Fixture {
             host,
             project,
             revision,
+            turn_limit: Duration::from_secs(10),
         }
     }
 
@@ -132,7 +134,7 @@ impl Fixture {
                 report: Some(Arc::new(move |v| {
                     let _ = report.send(v);
                 })),
-                wall: Duration::from_secs(10),
+                wall: self.turn_limit,
                 ..Options::development()
             },
             move |scope| {
@@ -174,7 +176,11 @@ impl Fixture {
 }
 
 fn complete(handle: &Handle) -> RunResult {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    complete_with_timeout(handle, Duration::from_secs(15))
+}
+
+fn complete_with_timeout(handle: &Handle, timeout: Duration) -> RunResult {
+    let deadline = Instant::now() + timeout;
     loop {
         match handle.try_event() {
             Ok(Event::Completed { result, .. }) => return result,
@@ -1044,8 +1050,7 @@ fn a_turn_resumes_after_its_host_is_killed_mid_edit_without_rerunning_it() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    // SAFETY: the pid is the child this test started.
-    unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
+    child.kill().unwrap();
     let _ = child.wait();
 
     let fixture = Fixture::new();
@@ -2524,6 +2529,8 @@ fn strip() -> Fixture {
     let revision = revision_now(&fixture.host, &fixture.project);
     Fixture {
         revision,
+        // Checking 50 gaps twice can exceed the normal wall under debug.
+        turn_limit: Duration::from_secs(45),
         ..fixture
     }
 }
@@ -2541,8 +2548,12 @@ fn strip_edit(command: Value) -> (Fixture, String) {
         _ => Reply::Text("Done.".into()),
     });
     let (turn, _) = fixture.start(model, |tools| Box::new(tools));
-    complete(&turn);
-    let edit = bodies.lock().unwrap()[1].clone();
+    let result = complete_with_timeout(&turn, fixture.turn_limit + Duration::from_secs(5));
+    let requests = bodies.lock().unwrap();
+    let edit = requests
+        .get(1)
+        .unwrap_or_else(|| panic!("no edit response: {result:?}"))
+        .clone();
     (fixture, edit)
 }
 
@@ -3107,6 +3118,24 @@ fn a_turn_on_a_working_project_sends_a_lean_request() {
         .unwrap()
         .revision(&fixture.project)
         .unwrap();
+    {
+        let header = fixture
+            .tools_at(&fixture.profile.path().join("header-check"), Access::Project)
+            .context()
+            .unwrap();
+        assert_eq!(header["layerCount"], 82);
+        let columns = &header["layerColumns"];
+        assert_eq!(columns["id"].as_array().unwrap().len(), 20);
+        assert!(columns["id"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(columns["name"].as_array().unwrap())
+            .any(|(id, name)| id
+                .as_str()
+                .and_then(|id| id.strip_prefix('l'))
+                .is_some_and(|n| *name == format!("Title card {n}"))));
+    }
     let wire = Arc::new(Wire::default());
     let configured = json!({"custom":{"protocol":"openai-chat-completions",
         "base_url":"http://127.0.0.1:9/v1","auth":{"type":"none"},"tool_choice_mode":"omit",
@@ -3130,6 +3159,7 @@ fn a_turn_on_a_working_project_sends_a_lean_request() {
     let sent = wire.0.lock().unwrap();
     assert_eq!(sent.len(), 2);
     let (first, second) = (sent[0].len(), sent[1].len());
+    eprintln!("Aero request bytes: first {first}, follow-up {second}");
     // Still ~5x leaner than the legacy ~100 KB / ~143 KB requests, even with
     // all 12 coding-agent tools (shell, files, search, web, questions, agent, skill, mcp).
     // 20,134 bytes measured 2026-12-02 (w216): main was 19,975; the shared

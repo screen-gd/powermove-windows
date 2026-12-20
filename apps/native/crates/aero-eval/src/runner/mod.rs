@@ -300,14 +300,32 @@ fn execute(
         binaries.extend(cfg.harness_bin.as_deref());
     }
     binaries.extend(cfg.sandbox_read.iter().map(PathBuf::as_path));
+    #[cfg(windows)]
+    let confinement = if record.mode == "live" {
+        None
+    } else {
+        let c = sandbox::Confinement::for_run(&dirs.root, &binaries, &cfg.sandbox_protect)?;
+        c.verify()?;
+        Some(c)
+    };
     // The replay holds its port on every interface before anything starts;
     // the run's one outbound TCP port is that one.
+    #[cfg(windows)]
+    let replay = match recording {
+        Some(r) => Some(crate::replay::replayer::ReplayServer::confined(
+            crate::replay::replayer::Replayer::new(r, vec![dirs.root.display().to_string()]),
+            confinement.as_ref().ok_or("replay requires a sandbox")?,
+        )?),
+        None => None,
+    };
+    #[cfg(not(windows))]
     let replay = match recording {
         Some(r) => Some(crate::replay::replayer::ReplayServer::start(
             crate::replay::replayer::Replayer::new(r, vec![dirs.root.display().to_string()]),
         )?),
         None => None,
     };
+    #[cfg(not(windows))]
     let confinement = if record.mode == "live" {
         None
     } else {

@@ -993,7 +993,6 @@ fn clean_cmd_s(
 /// Rewrites one byte of the document record in place: the same length and
 /// file, other bytes.
 fn rewrite_in_place(path: &Path) {
-    use std::os::unix::fs::FileExt;
     let bytes = fs::read(path).unwrap();
     let at = bytes
         .windows(7)
@@ -1001,7 +1000,10 @@ fn rewrite_in_place(path: &Path) {
         .expect("the layer name")
         + 6;
     let file = fs::OpenOptions::new().write(true).open(path).unwrap();
-    file.write_all_at(b"9", at as u64).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::FileExt::write_all_at(&file, b"9", at as u64).unwrap();
+    #[cfg(windows)]
+    assert_eq!(std::os::windows::fs::FileExt::seek_write(&file, b"9", at as u64).unwrap(), 1);
 }
 
 /// Review w31 clean save, finding 3, as decided: on APFS (fine stamps) an

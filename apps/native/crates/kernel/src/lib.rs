@@ -103,7 +103,7 @@ pub use history::{ExternalRef, History, HistoryMark, HistoryRecord};
 pub use model::LayerInfo;
 pub use project_io::{
     OpenOptions, OpenedProject, ProjectFile, SaveOptions, SavePlan, SaveReceipt, SaveTarget,
-    open_project,
+    open_project, open_project_deferred,
 };
 pub use queries::{Bounds, PickHit, PickOptions, QueryContext, QueryError};
 pub use selection::Selection;
@@ -134,6 +134,7 @@ fn assert_thread_bounds() {
     send_sync::<Change>();
 }
 
+mod fsx;
 pub mod locks;
 pub mod persistence;
 pub mod session;

@@ -6,6 +6,8 @@
 //! project opens in the frontmost editor when that window is empty, and in a
 //! new window when it isn't: windows own their projects, so an open from
 //! Finder never replaces the one a person is working in.
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use crate::session::Controller;
 use gpui::*;
 use pm_kernel::session::ShellReply;
@@ -151,6 +153,293 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
             }
             continue;
         }
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/keychain" {
+            crate::cloud::review_keychain();
+            continue;
+        }
+        // `review/colour` opens the floating picker (choose), `review/sampler`
+        // the fullscreen loupe; each prints its channel result on stderr.
+        // `review/fonts` lists the DirectWrite families the picker would show.
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/colour" {
+            cx.spawn(async move |_| {
+                let pick = crate::colour_panel::choose(None, None).recv().await;
+                eprintln!("review: colour choose: {pick:?}");
+            })
+            .detach();
+            continue;
+        }
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/sampler" {
+            cx.spawn(async move |_| {
+                let pick = crate::colour_panel::sample().recv().await;
+                eprintln!("review: sampler pick: {pick:?}");
+            })
+            .detach();
+            continue;
+        }
+        // `review/type/<text>` queues text for whichever field has the
+        // keyboard, through the same insert path as real input.
+        #[cfg(all(debug_assertions, windows))]
+        if let Some(text) = raw.strip_prefix("powermove://review/type/") {
+            pm_shell::typing::push_typed(text);
+            eprintln!("review: typed queued");
+            continue;
+        }
+        // `review/quicklook/<path>` previews that file, to check the guest
+        // card and its Space/Escape close without a panel selection.
+        #[cfg(all(debug_assertions, windows))]
+        if let Some(path) = raw.strip_prefix("powermove://review/quicklook/") {
+            let path = std::path::PathBuf::from(path);
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Preview".into());
+            crate::quick_look::show_at(vec![(path, name)], 0);
+            eprintln!("review: quicklook shown");
+            continue;
+        }
+        // `review/toast` shows a system notification directly, to check
+        // whether toasts deliver unpackaged (AUMID set by `install`).
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/toast" {
+            cx.show_system_notification(gpui::SystemNotification {
+                tag: "review".into(),
+                title: "Export complete".into(),
+                body: "review toast".into(),
+                actions: vec![],
+            });
+            eprintln!("review: toast shown");
+            continue;
+        }
+        // `review/visual` opens the WebView2 reply viewer with a test
+        // document, to check the window and its lockdown without an agent.
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/visual" {
+            let document = concat!(
+                "<!doctype html><body style='margin:0;background:#1e2430;",
+                "display:grid;place-items:center;height:100vh'>",
+                "<div style='width:120px;height:80px;border-radius:12px;",
+                "background:#4f8cff'></div></body>"
+            );
+            match pm_compat_host::visual_win::show(None, "review", "Review visual", document, 320.) {
+                Ok(()) => eprintln!("review: visual shown"),
+                Err(message) => eprintln!("review: visual failed: {message}"),
+            }
+            continue;
+        }
+        // `review/ext` injects synthetic extension chrome — one toolbar item
+        // per zone, a hidden mod on the panels button, add-menu rows — so
+        // the band can be checked without an installed extension.
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/ext" {
+            use pm_shell::host_model::{
+                ExtensionAddMenuItem, ExtensionToolbarItem, ExtensionToolbarMod,
+            };
+            let mk = |id: &str, label: &str, zone: &str| ExtensionToolbarItem {
+                id: id.into(),
+                label: label.into(),
+                icon: None,
+                tooltip: format!("{label} item"),
+                active: false,
+                badge: None,
+                command: "undo".into(),
+                zone: zone.into(),
+                order: 0,
+                variant: String::new(),
+                disabled: false,
+                menu: vec![],
+                group: None,
+                state_key: None,
+            };
+            for window in cx.windows() {
+                window
+                    .update(cx, |_, window, _| {
+                        if let Some(host) = pm_shell::host_for_window(window) {
+                            let mut h = host.borrow_mut();
+                            h.set_extension_toolbar(&[
+                                mk("lead", "Lead", "extToolbarLeading"),
+                                mk("cent", "Center", "extToolbarCenter"),
+                                mk("aft", "After", "extToolbar"),
+                                mk("trail", "Trail", "extToolbarTrailing"),
+                            ]);
+                            h.set_extension_toolbar_mods(&[ExtensionToolbarMod {
+                                target: "panelLibrary".into(),
+                                hidden: Some(true),
+                                ..Default::default()
+                            }]);
+                            h.set_extension_add_items(&[ExtensionAddMenuItem {
+                                id: "ext-shape".into(),
+                                label: "Ext Shape".into(),
+                                icon: None,
+                                section: Some("My Extension".into()),
+                                tooltip: None,
+                                command: "undo".into(),
+                            }]);
+                            window.refresh();
+                        }
+                    })
+                    .ok();
+            }
+            eprintln!("review: ext injected");
+            continue;
+        }
+        // `review/dom` builds a WebView2 extension document, then polls it:
+        // a DOM read must round-trip over the script bridge, and a fetch to
+        // an external origin must be refused by the page's CSP.
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/dom" {
+            use pm_compat_host::{
+                HostEvent, MacDomHost, StoreDataStores, SyncHandler, Trust,
+            };
+            struct ReviewHandler;
+            impl SyncHandler for ReviewHandler {
+                fn event(&self, _event: HostEvent) {}
+                fn remote_dom(&self, _payload: serde_json::Value) -> pm_compat_host::Result<()> {
+                    Ok(())
+                }
+            }
+            thread_local! {
+                static REVIEW_DOM: std::cell::RefCell<Option<MacDomHost>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            let mut stores = StoreDataStores::default();
+            let trust = Trust::Store {
+                extension: "review".into(),
+                permissions: Default::default(),
+            };
+            match MacDomHost::new_remote_dom(
+                (),
+                trust,
+                std::rc::Rc::new(ReviewHandler),
+                &mut stores,
+                "",
+            ) {
+                Ok(host) => {
+                    REVIEW_DOM.with(|h| *h.borrow_mut() = Some(host));
+                    cx.spawn(async move |cx| {
+                        let mut phase = 0;
+                        let mut ticket = None;
+                        for _ in 0..60 {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(200))
+                                .await;
+                            // 0: still loading/in flight, 1: step passed, 2: done
+                            let state = cx.update(|_| {
+                                REVIEW_DOM.with(|h| {
+                                    let h = h.borrow();
+                                    let Some(host) = h.as_ref() else {
+                                        return 2;
+                                    };
+                                    if ticket.is_none() {
+                                        let source = match phase {
+                                            0 => "JSON.stringify(document.readyState+'|'+location.href+'|'+(typeof PM_HOST_CONFIG))",
+                                            1 => "(()=>{try{const r=new XMLHttpRequest();r.open('GET',PM_HOST_CONFIG.base+'call?q='+encodeURIComponent(JSON.stringify({kind:'noop',panel:0,payload:{origin:location.origin},generation:PM_HOST_CONFIG.generation})),false);r.send();return JSON.stringify('xhr:'+r.status+' '+r.responseText)}catch(e){return JSON.stringify('xhr-err:'+e)}})()",
+                                            _ => "(()=>{try{const r=new XMLHttpRequest();r.open('GET','https://example.com/',false);r.send();return JSON.stringify('ext:'+r.status)}catch(e){return JSON.stringify('ext-blocked:'+e)}})()",
+                                        };
+                                        ticket = Some(host.review_eval(source));
+                                    }
+                                    match ticket.as_ref().unwrap().try_take() {
+                                        Some(Ok(result)) => {
+                                            eprintln!("review: dom phase {phase}: {result:?}");
+                                            1
+                                        }
+                                        Some(Err(e)) => {
+                                            eprintln!("review: dom phase {phase} err: {e}");
+                                            // Dead ticket (e.g. `web` still
+                                            // absent): re-issue next poll.
+                                            3
+                                        }
+                                        None => 0,
+                                    }
+                                })
+                            });
+                            match state {
+                                2 => return,
+                                3 => ticket = None,
+                                1 => {
+                                    ticket = None;
+                                    phase += 1;
+                                    if phase > 2 {
+                                        return;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        eprintln!("review: dom never ready");
+                    })
+                    .detach();
+                }
+                Err(e) => eprintln!("review: dom failed: {e}"),
+            }
+            continue;
+        }
+        // `review/lab` rasterizes one contact-sheet label through the GDI
+        // text path and writes it next to the log: white Segoe UI text must
+        // land in the top half and the score in the bottom right.
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/lab" {
+            match crate::effect_lab::paint_label(160, 44, "3 · amount 32", Some("0.98")) {
+                Ok((pixels, label)) => {
+                    let lit = |y0: u32, y1: u32| {
+                        pixels
+                            .chunks_exact(160 * 4)
+                            .skip(y0 as usize)
+                            .take((y1 - y0) as usize)
+                            .flatten()
+                            .step_by(4)
+                            .filter(|r| **r > 100)
+                            .count()
+                    };
+                    let path = std::env::temp_dir().join("pm-lab-label.png");
+                    let wrote = crate::mcp_services::png(&pixels, 160, 44)
+                        .map(|png| std::fs::write(&path, png).is_ok());
+                    eprintln!(
+                        "review: lab '{label}' title-lit={} score-lit={} wrote={wrote:?} {path:?}",
+                        lit(0, 22),
+                        lit(22, 44),
+                    );
+                }
+                Err(e) => eprintln!("review: lab failed: {e}"),
+            }
+            continue;
+        }
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/fonts" {
+            let families = crate::colour_panel::font_families();
+            eprintln!("review: fonts: {} families; first: {:?}", families.len(), families.iter().take(8).collect::<Vec<_>>());
+            continue;
+        }
+        // `review/chooser` opens the agent chooser card with a fabricated
+        // model spec, to check its layout without an agent session.
+        #[cfg(all(debug_assertions, windows))]
+        if raw == "powermove://review/chooser" {
+            use pm_shell::host_model::{Menu, Part, Row, Spec};
+            let spec = Spec {
+                menu: Menu::Models,
+                placeholder: "Search models".into(),
+                usage: vec![
+                    ("Plan".into(), "Pro".into()),
+                    ("Session credits".into(), "1,240".into()),
+                ],
+                rows: vec![
+                    Row { part: Some(Part::Harness), label: "Claude".into(), icon: Some("sparkles".into()), checked: true, ..Default::default() },
+                    Row { part: Some(Part::Add), label: "Add a provider…".into(), ..Default::default() },
+                    Row { part: Some(Part::Heading), label: "Claude".into(), ..Default::default() },
+                    Row { part: Some(Part::Model), label: "Sonnet 4.6".into(), detail: "default".into(), checked: true, ..Default::default() },
+                    Row { part: Some(Part::Model), label: "Opus 4.6".into(), detail: "largest".into(), ..Default::default() },
+                    Row { part: Some(Part::Model), label: "Haiku 4.5".into(), detail: "fastest".into(), ..Default::default() },
+                ],
+            };
+            if let Some(host) = pm_shell::any_host() {
+                let anchor = pm_shell::layout::Rect { x: 40., y: 120., w: 160., h: 30. };
+                host.borrow_mut().open_chooser(None, anchor, spec, None);
+                eprintln!("review: chooser opened");
+            }
+            continue;
+        }
         #[cfg(debug_assertions)]
         if let Some(rest) = raw.strip_prefix("powermove://review/skim/") {
             let editors = cx.default_global::<Entries>().editors.clone();
@@ -280,7 +569,7 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
     drain(cx);
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, target_os = "macos"))]
 fn review_hit(at: &str) -> String {
     use objc2_app_kit::NSApplication;
     let Some((x, y)) = at
@@ -317,7 +606,7 @@ fn review_hit(at: &str) -> String {
     out
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, target_os = "macos"))]
 fn review_drag_types() -> String {
     use objc2_app_kit::{NSApplication, NSView};
     fn walk(view: &NSView, depth: usize, out: &mut String) {
@@ -354,6 +643,16 @@ fn review_drag_types() -> String {
         }
     }
     out
+}
+#[cfg(all(debug_assertions, windows))]
+fn review_hit(_at: &str) -> String {
+    pm_shell::pending("review hit");
+    "unavailable".into()
+}
+#[cfg(all(debug_assertions, windows))]
+fn review_drag_types() -> String {
+    pm_shell::pending("review drag types");
+    "unavailable".into()
 }
 
 /// `<project name>/<context-menu label>`, percent-encoded, on Home.
@@ -662,7 +961,15 @@ fn review_steps(points: &[Point<Pixels>], paths: Option<Vec<PathBuf>>) -> Vec<Pl
 /// frame, so each event meets the hitboxes the last frame drew.
 #[cfg(debug_assertions)]
 fn review_key(key: &str, cx: &mut App) {
-    let Some(&(_, handle)) = cx.default_global::<Entries>().editors.first() else {
+    // The window holding the keyboard (a sign-in or What's New card takes
+    // it from the editor); else the first editor.
+    let target = cx.windows().into_iter().find(|handle| {
+        handle
+            .update(cx, |_, window, _| window.is_window_active())
+            .unwrap_or(false)
+    });
+    let fallback = || cx.default_global::<Entries>().editors.first().map(|e| e.1);
+    let Some(handle) = target.or_else(fallback) else {
         return;
     };
     let Ok(keystroke) = gpui::Keystroke::parse(key) else {
@@ -712,12 +1019,20 @@ mod tests {
     #[test]
     fn finder_files_and_links_are_admitted_and_others_explained() {
         let mut queue = EntryQueue::default();
-        assert_eq!(admit(&mut queue, "file:///tmp/Launch%20Film.pmv"), None);
-        assert_eq!(admit(&mut queue, "file:///tmp/Launch%20Film.PMV"), None);
+        #[cfg(not(windows))]
+        let launch = "file:///tmp/Launch%20Film";
+        #[cfg(windows)]
+        let launch = "file:///C:/tmp/Launch%20Film";
+        assert_eq!(admit(&mut queue, &format!("{launch}.pmv")), None);
+        assert_eq!(admit(&mut queue, &format!("{launch}.PMV")), None);
         assert_eq!(admit(&mut queue, "powermove://auth?state=s&token=t"), None);
         assert_eq!(queue.pending(), (1, 2));
+        #[cfg(not(windows))]
+        let notes = "file:///tmp/notes.txt";
+        #[cfg(windows)]
+        let notes = "file:///C:/tmp/notes.txt";
         assert_eq!(
-            admit(&mut queue, "file:///tmp/notes.txt"),
+            admit(&mut queue, notes),
             Some("Powermove opens Powermove projects (.pmv files).")
         );
         for link in [

@@ -2,11 +2,11 @@
 //! inspection/resume. This never replaces a profile or converts native work back
 //! to Electron. No Restore UI or reverse migration is exposed.
 use crate::{Checkpoint, disk};
+use pm_native_migrate::platform::OpenOptionsPm;
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use std::{
-    fs::{self, File, OpenOptions},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    fs::{self, OpenOptions},
     path::Path,
 };
 
@@ -40,10 +40,17 @@ pub fn restore_checkpoint(
     );
     let parent = destination.parent().context("restore needs a parent")?;
     let parent_meta = fs::symlink_metadata(parent)?;
+    // Windows: a folder in the user's profile is theirs and private to them;
+    // there is no owner or mode to compare.
+    #[cfg(unix)]
+    let private = {
+        use std::os::unix::fs::MetadataExt;
+        parent_meta.uid() == unsafe { libc::geteuid() } && parent_meta.mode() & 0o077 == 0
+    };
+    #[cfg(windows)]
+    let private = !parent_meta.file_type().is_symlink();
     ensure!(
-        parent_meta.is_dir()
-            && parent_meta.uid() == unsafe { libc::geteuid() }
-            && parent_meta.mode() & 0o077 == 0,
+        parent_meta.is_dir() && private,
         "restore parent must be an existing private directory owned by this user"
     );
     let name = destination
@@ -56,8 +63,8 @@ pub fn restore_checkpoint(
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .private()
+        .nofollow()
         .open(parent.join(format!(".{name}.checkpoint-restore.lock")))?;
     lease
         .try_lock_exclusive()
@@ -116,14 +123,18 @@ pub fn restore_checkpoint(
         "restore destination appeared during copy"
     );
     publish_directory(&stage, &destination)?;
-    File::open(parent)?.sync_all()?;
+    pm_native_migrate::platform::open_dir(parent)?.sync_all()?;
     Ok(restored)
 }
 
 /// Exclusive directory publication; a final-name race must never replace even
 /// an empty foreign directory. Unsupported filesystems fail and retain staging.
 fn publish_directory(source: &Path, destination: &Path) -> Result<()> {
+    #[cfg(windows)]
+    return Ok(pm_native_migrate::platform::rename_exclusive(source, destination)?);
+    #[cfg(not(windows))]
     let source = std::ffi::CString::new(source.as_os_str().as_encoded_bytes())?;
+    #[cfg(not(windows))]
     let destination = std::ffi::CString::new(destination.as_os_str().as_encoded_bytes())?;
     #[cfg(target_os = "macos")]
     let result = {
@@ -147,7 +158,7 @@ fn publish_directory(source: &Path, destination: &Path) -> Result<()> {
             libc::RENAME_NOREPLACE,
         )
     };
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     anyhow::bail!("exclusive checkpoint directory publication unavailable");
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {

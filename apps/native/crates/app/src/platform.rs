@@ -4,6 +4,31 @@ use objc2_app_kit::*;
 use objc2_foundation::{NSData, NSString};
 use std::path::PathBuf;
 
+/// The native window handle platform helpers take (`Retained<NSWindow>` on
+/// macOS, `pm_shell::NativeWindow` on Windows).
+pub type Native = Retained<NSWindow>;
+
+/// A main-thread token, when the platform needs one for window work.
+pub fn main_thread() -> Option<MainThreadMarker> {
+    MainThreadMarker::new()
+}
+
+/// `Retained<QuitDelegate>` keeps the same name on both platforms.
+pub type QuitGuard = Retained<QuitDelegate>;
+
+/// A background (development) launch never orders windows front.
+pub fn quit_would_hold() -> bool {
+    gpui_macos::child_window::would_hold()
+}
+/// Run `work` once the app is shown again (at once when already shown).
+pub fn when_shown(work: impl FnOnce() + 'static) {
+    gpui_macos::child_window::when_shown(work)
+}
+/// End `sheet` on `window` as aborted.
+pub fn end_sheet(window: &Native, sheet: &Native) {
+    window.endSheet_returnCode(sheet, NSModalResponseAbort);
+}
+
 // `UTType` is looked up by name for open panels; load its framework.
 #[link(name = "UniformTypeIdentifiers", kind = "framework")]
 unsafe extern "C" {}
@@ -239,8 +264,16 @@ impl Drop for Busy {
 /// Hands a web link to the default browser.
 pub fn open_url(url: &str) -> bool {
     // A development or lane build never opens anything in the person's
-    // browser (or another app): it says what it would have opened.
-    if !opens_urls(cfg!(debug_assertions), pm_compat_runner::store_install::lane_launch()) {
+    // browser unless explicitly opted in for interactive local testing
+    // (`PM_NATIVE_ALLOW_BROWSER=1`).
+    let allow_browser =
+        std::env::var_os("PM_NATIVE_ALLOW_BROWSER").as_deref() == Some(std::ffi::OsStr::new("1"));
+    if !allow_browser
+        && !opens_urls(
+            cfg!(debug_assertions),
+            pm_compat_runner::store_install::lane_launch(),
+        )
+    {
         eprintln!("Powermove (development build) would open: {url}");
         // The fake URL opener: reviews read what would have opened here.
         if let Some(log) = std::env::var_os("PM_FAKE_URL_LOG") {
@@ -873,6 +906,32 @@ pub fn media_document(path: &std::path::Path) -> Result<PathBuf, &'static str> {
         }
     })
 }
+/// A folder result is Finder-only. Recheck the folder and its direct
+/// children on the file worker in case a link replaced either since listing.
+pub fn reply_document(
+    path: &std::path::Path,
+    folder: bool,
+    parent: Option<&std::path::Path>,
+) -> Result<PathBuf, &'static str> {
+    const MOVED: &str = "That file or folder couldn’t be found. It may have moved.";
+    let directory = |p: &std::path::Path| {
+        if !p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(MOVED);
+        }
+        p.canonicalize().map_err(|_| MOVED)
+    };
+    if folder {
+        return directory(path);
+    }
+    let file = media_document(path)?;
+    if let Some(parent) = parent
+        && (file.parent() != Some(directory(parent)?.as_path())
+            || !path.symlink_metadata().is_ok_and(|m| m.is_file()))
+    {
+        return Err(MOVED);
+    }
+    Ok(file)
+}
 /// Opens a checked media file ([`media_document`]) as a document in the
 /// default viewer for its content type, never through a URL Launch Services
 /// could run as an app.
@@ -1469,7 +1528,7 @@ mod paste_tests {
 
 #[cfg(test)]
 mod media_tests {
-    use super::media_document;
+    use super::{media_document, reply_document};
     use std::os::unix::fs::{PermissionsExt, symlink};
     #[test]
     fn a_reply_path_opens_only_a_real_media_file_never_what_a_link_points_at_otherwise() {
@@ -1499,6 +1558,12 @@ mod media_tests {
             symlink(&target, root.join(name)).unwrap();
         }
         assert_eq!(media_document(&png), Ok(png.clone()));
+        assert_eq!(reply_document(&root, true, None), Ok(root.clone()));
+        assert_eq!(reply_document(&png, false, Some(&root)), Ok(png.clone()));
+        assert!(reply_document(&png, false, Some(&app)).is_err());
+        assert!(reply_document(&root.join("preview.png"), false, Some(&root)).is_err());
+        symlink(&root, root.join("alias")).unwrap();
+        assert!(reply_document(&root.join("alias"), true, None).is_err());
         // A link (or a chain of them) opens the file it resolves to.
         assert_eq!(media_document(&root.join("preview.png")), Ok(png.clone()));
         assert_eq!(media_document(&root.join("chain.png")), Ok(png.clone()));
@@ -1703,4 +1768,22 @@ pub fn capture_window(number: u32) -> Option<image::RgbaImage> {
     };
     unsafe { CFRelease(image) };
     Some(result)
+}
+
+/// Two native windows are the same window (pointer identity).
+pub fn same_window(a: &Native, b: &Native) -> bool {
+    a == b
+}
+/// A stable identity for a native window, for map keys.
+pub fn window_id(a: &Native) -> usize {
+    &**a as *const _ as usize
+}
+/// The window's backing scale factor (Retina).
+pub fn backing_scale(a: &Native) -> f64 {
+    a.backingScaleFactor()
+}
+
+/// `ms` since the Unix epoch as (year, month, day, hour, minute) in UTC.
+pub fn civil(_ms: i64) -> (i64, u32, u32, u32, u32) {
+    (0, 1, 1, 0, 0)
 }

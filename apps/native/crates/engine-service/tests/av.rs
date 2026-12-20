@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 //! Numerical device-callback harness; not a physical speaker/scanout gate.
 use pm_engine_service::transport::{AvMeasurements, Transport};
 use pm_protocol::{

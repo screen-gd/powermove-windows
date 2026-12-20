@@ -1,22 +1,27 @@
-//! Faces in sampled frames, by the system's face detector (Vision's face
-//! rectangles): captions keep clear of them as they do of insets (w230: a
-//! band moved clear of an inset landed on the guest's mouth).
+//! Faces in sampled frames, by the system's face detector (Vision on macOS,
+//! Face Analysis on Windows): captions keep clear of them as they do of
+//! insets (w230: a band moved clear of an inset landed on the guest's mouth).
+#[cfg(target_os = "macos")]
 use objc2::{
     rc::{Allocated, Retained},
     runtime::{AnyClass, AnyObject, Bool},
 };
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
     CGImageByteOrderInfo,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSArray, NSDictionary, NSRect};
 
+#[cfg(target_os = "macos")]
 #[link(name = "Vision", kind = "framework")]
 unsafe extern "C" {}
 
 /// What a Vision rectangle request (faces, text) finds in one RGBA8 frame:
 /// `[x0, y0, x1, y1]` as fractions of the frame from the top left. Empty
 /// when the detector isn't there or fails.
+#[cfg(target_os = "macos")]
 fn in_frame(pixels: &[u8], w: u32, h: u32, request: &std::ffi::CStr) -> Vec<[f64; 4]> {
     let (w, h) = (w as usize, h as usize);
     if w < 16 || h < 16 || pixels.len() < w * h * 4 {
@@ -85,41 +90,73 @@ fn in_frame(pixels: &[u8], w: u32, h: u32, request: &std::ffi::CStr) -> Vec<[f64
     }
 }
 
-/// Faces across `frames` (RGBA8): one rectangle per face, the union of
-/// where it sat in the frames it was found in, largest first.
-/// Faces in one RGBA8 frame, as found (no merging across frames).
-pub(crate) fn in_one(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| in_frame(pixels, w, h, c"VNDetectFaceRectanglesRequest"))).unwrap_or_default()
-}
-/// People's upper bodies in one RGBA8 frame (head and shoulders): the
-/// subject of a shot where no face is found (w260: a speaker turned side-on).
-pub(crate) fn bodies_in_one(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        in_frame(pixels, w, h, c"VNDetectHumanRectanglesRequest")
-    }))
-    .unwrap_or_default()
-}
-pub fn detect(frames: &[(Vec<u8>, u32, u32)]) -> Vec<[f64; 4]> {
-    let found: Vec<[f64; 4]> = frames
-        .iter()
-        .flat_map(|(pixels, w, h)| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| in_frame(pixels, *w, *h, c"VNDetectFaceRectanglesRequest")))
-                .unwrap_or_default()
-        })
-        .collect();
-    merge(found)
+/// Faces in one RGBA8 frame, as found (no merging across frames). Windows
+/// detection failures are returned; macOS keeps Vision's empty-on-failure
+/// behavior.
+pub(crate) fn in_one(pixels: &[u8], w: u32, h: u32) -> Result<Vec<[f64; 4]>, String> {
+    #[cfg(windows)]
+    {
+        crate::vision_win::faces(pixels, w, h).map_err(|e| format!("{e:#}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| in_frame(pixels, w, h, c"VNDetectFaceRectanglesRequest"))).unwrap_or_default())
+    }
 }
 
-/// Text in each frame (Vision's text rectangles): the lines of text found,
-/// `[x0, y0, x1, y1]` fractions of the frame, per frame.
-pub fn text(frames: &[(Vec<u8>, u32, u32)]) -> Vec<Vec<[f64; 4]>> {
-    frames
-        .iter()
-        .map(|(pixels, w, h)| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| in_frame(pixels, *w, *h, c"VNDetectTextRectanglesRequest")))
-                .unwrap_or_default()
-        })
-        .collect()
+/// People's upper bodies in one RGBA8 frame (head and shoulders): the
+/// subject of a shot where no face is found (w260: a speaker turned side-on).
+/// Windows has no requested body detector, so it honestly returns none.
+pub(crate) fn bodies_in_one(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
+    #[cfg(windows)]
+    {
+        let _ = (pixels, w, h);
+        vec![]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            in_frame(pixels, w, h, c"VNDetectHumanRectanglesRequest")
+        }))
+        .unwrap_or_default()
+    }
+}
+
+/// Faces across `frames` (RGBA8): one rectangle per face, the union of
+/// where it sat in the frames it was found in, largest first.
+pub fn detect(frames: &[(Vec<u8>, u32, u32)]) -> Result<Vec<[f64; 4]>, String> {
+    let mut found = vec![];
+    for (pixels, w, h) in frames {
+        found.extend(in_one(pixels, *w, *h)?);
+    }
+    Ok(merge(found))
+}
+
+/// Text in each frame: the lines of text found, `[x0, y0, x1, y1]` fractions
+/// of the frame, per frame. Windows uses the same OCR boxes as caption
+/// verification; macOS keeps Vision's text rectangles.
+pub fn text(frames: &[(Vec<u8>, u32, u32)]) -> Result<Vec<Vec<[f64; 4]>>, String> {
+    #[cfg(windows)]
+    {
+        frames
+            .iter()
+            .map(|(pixels, w, h)| {
+                crate::vision_win::read(pixels, *w, *h)
+                    .map(|lines| lines.into_iter().map(|(_, b)| b).collect())
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(frames
+            .iter()
+            .map(|(pixels, w, h)| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| in_frame(pixels, *w, *h, c"VNDetectTextRectanglesRequest")))
+                    .unwrap_or_default()
+            })
+            .collect())
+    }
 }
 
 /// Overlapping rectangles become one (their union).
@@ -147,6 +184,6 @@ mod tests {
     fn overlapping_boxes_merge_and_a_blank_frame_has_no_faces() {
         let m = merge(vec![[0.1, 0.1, 0.3, 0.3], [0.2, 0.2, 0.4, 0.4], [0.7, 0.7, 0.8, 0.8]]);
         assert_eq!(m, vec![[0.1, 0.1, 0.4, 0.4], [0.7, 0.7, 0.8, 0.8]]);
-        assert!(detect(&[(vec![0; 64 * 64 * 4], 64, 64)]).is_empty());
+        assert!(detect(&[(vec![0; 64 * 64 * 4], 64, 64)]).unwrap().is_empty());
     }
 }

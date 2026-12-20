@@ -28,20 +28,65 @@ impl Host for Answers {
     }
 }
 
+/// Counts this process's Unix file descriptors.
+#[cfg(unix)]
 fn descriptors() -> usize {
     std::fs::read_dir("/dev/fd")
         .map(|dir| dir.count())
         .unwrap_or(0)
 }
 
+/// Counts this process's Windows handles.
+#[cfg(windows)]
+fn descriptors() -> usize {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+
+    let mut count = 0;
+    // SAFETY: the process handle is valid and the count is writable.
+    assert_ne!(
+        unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) },
+        0
+    );
+    count as usize
+}
+
 /// Bytes malloc holds for live allocations (RSS also counts what the
 /// allocator caches after a free, so it says nothing about leaks).
+#[cfg(target_os = "macos")]
 fn in_use() -> u64 {
     // SAFETY: an all-zero malloc_statistics_t is valid; a null zone means all.
     unsafe {
         let mut stats: libc::malloc_statistics_t = std::mem::zeroed();
         libc::malloc_zone_statistics(std::ptr::null_mut(), &mut stats);
         stats.size_in_use as u64
+    }
+}
+
+/// Counts live allocations on the Windows process heap used by the CRT.
+#[cfg(windows)]
+fn in_use() -> u64 {
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, GetLastError};
+    use windows_sys::Win32::System::Memory::{
+        GetProcessHeap, HeapLock, HeapUnlock, HeapWalk, PROCESS_HEAP_ENTRY,
+    };
+    use windows_sys::Win32::System::SystemServices::PROCESS_HEAP_ENTRY_BUSY;
+
+    // SAFETY: the heap is locked during enumeration, and the entry starts
+    // with a null lpData. The loop performs no heap allocations.
+    unsafe {
+        let heap = GetProcessHeap();
+        assert_ne!(HeapLock(heap), 0, "HeapLock");
+        let mut entry = PROCESS_HEAP_ENTRY::default();
+        let mut bytes = 0;
+        while HeapWalk(heap, &mut entry) != 0 {
+            if u32::from(entry.wFlags) & PROCESS_HEAP_ENTRY_BUSY != 0 {
+                bytes += u64::from(entry.cbData);
+            }
+        }
+        let error = GetLastError();
+        assert_ne!(HeapUnlock(heap), 0, "HeapUnlock");
+        assert_eq!(error, ERROR_NO_MORE_ITEMS, "HeapWalk");
+        bytes
     }
 }
 

@@ -383,18 +383,18 @@ pub fn merge_tool_defaults(tool: &mut Value, tool_kind: &str, patch: &Value) -> 
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiState {
     pub tool: Value,
-    pub timeline: Value,
+    pub timeline: Arc<Value>,
     pub viewer: Value,
     pub transport: Value,
-    pub session: Value,
+    pub session: Arc<Value>,
 }
 impl Default for UiState {
     fn default() -> Self {
         Self {
     tool: default_tool_state(),
-    timeline: parse(r#"{"graph":false,"pps":100,"scrollY":0,"scrollT":0,"keySelectionActive":false}"#).unwrap(),
+    timeline: Arc::new(parse(r#"{"graph":false,"pps":100,"scrollY":0,"scrollT":0,"keySelectionActive":false}"#).unwrap()),
     viewer: parse(r#"{"pan":[0,0],"zoom":1,"fit":true,"shown":0,"showControls":true,"activePath":null,"textSelection":null,"canvasTextEditing":null,"preview":null}"#).unwrap(),
-    transport: parse(r#"{"time":0,"playing":false}"#).unwrap(), session: Value::Object(Default::default()),
+    transport: parse(r#"{"time":0,"playing":false}"#).unwrap(), session: Arc::new(Value::Object(Default::default())),
 }
     }
 }
@@ -716,10 +716,10 @@ impl StateSnapshot {
                 } => {
                     if ![
                         &ui.tool,
-                        &ui.timeline,
+                        ui.timeline.as_ref(),
                         &ui.viewer,
                         &ui.transport,
-                        &ui.session,
+                        ui.session.as_ref(),
                     ]
                     .iter()
                     .all(|v| v.as_object().is_some())
@@ -787,6 +787,9 @@ impl StateSnapshot {
                 StateOp::Workspace { record, base } => {
                     upsert_workspace(Arc::make_mut(&mut next.settings), record, base.as_ref())?;
                 }
+                StateOp::WorkspaceCatalog { before, after, trash, deleted_at } => {
+                    apply_workspace_catalog(Arc::make_mut(&mut next.settings), &before, &after, &trash, deleted_at)?;
+                }
                 StateOp::ArchiveWorkspace { id, deleted_at } => {
                     let settings = Arc::make_mut(&mut next.settings);
                     let mut all = workspace_list(settings, "workspaces");
@@ -850,7 +853,7 @@ impl StateSnapshot {
     }
 }
 pub fn is_setting(key: &str) -> bool {
-    NATIVE_KEYS.contains(&key)
+    (NATIVE_KEYS.contains(&key) && key != "projectArchive")
         || (STATIC_KEYS.contains(&key)
             && !["projects", "projectTrash", "autosave", "takes"].contains(&key))
         || matches!(crate::library::parse_key(key), Some(crate::library::StoreKey::Dynamic { prefix, .. }) if matches!(prefix.as_str(), "agentModel" | "agentThreads" | "agentAttachment" | "ext"))
@@ -895,6 +898,51 @@ pub(crate) fn upsert_workspace(
     settings.insert("workspaces".into(), Value::Array(all));
     Ok(())
 }
+/// Apply control-plane catalog changes, including explicit undo of a create
+/// or delete. Ordinary upserts still cannot resurrect a foreign deletion.
+fn apply_workspace_catalog(
+    settings: &mut BTreeMap<String, Value>,
+    before: &[Value],
+    after: &[Value],
+    desired_trash: &[String],
+    deleted_at: f64,
+) -> Result<(), String> {
+    let mut stored = workspace_list(settings, "workspaces");
+    let mut trash = workspace_list(settings, "workspaceTrash");
+    for old in before {
+        let id = workspace_id(old).ok_or("A workspace needs an id")?;
+        if after.iter().any(|record| workspace_id(record) == Some(id)) { continue; }
+        if let Some(at) = stored.iter().position(|record| workspace_id(record) == Some(id)) {
+            // Do not remove a record changed by another writer after the checkpoint.
+            if stored[at] != *old { continue; }
+            let mut removed = stored.remove(at);
+            trash.retain(|record| workspace_id(record) != Some(id));
+            if desired_trash.iter().any(|wanted| wanted == id) {
+                if let Some(obj) = removed.as_object_mut() {
+                    obj.insert("deletedAt", Value::Number(deleted_at));
+                }
+                trash.insert(0, removed);
+            }
+        }
+    }
+    settings.insert("workspaces".into(), Value::Array(stored));
+    settings.insert("workspaceTrash".into(), Value::Array(trash));
+    for record in after {
+        let id = workspace_id(record).ok_or("A workspace needs an id")?;
+        let old = before.iter().find(|old| workspace_id(old) == Some(id));
+        if old == Some(record) { continue; }
+        if old.is_none() {
+            // An explicit addition (including undo of a deletion) is distinct
+            // from a delayed write to a workspace another window deleted.
+            let mut trash = workspace_list(settings, "workspaceTrash");
+            trash.retain(|record| workspace_id(record) != Some(id));
+            settings.insert("workspaceTrash".into(), Value::Array(trash));
+        }
+        upsert_workspace(settings, record.clone(), old)?;
+    }
+    Ok(())
+}
+
 /// Whether workspace `id` is in `workspaceTrash` and not in `workspaces`.
 pub(crate) fn trashed(settings: &BTreeMap<String, Value>, id: &str) -> bool {
     let has = |key: &str| {
@@ -1053,6 +1101,13 @@ pub enum StateOp {
         record: Value,
         base: Option<Value>,
     },
+    /// Explicit control-plane record changes, including undo/redo of catalog edits.
+    WorkspaceCatalog {
+        before: Vec<Value>,
+        after: Vec<Value>,
+        trash: Vec<String>,
+        deleted_at: f64,
+    },
     /// Moves a `workspaces` record to the front of `workspaceTrash`, stamped
     /// `deletedAt` (Unix ms), as v1's `WS.remove`.
     ArchiveWorkspace {
@@ -1177,9 +1232,9 @@ fn read_extension(record: &Value) -> Result<ExtensionEntry, String> {
 }
 
 impl UiState {
-    pub fn from_session(session: Value) -> Self {
+    pub fn from_session(session: impl Into<Arc<Value>>) -> Self {
         let mut ui = Self {
-            session,
+            session: session.into(),
             ..Default::default()
         };
         if let Some(timeline) = ui
@@ -1187,7 +1242,7 @@ impl UiState {
             .get("timeline")
             .filter(|v| v.as_object().is_some())
         {
-            ui.timeline = timeline.clone();
+            ui.timeline = Arc::new(timeline.clone());
         }
         if let Some(tool) = ui.session.get("tool").filter(|v| v.as_object().is_some()) {
             let mut normalized = tool.clone();
@@ -1215,7 +1270,7 @@ impl UiState {
     }
     pub fn to_session(&self) -> Value {
         let mut m = self.session.as_object().cloned().unwrap_or_default();
-        m.insert("timeline", self.timeline.clone());
+        m.insert("timeline", self.timeline.as_ref().clone());
         m.insert("tool", self.tool.clone());
         m.insert("view", self.viewer.clone());
         if let Some(time) = self.transport.get("time") {
@@ -1283,6 +1338,25 @@ mod workspace_tests {
             v(r#"[{"label":"B"}]"#)
         );
     }
+    #[test]
+    fn interface_workspace_catalog_changes_undo_redo_without_touching_other_records() {
+        let a = parse(r#"{"id":"a","name":"A"}"#).unwrap();
+        let b = parse(r#"{"id":"b","name":"B"}"#).unwrap();
+        let s = stage(&StateSnapshot::default(), vec![StateOp::Workspace { record:b.clone(),base:None }]);
+        let change = |before,after,trash| StateOp::WorkspaceCatalog {before,after,trash,deleted_at:1.};
+        let s = stage(&s,vec![change(vec![],vec![a.clone()],vec![])]);
+        assert_eq!(ids(&s,"workspaces"),["b","a"]);
+        let s = stage(&s,vec![change(vec![a.clone()],vec![],vec!["a".into()])]);
+        assert_eq!(ids(&s,"workspaces"),["b"]);
+        assert_eq!(ids(&s,"workspaceTrash"),["a"]);
+        let s = stage(&s,vec![change(vec![],vec![a.clone()],vec![])]);
+        assert_eq!(ids(&s,"workspaces"),["b","a"]);
+        assert!(ids(&s,"workspaceTrash").is_empty());
+        let s = stage(&s,vec![change(vec![a],vec![],vec![])]);
+        assert_eq!(ids(&s,"workspaces"),["b"]);
+        assert!(ids(&s,"workspaceTrash").is_empty());
+    }
+
     #[test]
     fn workspace_records_upsert_in_place_and_archive_to_the_trash_front() {
         let record =

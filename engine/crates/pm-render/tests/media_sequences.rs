@@ -154,7 +154,7 @@ fn offline_and_corrupt_media_are_named_failures_without_routing() {
 #[test]
 fn level_two_animation_frames_match_ffmpeg_zimg() {
     use std::process::Command;
-    let bin = std::path::PathBuf::from(std::env::var("PM_FFMPEG_DIR").unwrap()).join("bin/ffmpeg");
+    let bin = support::ffmpeg_tool("ffmpeg");
     let dir = std::env::temp_dir().join(format!("pm-animation-zimg-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut rows = Vec::new();
@@ -326,7 +326,7 @@ fn level_two_animation_frames_match_ffmpeg_zimg() {
 /// converter's exact settings with the same fixture.
 fn rendition_or_reencode(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
     use std::process::Command;
-    let bin = std::path::PathBuf::from(std::env::var("PM_FFMPEG_DIR").unwrap()).join("bin/ffmpeg");
+    let bin = support::ffmpeg_tool("ffmpeg");
     let evidence = std::env::var_os("PM_MEDIA_RENDITIONS").map(std::path::PathBuf::from);
     if let Some(e) = &evidence {
         e.join(name).join("native-source.webm")
@@ -380,8 +380,9 @@ fn persisted_rendition(name: &str) -> std::path::PathBuf {
     let base = std::env::var_os("PM_MEDIA_RENDITIONS")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Application Support/Powermove Engine Corpus/animation-renditions")
+            support::corpus_root()
+                .expect("private corpus root or PM_MEDIA_RENDITIONS")
+                .join("animation-renditions")
         });
     let path = base.join(name).join("native-source.webm");
     assert!(
@@ -562,8 +563,7 @@ fn sequence_movie_at(
     rate: &str,
     codec: &[&str],
 ) -> std::path::PathBuf {
-    let ffmpeg =
-        std::path::PathBuf::from(std::env::var_os("PM_FFMPEG_DIR").unwrap()).join("bin/ffmpeg");
+    let ffmpeg = support::ffmpeg_tool("ffmpeg");
     let out = sequence.frames.parent().unwrap().join(name);
     let status = std::process::Command::new(ffmpeg)
         .args([
@@ -649,14 +649,7 @@ fn an_in_place_sequence_is_trimmed_retimed_reversed_and_remapped_to_the_exact_fi
     let proxy = sequence_movie(
         &sequence,
         "proxy.mov",
-        &[
-            "-c:v",
-            "prores_videotoolbox",
-            "-profile:v",
-            "4444",
-            "-pix_fmt",
-            "p416le",
-        ],
+        support::prores_4444_encoder_args(),
     );
     let base = json!({"asset":"clip","w":16,"h":16,"fit":"stretch"});
     let with = |pairs: &[(&str, serde_json::Value)]| {
@@ -752,14 +745,7 @@ fn a_conformed_sequence_and_its_proxy_show_the_same_file() {
         &sequence,
         "proxy.mov",
         "24",
-        &[
-            "-c:v",
-            "prores_videotoolbox",
-            "-profile:v",
-            "4444",
-            "-pix_fmt",
-            "p416le",
-        ],
+        support::prores_4444_encoder_args(),
     );
     // A 24 fps sequence conformed to 24/1 at speed 0.9: composition frame 1
     // (1/24 s) is source 0.0375 s, 0.9 of a frame: frame 2 has not started,
@@ -813,12 +799,22 @@ fn a_conformed_sequence_and_its_proxy_show_the_same_file() {
 /// in frames that draw cards; any other render fails naming the file.
 #[test]
 fn an_unreadable_or_resized_sequence_frame_shows_its_card() {
-    use std::os::unix::fs::PermissionsExt;
     let sequence = coded_sequence();
     let file = |n: u32| sequence.frames.join(format!("shot.{n:04}.png"));
     let bytes = std::fs::read(file(2)).unwrap();
     std::fs::write(file(2), &bytes[..bytes.len() / 2]).unwrap();
-    std::fs::set_permissions(file(3), std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Not permitted: no read permission on Unix; on Windows, held open
+    // with no sharing, so every other open fails.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file(3), std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    #[cfg(windows)]
+    let locked = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(file(3)).unwrap()
+    };
     std::fs::remove_file(file(4)).unwrap();
     // Frame 5 rendered again at another size.
     {
@@ -907,7 +903,13 @@ fn an_unreadable_or_resized_sequence_frame_shows_its_card() {
             "{t}: {failures:?}"
         );
     }
-    std::fs::set_permissions(file(3), std::fs::Permissions::from_mode(0o644)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file(3), std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(windows)]
+    drop(locked);
 }
 
 /// An uncompressed little-endian 16-bit RGBA TIFF whose alpha is
@@ -968,8 +970,7 @@ fn associated_tiff(path: &std::path::Path, w: u32, h: u32, rgba: [u16; 4]) {
 fn an_associated_alpha_sequence_and_its_proxy_composite_alike() {
     use pm_protocol::priority::{ProxyFormat, ProxySize};
     let dir = tempfile::tempdir().unwrap();
-    let ffmpeg =
-        std::path::PathBuf::from(std::env::var_os("PM_FFMPEG_DIR").unwrap()).join("bin/ffmpeg");
+    let ffmpeg = support::ffmpeg_tool("ffmpeg");
     let exr = dir.path().join("exr");
     let tif = dir.path().join("tif");
     std::fs::create_dir(&exr).unwrap();
@@ -1034,7 +1035,7 @@ fn an_associated_alpha_sequence_and_its_proxy_composite_alike() {
                 format: ProxyFormat::ProResProxy,
                 size: ProxySize::Full,
                 ffmpeg: &ffmpeg,
-                ffprobe: &ffmpeg.with_file_name("ffprobe"),
+                ffprobe: &support::ffmpeg_tool("ffprobe"),
                 store: &store,
                 control: pm_proxy::GenerationControl {
                     cancel: &cancel,
@@ -1105,8 +1106,7 @@ fn an_hdr_still_sequence_and_its_proxy_draw_alike() {
     use pm_protocol::color::Transfer;
     use pm_protocol::priority::{ProxyFormat, ProxySize};
     let dir = tempfile::tempdir().unwrap();
-    let ffmpeg =
-        std::path::PathBuf::from(std::env::var_os("PM_FFMPEG_DIR").unwrap()).join("bin/ffmpeg");
+    let ffmpeg = support::ffmpeg_tool("ffmpeg");
     let stills = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/hdr-stills");
     for (name, signal) in [("pq", Transfer::Pq), ("hlg", Transfer::Hlg)] {
         let folder = dir.path().join(name);
@@ -1142,7 +1142,7 @@ fn an_hdr_still_sequence_and_its_proxy_draw_alike() {
                 format: ProxyFormat::ProResHq,
                 size: ProxySize::Full,
                 ffmpeg: &ffmpeg,
-                ffprobe: &ffmpeg.with_file_name("ffprobe"),
+                ffprobe: &support::ffmpeg_tool("ffprobe"),
                 store: &store,
                 control: pm_proxy::GenerationControl {
                     cancel: &cancel,

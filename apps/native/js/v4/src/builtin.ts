@@ -18,6 +18,7 @@ export type Capability =
   | "transitions"
   | "layers"
   | "toolbar"
+  | "toolbar.declare"
   | "toolbar.modify"
   | "toolbar.contributeAddItem"
   | "panelHeader"
@@ -115,6 +116,10 @@ export interface BuiltinEnv {
   media?: Media;
   /** Layer 6: Finder reveal, open files/URLs, and command execution. */
   shell?: Shell;
+  /** The viewer: skim it to a time, as a timeline's skimmer does. */
+  viewer?: Viewer;
+  /** Messages between extensions (a browser telling a timeline what to edit). */
+  messages?: Messages;
 }
 
 /** Context passed to `export function activate(ctx: ActivateContext)`. */
@@ -147,6 +152,8 @@ export interface ActivateContext {
   clipboard: Clipboard;
   media: Media;
   shell: Shell;
+  viewer: Viewer;
+  messages: Messages;
 }
 
 // ---- Layer 1: Shell & Window Chrome Hooks ------------------------------------
@@ -176,7 +183,14 @@ export interface ToolbarMenuItem {
 
 export interface ToolbarItem {
   id: string;
-  label: string;
+  /** Leave it out (with an `icon`) for an icon-only button; `tooltip` names it. */
+  label?: string;
+  /** Items sharing a group, in order, draw as one capsule of segments
+   * (Final Cut's toolbar clusters) instead of separate buttons. */
+  group?: string;
+  /** `"panels.<id>"`: the button is lit while that panel is in the window
+   * (a Browser or Inspector switch). */
+  stateKey?: string;
   /** SF Symbol name (e.g. "sparkles", "folder", "wand.and.stars"). */
   icon?: string;
   tooltip?: string;
@@ -220,7 +234,43 @@ export interface ToolbarAddItem {
   onClick: () => unknown;
 }
 
+/** The ordered native toolbar declaration, exclusively owned by the toolbar built-in or its fork. */
+export type ToolbarBuiltinId = ToolbarTarget | "settings";
+export interface ToolbarDeclarationAction {
+  id: string;
+  label: string;
+  icon?: string;
+  tooltip?: string;
+  command?: string;
+  args?: Json[];
+  enabled?: boolean;
+  selected?: boolean;
+  /** Follow native command availability or a checked menu command/current tool. */
+  enabledWhen?: string;
+  selectedWhen?: string;
+}
+export interface ToolbarDeclarationItem
+  extends Omit<ToolbarDeclarationAction, "label"> {
+  kind:
+    | `builtin:${ToolbarBuiltinId}`
+    | "button"
+    | "toggle"
+    | "segmented"
+    | "menu"
+    | "label"
+    | "space"
+    | "flexibleSpace"
+    | "group";
+  label?: string;
+  placement?: "leading" | "center" | "trailing";
+  /** Overrides the placement's centering behavior, not the array order. */
+  centered?: boolean;
+  visible?: boolean;
+  items?: ToolbarDeclarationAction[];
+}
+
 export interface Toolbar {
+  declare(items: ToolbarDeclarationItem[]): void;
   contribute(item: ToolbarItem): () => void;
   modify(target: ToolbarTarget, patch: ToolbarPatch): () => void;
   contributeAddItem(item: ToolbarAddItem): () => void;
@@ -466,19 +516,27 @@ export function normalizeToolState(raw: unknown): ToolState {
       ? (raw as Record<string, unknown>)
       : {};
   const defaults =
-    src.defaults && typeof src.defaults === "object" && !Array.isArray(src.defaults)
+    src.defaults &&
+    typeof src.defaults === "object" &&
+    !Array.isArray(src.defaults)
       ? (src.defaults as Record<string, unknown>)
       : {};
   const textRaw =
-    defaults.text && typeof defaults.text === "object" && !Array.isArray(defaults.text)
+    defaults.text &&
+    typeof defaults.text === "object" &&
+    !Array.isArray(defaults.text)
       ? (defaults.text as Record<string, unknown>)
       : {};
   const shapeRaw =
-    defaults.shape && typeof defaults.shape === "object" && !Array.isArray(defaults.shape)
+    defaults.shape &&
+    typeof defaults.shape === "object" &&
+    !Array.isArray(defaults.shape)
       ? (defaults.shape as Record<string, unknown>)
       : {};
   const penRaw =
-    defaults.pen && typeof defaults.pen === "object" && !Array.isArray(defaults.pen)
+    defaults.pen &&
+    typeof defaults.pen === "object" &&
+    !Array.isArray(defaults.pen)
       ? (defaults.pen as Record<string, unknown>)
       : {};
   const toolShape =
@@ -496,7 +554,10 @@ export function normalizeToolState(raw: unknown): ToolState {
       : "left";
 
   return {
-    tool: typeof src.tool === "string" && src.tool ? src.tool : DEFAULT_TOOL_STATE.tool,
+    tool:
+      typeof src.tool === "string" && src.tool
+        ? src.tool
+        : DEFAULT_TOOL_STATE.tool,
     toolShape,
     defaults: {
       text: {
@@ -522,11 +583,13 @@ export function normalizeToolState(raw: unknown): ToolState {
             : DEFAULT_TOOL_STATE.defaults.text.italic,
         align,
         tracking:
-          typeof textRaw.tracking === "number" && Number.isFinite(textRaw.tracking)
+          typeof textRaw.tracking === "number" &&
+          Number.isFinite(textRaw.tracking)
             ? textRaw.tracking
             : DEFAULT_TOOL_STATE.defaults.text.tracking,
         leading:
-          typeof textRaw.leading === "number" && Number.isFinite(textRaw.leading)
+          typeof textRaw.leading === "number" &&
+          Number.isFinite(textRaw.leading)
             ? textRaw.leading
             : DEFAULT_TOOL_STATE.defaults.text.leading,
       },
@@ -578,10 +641,9 @@ export function normalizeToolState(raw: unknown): ToolState {
   };
 }
 
-export function createToolClient(host: HostClient): Pick<
-  Tools,
-  "getState" | "setDefaults"
-> {
+export function createToolClient(
+  host: HostClient,
+): Pick<Tools, "getState" | "setDefaults"> {
   return {
     async getState() {
       const ack = await host.query("project", ["tool"]);
@@ -745,6 +807,7 @@ export type EditorEventName =
   | "document"
   | "layout"
   | "tool"
+  | "skimming"
   | "command"
   | "exportStart"
   | "exportComplete";
@@ -836,7 +899,10 @@ export interface ListDirResult {
 
 export interface Fs {
   homeDir(): Promise<string>;
-  listDir(path?: string, opts?: { includeHidden?: boolean }): Promise<ListDirResult>;
+  listDir(
+    path?: string,
+    opts?: { includeHidden?: boolean },
+  ): Promise<ListDirResult>;
   stat(path: string): Promise<FileStat | null>;
   exists(path: string): Promise<boolean>;
   readText(path: string, opts?: { maxBytes?: number }): Promise<string>;
@@ -909,7 +975,11 @@ export interface Shell {
   revealInFinder(path: string): Promise<void>;
   openPath(path: string): Promise<boolean>;
   openUrl(url: string): Promise<boolean>;
-  exec(program: string, args?: string[], opts?: ExecOptions): Promise<ExecResult>;
+  exec(
+    program: string,
+    args?: string[],
+    opts?: ExecOptions,
+  ): Promise<ExecResult>;
 }
 
 // ---- Existing v4 Interfaces --------------------------------------------------
@@ -1016,6 +1086,35 @@ export interface Themes {
   /** Asks to show this extension's theme, unless the person has chosen a
    * look; acts once per published source. `null` withdraws your request. */
   activate(id: string | null): void;
+}
+
+/** Messages between extensions, by channel: what one sends, every
+ * extension listening on that channel gets, at once. */
+export interface Messages {
+  send(channel: string, data?: Json): Promise<unknown>;
+  /** `from` is the sending panel's id. Returns a disposer. */
+  on(
+    channel: string,
+    handler: (data: Json, from: string) => unknown,
+  ): () => void;
+}
+
+/** The editor's viewer. */
+export interface Viewer {
+  /** Show the frame at `time` (composition seconds) without moving the
+   * playhead, as a timeline's skimmer does; `null` lets go (the viewer shows
+   * the playhead's frame again). Space plays from the skimmer while it is on. */
+  skim(time: number | null): Promise<unknown>;
+  /** The person's View ▸ Skimming and Audio Skimming choices, the ones the
+   * menu checks and the skimmer follows (`events.on("skimming")` hears them
+   * change). */
+  skimming(): Promise<{ skimming: boolean; audioSkimming: boolean }>;
+  /** Turns them on or off, as the menu does: one saved choice, the menu's
+   * checkmarks follow. A skim while skimming is off shows nothing. */
+  setSkimming(state: {
+    skimming?: boolean;
+    audioSkimming?: boolean;
+  }): Promise<unknown>;
 }
 
 export interface Commands {

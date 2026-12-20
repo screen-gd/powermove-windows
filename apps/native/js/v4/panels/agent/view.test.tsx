@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import type { Json } from "../../src/protocol";
 import type { ComponentChild } from "preact";
 import { createRoot, type Commit } from "../../src";
 import {
@@ -103,8 +104,10 @@ test("the empty thread starts at the top of the conversation above the pinned co
   expect(compactTitle.fontSize).toEqual({ token: "typography.title" });
   expect(compactTitle.lineHeight).toEqual({ token: "typography.dense_leading" });
   expect(byId(root, "agent-welcome").props.style.gap).toEqual({ token: "space.hair" });
-  expect(has(root, "Arrange my workspace")).toBe(true);
-  expect(byLabel(root, "Arrange my workspace").props.style.minHeight).toEqual({ token: "metrics.hit" });
+  // A short panel shows two whole suggestions, never a third sliced under
+  // the composer.
+  expect(has(root, "Arrange my workspace")).toBe(false);
+  expect(byLabel(root, "Shape the scene").props.style.minHeight).toEqual({ token: "metrics.hit" });
   await root.drive(scroll.id, "scroll", { value: { compact: false } });
   expect(byId(root, "agent-welcome-description")).toBeDefined();
   root.dispose();
@@ -157,6 +160,7 @@ test("focus order follows the thread bar, conversation and the composer's one ro
     "agent-model",
     "agent-effort",
     "agent-access",
+    "agent-capture",
     "agent-send",
   ]);
   expect(byId(root, "agent-conversation").props.label).toBe(
@@ -400,11 +404,8 @@ test("provider and model share one menu; effort and approvals each have their ow
     ["Auto", false],
     ["Full access", false],
   ]);
-  // "+": attachments only.
-  expect(asked[4]!.map((o) => o.label)).toEqual([
-    "Add Files…",
-    "Select Part of the Screen",
-  ]);
+  // "+": files only; capturing the window is its own button.
+  expect(asked[4]!.map((o) => o.label)).toEqual(["Add Files…"]);
   expect(actions).toEqual([
     { type: "setProvider", provider: "claude" },
     { type: "setModel", model: "gpt-6-mini", effort: "high" },
@@ -412,6 +413,13 @@ test("provider and model share one menu; effort and approvals each have their ow
     { type: "setAccess", access: "auto" },
     { type: "attach" },
   ]);
+  // The capture button, right after Approvals, picks a region.
+  const capture = byId(root, "agent-capture");
+  // A person's own click only: the agent can't capture their screen.
+  expect(capture.props.metadata).toEqual({ symbol: "composer.capture", userGestureOnly: true });
+  actions.length = 0;
+  await root.drive(capture.id, "click");
+  expect(actions).toEqual([{ type: "pickRegion" }]);
   // Full access highlights the composer's Approvals button in warning ink.
   p.snapshot.settings.access = "full";
   await root.render(
@@ -2228,7 +2236,7 @@ test("with Aero the composer is one row: \"+\", the split pill (the Aero mark an
   expect(segmented(root)).toEqual([]);
   const options = byId(root, "agent-options");
   const kids = options.children.map((id: number) => root.inspect().nodes.find((n) => n.id === id)!);
-  expect(kids.map((n: any) => n.props.id ?? null)).toEqual(["agent-add", "agent-chooser", "agent-access", null, "agent-send"]);
+  expect(kids.map((n: any) => n.props.id ?? null)).toEqual(["agent-add", "agent-chooser", "agent-access", "agent-capture", null, "agent-send"]);
   expect(byId(root, "agent-chooser").props.metadata).toEqual({ pill: "group" });
   const inside = (id: string) => {
     const part = byId(root, id);
@@ -3070,6 +3078,91 @@ test("Review Cuts: checks first, safe edits grouped by kind; open, Keep All and 
     { type: "cutRestore", id: "c2" },
     { type: "cutKeep", ids: ["c1", "c3"] },
   ]);
+  assertWire(commits);
+  root.dispose();
+});
+
+test("reply files stay flat until a folder is returned, with separate Finder actions", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
+  const files = Array.from({ length: 6 }, (_, i) => ({
+    kind: "video",
+    path: `/Movies/Clips/${i}.mp4`,
+    name: `${i}.mp4`,
+    remote: false,
+    width: 1080,
+    height: 1920,
+    thumbnail: "agent-thumb/0123456789abcdef0123456789abcdef",
+  }));
+  const render = (media: Json[]) =>
+    root.render(
+      <AgentView
+        publication={withRows([
+          turn()[0]!,
+          {
+            id: "history:r",
+            commandId: "r",
+            chosen: {},
+            open: false,
+            value: { role: "assistant", text: "Your clips are ready.", media },
+          },
+        ])}
+        send={(a) => actions.push(a)}
+      />,
+    );
+  await render(files);
+  expect(byId(root, "history:r-folder-0")).toBeUndefined();
+  expect(root.inspect().nodes.some((n) => n.text === "MP4 · 1080 × 1920")).toBe(
+    true,
+  );
+  const finder = byId(root, "history:r-media-1-reveal");
+  expect(finder.props.metadata).toMatchObject({ symbol: "finder" });
+  await root.drive(finder.id, "click");
+  await render([
+    { kind: "folder", path: "/Movies/Clips", name: "Clips", children: files },
+  ]);
+  const folder = "history:r-folder-0";
+  const token = () =>
+    (byId(root, "agent-conversation").props.metadata as Record<string, Json>)
+      .scrollToken;
+  const before = token();
+  expect(byId(root, folder + "-0")).toBeUndefined();
+  await root.drive(byId(root, folder).id, "click");
+  expect(byId(root, folder).props["aria-expanded"]).toBe(true);
+  expect(token()).toBe(before);
+  expect(
+    root
+      .inspect()
+      .nodes.some(
+        (n) =>
+          (n.props.metadata as { pmKit?: { rows?: number } } | undefined)?.pmKit
+            ?.rows === 4,
+      ),
+  ).toBe(true);
+  await root.drive(byId(root, folder + "-2").id, "click");
+  await root.drive(byId(root, folder + "-2-reveal").id, "click");
+  await root.drive(byId(root, folder + "-reveal").id, "click");
+  expect(actions).toEqual([
+    { type: "openMedia", path: files[1]!.path, reveal: true },
+    { type: "openMedia", path: files[2]!.path, reveal: false },
+    { type: "openMedia", path: files[2]!.path, reveal: true },
+    { type: "openMedia", path: "/Movies/Clips", reveal: true },
+  ]);
+  await root.drive(byId(root, folder).id, "click");
+  expect(byId(root, folder).props["aria-expanded"]).toBe(false);
+  await new Promise((resolve) => setTimeout(resolve, 280));
+  expect(byId(root, folder + "-0")).toBeUndefined();
+  expect(token()).toBe(before);
+  await render([
+    { kind: "folder", path: "/Movies/Empty", name: "Empty", children: [] },
+  ]);
+  expect(byId(root, folder).props["aria-expanded"]).toBeUndefined();
+  await root.drive(byId(root, folder).id, "click");
+  expect(actions.at(-1)).toEqual({
+    type: "openMedia",
+    path: "/Movies/Empty",
+    reveal: true,
+  });
   assertWire(commits);
   root.dispose();
 });

@@ -9,7 +9,10 @@ use gpui::{
     App, AppContext, Bounds, CursorStyle, Entity, Modifiers, MouseButton, MouseDownEvent,
     MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px,
 };
+#[cfg(target_os = "macos")]
 use gpui_macos::native_text::TextEvent;
+#[cfg(windows)]
+use crate::gpui_macos_win::native_text::TextEvent;
 use pm_engine_service::OverlayLine;
 use pm_kernel::{Call, Caller, HistoryCall, Request, SelectionCall};
 use std::{
@@ -4957,7 +4960,7 @@ fn double_clicking_group_in_viewer_focuses_it_and_empty_canvas_exits(cx: &mut Te
     native.insert("focusedGroup", pm_model::Value::from("g"));
     let mut tl = pm_model::Map::new();
     tl.insert("nativeModel", pm_model::Value::Object(native));
-    ui.timeline = pm_model::Value::Object(tl);
+    ui.timeline = std::sync::Arc::new(pm_model::Value::Object(tl));
     s.rig
         .kernel
         .state_transaction(pm_kernel::state::StateTransaction {

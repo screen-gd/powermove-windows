@@ -81,11 +81,14 @@ impl Controller {
             #[cfg(debug_assertions)]
             command if command.starts_with("reviewAppearance:") => {
                 use crate::appearance::{Mode, apply_later};
-                apply_later(match &command["reviewAppearance:".len()..] {
-                    "light" => Mode::Light,
-                    "dark" => Mode::Dark,
-                    _ => Mode::System,
-                });
+                apply_later(
+                    match &command["reviewAppearance:".len()..] {
+                        "light" => Mode::Light,
+                        "dark" => Mode::Dark,
+                        _ => Mode::System,
+                    },
+                    cx,
+                );
             }
             // Development builds: an event on a built-in panel's node, by
             // semantic id (`reviewPanel:<panel>:<event>:<semantic>`).
@@ -300,7 +303,7 @@ impl Controller {
     pub(crate) fn archive_extension_in(
         &mut self,
         id: String,
-        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        window: crate::platform::Native,
         confirm: bool,
         on_confirm: Option<Box<dyn FnOnce(&mut App)>>,
         cx: &mut Context<Self>,
@@ -364,7 +367,7 @@ impl Controller {
     fn account_window(
         &self,
         cx: &mut Context<Self>,
-    ) -> objc2::rc::Retained<objc2_app_kit::NSWindow> {
+    ) -> crate::platform::Native {
         self.builtins
             .windows
             .get("settings")
@@ -472,7 +475,12 @@ impl Controller {
         let kernel = self.kernel.clone();
         let owner = cx.entity();
         let library = cx.new(|cx| {
-            cx.observe(&owner, |_, _, cx| cx.notify()).detach();
+            cx.observe(&owner, |_, owner, cx| {
+                if owner.read(cx).home_shown() {
+                    cx.notify();
+                }
+            })
+            .detach();
             let mut library = ProjectLibrary::new(port, rx, tokens, sink, editor, kernel, cx);
             library.slot_owner = Some(owner.downgrade());
             library
@@ -755,6 +763,7 @@ impl Controller {
         // The timeline's playhead layers follow its place: none under Home.
         self.builtins.timeline_place = None;
         self.builtins.viewer_place = None;
+        self.builtins.gizmo_place = None;
         let library = self.library(cx)?;
         let active = self.session.as_ref().map(|s| s.project.clone());
         // Home's own thumbnails: the cache under this profile, and the frame

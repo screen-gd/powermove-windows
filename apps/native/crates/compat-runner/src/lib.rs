@@ -62,7 +62,51 @@ pub(crate) fn font_families() -> Vec<String> {
     out.dedup();
     out
 }
-#[cfg(not(target_os = "macos"))]
+/// The font families this PC has: DirectWrite's system collection, by each
+/// family's en-US name (else its first), sorted and deduplicated.
+#[cfg(windows)]
+pub(crate) fn font_families() -> Vec<String> {
+    use windows::Win32::Graphics::DirectWrite::*;
+    use windows::core::{BOOL, w};
+    // SAFETY: DirectWrite calls on owned interfaces; buffers are sized as it reports.
+    let names = unsafe {
+        let Ok(factory) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else {
+            return vec![];
+        };
+        let mut collection = None;
+        if factory
+            .GetSystemFontCollection(&mut collection, false)
+            .is_err()
+        {
+            return vec![];
+        }
+        let Some(collection) = collection else {
+            return vec![];
+        };
+        (0..collection.GetFontFamilyCount())
+            .filter_map(|i| {
+                let names = collection.GetFontFamily(i).ok()?.GetFamilyNames().ok()?;
+                let (mut index, mut exists) = (0, BOOL(0));
+                let _ = names.FindLocaleName(w!("en-us"), &mut index, &mut exists);
+                if !exists.as_bool() {
+                    index = 0;
+                }
+                let len = names.GetStringLength(index).ok()? as usize;
+                let mut buffer = vec![0u16; len + 1];
+                names.GetString(index, &mut buffer).ok()?;
+                Some(String::from_utf16_lossy(&buffer[..len]))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut out: Vec<String> = names
+        .into_iter()
+        .filter(|name| !name.is_empty() && !name.starts_with('.'))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) fn font_families() -> Vec<String> {
     vec![]
 }
@@ -86,16 +130,15 @@ pub(crate) fn limits_for(scope: &str) -> Limits {
 /// about every few megabytes; 128 MiB cut that by two thirds, 256 MiB to
 /// almost none (runtime-v8 test `a_heap_given_room_…`).
 const EXPORT_SLICE: usize = 256 * 1024 * 1024;
-const WINDOW_SLICE: usize = 128 * 1024 * 1024;
+const WINDOW_SLICE: usize = 32 * 1024 * 1024;
 pub(crate) fn limits() -> Limits {
     Limits {
         heap_bytes: 1024 * 1024 * 1024,
         // The shipped bundle and a mirrored project start here; more comes
         // from the cage account as extensions and projects need it. V8 sizes
-        // its collections by this limit: a real project's 40 MiB mirror in a
-        // 32 MiB slice collected in full every few megabytes, ~100 times while
-        // loading and for the life of an export or playback.
-        initial_heap_bytes: 256 * 1024 * 1024,
+        // Start compact and grow dynamically via V8's near-heap-limit callback
+        // when a compat extension loads a large project mirror.
+        initial_heap_bytes: 32 * 1024 * 1024,
         external_bytes: 512 * 1024 * 1024,
         max_source_bytes: 256 * 1024 * 1024,
         max_host_ops: usize::MAX / 2,
@@ -117,7 +160,7 @@ pub(crate) fn pool(scope: &str, host: Arc<NativeHost>) -> Result<RuntimePool> {
             host: host.clone(),
             watchdog_hooks: host.clone(),
             engine: Some(host),
-            cache: CodeCache::new(32 * 1024 * 1024),
+            cache: CodeCache::new(4 * 1024 * 1024),
             admission: Admission::cage(),
         },
     )
@@ -2038,5 +2081,15 @@ mod page_style_tests {
             assert!(!page.contains("select.sel"));
             assert!(page.contains("document.documentElement.dataset.theme="));
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod font_family_tests {
+    #[test]
+    fn the_system_families_are_listed_sorted_and_unique() {
+        let families = super::font_families();
+        assert!(families.iter().any(|f| f == "Segoe UI"), "{families:?}");
+        assert!(families.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

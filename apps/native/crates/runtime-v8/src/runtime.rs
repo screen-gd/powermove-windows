@@ -141,7 +141,8 @@ impl Execution {
         let wall = self.started.elapsed().saturating_sub(self.blocked.total());
         match self
             .clock
-            .and_then(|(clock, start)| Some(clock.cpu()?.saturating_sub(start)))
+            .as_ref()
+            .and_then(|(clock, start)| Some(clock.cpu()?.saturating_sub(*start)))
         {
             Some(cpu) if wall < backstop => cpu.min(wall),
             _ => wall,
@@ -149,8 +150,12 @@ impl Execution {
     }
 }
 /// A thread's CPU time (user and system), readable from another thread.
-#[derive(Clone, Copy)]
-struct ThreadClock(#[cfg(target_os = "macos")] libc::mach_port_t);
+struct ThreadClock {
+    #[cfg(target_os = "macos")]
+    port: libc::mach_port_t,
+    #[cfg(windows)]
+    id: u32,
+}
 impl ThreadClock {
     /// The calling thread's clock.
     fn current() -> Option<Self> {
@@ -158,9 +163,18 @@ impl ThreadClock {
         {
             // SAFETY: the port of the calling thread, owned by its pthread.
             let port = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
-            (port != 0).then_some(Self(port))
+            (port != 0).then_some(Self { port })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetCurrentThreadId() -> u32;
+            }
+            let id = unsafe { GetCurrentThreadId() };
+            (id != 0).then_some(Self { id })
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         None
     }
     fn cpu(&self) -> Option<Duration> {
@@ -172,7 +186,7 @@ impl ThreadClock {
                 let mut info: libc::thread_basic_info = std::mem::zeroed();
                 let mut count = libc::THREAD_BASIC_INFO_COUNT;
                 let status = libc::thread_info(
-                    self.0,
+                    self.port,
                     libc::THREAD_BASIC_INFO as libc::thread_flavor_t,
                     (&raw mut info).cast(),
                     &mut count,
@@ -186,7 +200,54 @@ impl ThreadClock {
             };
             (status == libc::KERN_SUCCESS).then(|| time(info.user_time) + time(info.system_time))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            type Handle = *mut c_void;
+            #[repr(C)]
+            #[derive(Default)]
+            struct FileTime {
+                low: u32,
+                high: u32,
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn OpenThread(access: u32, inherit: i32, id: u32) -> Handle;
+                fn GetThreadTimes(
+                    thread: Handle,
+                    creation: *mut FileTime,
+                    exit: *mut FileTime,
+                    kernel: *mut FileTime,
+                    user: *mut FileTime,
+                ) -> i32;
+                fn CloseHandle(object: Handle) -> i32;
+            }
+            const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+            // SAFETY: the handle is either null or owned here and closed before
+            // returning; the FILETIME pointers are valid, exclusive writes.
+            unsafe {
+                let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, self.id);
+                if thread.is_null() {
+                    return None;
+                }
+                let (mut creation, mut exit, mut kernel, mut user) = (
+                    FileTime::default(),
+                    FileTime::default(),
+                    FileTime::default(),
+                    FileTime::default(),
+                );
+                let ok = GetThreadTimes(
+                    thread, &mut creation, &mut exit, &mut kernel, &mut user,
+                ) != 0;
+                CloseHandle(thread);
+                if !ok {
+                    return None;
+                }
+                let ticks = |time: FileTime| ((time.high as u64) << 32) | time.low as u64;
+                Some(Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         None
     }
 }
@@ -850,6 +911,7 @@ impl Realm {
 pub struct RuntimePool {
     scope: String,
     realms: Mutex<HashMap<RealmKind, Weak<Inner>>>,
+    shared_builtin: Mutex<Option<Weak<crate::vm::SharedBuiltinIsolate>>>,
     config: Config,
 }
 #[derive(Clone)]
@@ -1087,6 +1149,7 @@ impl RuntimePool {
         Ok(Self {
             scope: scope.into(),
             realms: Default::default(),
+            shared_builtin: Mutex::new(None),
             config,
         })
     }
@@ -1108,16 +1171,55 @@ impl RuntimePool {
     ) -> Result<Realm> {
         let mut limits = self.config.limits.clone();
         limits.heap_bytes = crate::host::builtin_heap_bytes(panel);
-        self.start_realm_with(RealmKind::V4Extension(panel.into()), limits, Some(wake))
+        self.start_realm_with(RealmKind::V4Extension(panel.into()), limits, Some(wake), None)
+    }
+    /// Shipped built-in panels share a single V8 isolate per window, each with
+    /// its own isolated `v8::Context` and native host state. Eliminates ~15 MB
+    /// of V8 sandbox memory and 2 threads per built-in panel.
+    pub fn shared_builtin_panel_realm(
+        &self,
+        panel: &str,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Realm> {
+        let mut limits = self.config.limits.clone();
+        limits.heap_bytes = crate::host::builtin_heap_bytes(panel).max(512 * 1024 * 1024);
+        let shared = {
+            let mut slot = self.shared_builtin.lock().unwrap();
+            if let Some(existing) = slot.as_ref().and_then(Weak::upgrade) {
+                existing
+            } else {
+                let mut host_limits = limits.clone();
+                host_limits.initial_heap_bytes = 16 * 1024 * 1024;
+                host_limits.heap_bytes = 512 * 1024 * 1024;
+                let reservation = self
+                    .config
+                    .admission
+                    .reserve_waiting(HeapPlan::new(&host_limits).initial(), || true)?;
+                let created = Arc::new(crate::vm::SharedBuiltinIsolate::new(
+                    SnapshotKind::Extension,
+                    &host_limits,
+                    reservation,
+                )?);
+                *slot = Some(Arc::downgrade(&created));
+                created
+            }
+        };
+        self.start_realm_with(
+            RealmKind::V4Extension(panel.into()),
+            limits,
+            Some(wake),
+            Some(shared),
+        )
     }
     pub(crate) fn start_realm(&self, kind: RealmKind) -> Result<Realm> {
-        self.start_realm_with(kind, self.config.limits.clone(), None)
+        self.start_realm_with(kind, self.config.limits.clone(), None, None)
     }
     pub(crate) fn start_realm_with(
         &self,
         kind: RealmKind,
         limits: Limits,
         panel_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+        shared_builtin: Option<Arc<crate::vm::SharedBuiltinIsolate>>,
     ) -> Result<Realm> {
         let mut realms = self.realms.lock().unwrap();
         if let Some(inner) = realms
@@ -1153,7 +1255,7 @@ impl RuntimePool {
         let worker_kind = kind.clone();
         thread::Builder::new()
             .name("pm-v8-owner".into())
-            .spawn(move || worker(mailbox, control, name, worker_kind, config))
+            .spawn(move || worker(mailbox, control, name, worker_kind, config, shared_builtin))
             .map_err(|e| Error::Host(e.to_string()))?;
         realms.insert(kind.clone(), Arc::downgrade(&inner));
         Ok(Realm { inner })
@@ -1174,85 +1276,137 @@ impl RuntimePool {
 /// wait rather than starved.
 const BACKSTOP: u32 = 4;
 
-// One sleeping watchdog per owner, never a new thread per task or timer tick.
-struct WatchdogThread {
+// Single shared sleeping watchdog across all realms so idle realms do not
+// each hold a dedicated OS thread + TLS allocation.
+#[derive(Clone)]
+struct WatchdogSlot {
+    id: u64,
     control: Arc<Control>,
-    join: Option<thread::JoinHandle<()>>,
+    hooks: Arc<dyn WatchdogHooks>,
+    repeat: Duration,
+    notice_after: Duration,
+    backstop: Duration,
+}
+
+struct SharedWatchdog {
+    slots: Mutex<Vec<WatchdogSlot>>,
+    wake: Condvar,
+    next_id: AtomicU64,
+}
+
+impl SharedWatchdog {
+    fn notify(&self) {
+        let _guard = self.slots.lock().unwrap();
+        self.wake.notify_one();
+    }
+}
+
+fn shared_watchdog() -> &'static Arc<SharedWatchdog> {
+    static INSTANCE: std::sync::OnceLock<Arc<SharedWatchdog>> = std::sync::OnceLock::new();
+    INSTANCE.get_or_init(|| {
+        let watchdog = Arc::new(SharedWatchdog {
+            slots: Mutex::new(Vec::new()),
+            wake: Condvar::new(),
+            next_id: AtomicU64::new(1),
+        });
+        let wd = watchdog.clone();
+        let _ = thread::Builder::new()
+            .name("pm-v8-watchdog".into())
+            .spawn(move || {
+                loop {
+                    let snapshot: Vec<WatchdogSlot> = {
+                        let mut slots = wd.slots.lock().unwrap();
+                        while !slots
+                            .iter()
+                            .any(|s| s.control.active.lock().unwrap().is_some())
+                        {
+                            slots = wd.wake.wait(slots).unwrap();
+                        }
+                        let (slots, _) = wd
+                            .wake
+                            .wait_timeout(slots, Duration::from_millis(5))
+                            .unwrap();
+                        slots.clone()
+                    };
+                    for slot in snapshot {
+                        if slot.control.closing.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let mut active = slot.control.active.lock().unwrap();
+                        let Some(execution) = active.as_mut() else {
+                            continue;
+                        };
+                        if execution.cancellation.is_cancelled() {
+                            execution.handle.terminate_execution();
+                        }
+                        execution
+                            .handle
+                            .request_interrupt(vm::check_external, std::ptr::null_mut());
+                        // JS time only: waiting on the engine or kernel, or for a
+                        // CPU on a busy machine, is not a hang.
+                        let elapsed = execution.ran(slot.backstop);
+                        let notice = !execution.noticed && elapsed >= slot.notice_after;
+                        if notice {
+                            execution.noticed = true;
+                        }
+                        let prompt = elapsed >= execution.next_prompt;
+                        if prompt {
+                            execution.next_prompt = elapsed + slot.repeat;
+                        }
+                        let (generation, id, epoch) =
+                            (execution.generation.clone(), execution.id, execution.epoch);
+                        drop(active);
+                        if notice {
+                            slot.hooks.notice(&generation, id);
+                        }
+                        if prompt {
+                            let handle = slot
+                                .control
+                                .active
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .filter(|e| e.epoch == epoch)
+                                .map(|e| e.handle.clone());
+                            if let Some(handle) = handle {
+                                crate::vm::capture_culprit(&handle, &slot.control.culprit, id);
+                            }
+                        }
+                        if prompt && slot.hooks.prompt(&generation, id) == WatchdogDecision::Stop {
+                            let active = slot.control.active.lock().unwrap();
+                            if let Some(execution) = active.as_ref().filter(|e| e.epoch == epoch) {
+                                execution.cancellation.cancel();
+                                execution.handle.terminate_execution();
+                            }
+                        }
+                    }
+                }
+            });
+        watchdog
+    })
+}
+
+struct WatchdogThread {
+    id: u64,
+    control: Arc<Control>,
 }
 impl WatchdogThread {
     fn new(control: &Arc<Control>, config: &Config) -> Self {
-        let control = control.clone();
-        let watched = control.clone();
-        let hooks = config.watchdog_hooks.clone();
-        let repeat = config.watchdog.repeat;
-        let notice_after = config.watchdog.notice;
-        let backstop = config.watchdog.prompt * BACKSTOP;
-        let join = thread::spawn(move || {
-            loop {
-                let mut active = watched.active.lock().unwrap();
-                while active.is_none() && !watched.closing.load(Ordering::Acquire) {
-                    active = watched.wake.wait(active).unwrap();
-                }
-                if watched.closing.load(Ordering::Acquire) {
-                    break;
-                }
-                let (mut active, _) = watched
-                    .wake
-                    .wait_timeout(active, Duration::from_millis(5))
-                    .unwrap();
-                let Some(execution) = active.as_mut() else {
-                    continue;
-                };
-                if execution.cancellation.is_cancelled() {
-                    execution.handle.terminate_execution();
-                }
-                execution
-                    .handle
-                    .request_interrupt(vm::check_external, std::ptr::null_mut());
-                // JS time only: waiting on the engine or kernel, or for a
-                // CPU on a busy machine, is not a hang.
-                let elapsed = execution.ran(backstop);
-                let notice = !execution.noticed && elapsed >= notice_after;
-                if notice {
-                    execution.noticed = true;
-                }
-                let prompt = elapsed >= execution.next_prompt;
-                if prompt {
-                    execution.next_prompt = elapsed + repeat;
-                }
-                let (generation, id, epoch) =
-                    (execution.generation.clone(), execution.id, execution.epoch);
-                drop(active);
-                if notice {
-                    hooks.notice(&generation, id);
-                }
-                if prompt {
-                    // Who is running: the innermost extension module on the
-                    // stack, read inside the running JS (any hang: a raster
-                    // override, an event, a timer, a command).
-                    let handle = watched
-                        .active
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .filter(|e| e.epoch == epoch)
-                        .map(|e| e.handle.clone());
-                    if let Some(handle) = handle {
-                        crate::vm::capture_culprit(&handle, &watched.culprit, id);
-                    }
-                }
-                if prompt && hooks.prompt(&generation, id) == WatchdogDecision::Stop {
-                    let active = watched.active.lock().unwrap();
-                    if let Some(execution) = active.as_ref().filter(|e| e.epoch == epoch) {
-                        execution.cancellation.cancel();
-                        execution.handle.terminate_execution();
-                    }
-                }
-            }
-        });
+        let wd = shared_watchdog();
+        let id = wd.next_id.fetch_add(1, Ordering::Relaxed);
+        let slot = WatchdogSlot {
+            id,
+            control: control.clone(),
+            hooks: config.watchdog_hooks.clone(),
+            repeat: config.watchdog.repeat,
+            notice_after: config.watchdog.notice,
+            backstop: config.watchdog.prompt * BACKSTOP,
+        };
+        wd.slots.lock().unwrap().push(slot);
+        wd.wake.notify_one();
         Self {
-            control,
-            join: Some(join),
+            id,
+            control: control.clone(),
         }
     }
 }
@@ -1260,9 +1414,9 @@ impl Drop for WatchdogThread {
     fn drop(&mut self) {
         self.control.closing.store(true, Ordering::Release);
         self.control.wake.notify_all();
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        let wd = shared_watchdog();
+        wd.slots.lock().unwrap().retain(|s| s.id != self.id);
+        wd.wake.notify_one();
     }
 }
 struct Guard {
@@ -1290,11 +1444,15 @@ impl Guard {
             cancellation: cancellation.clone(),
             started: Instant::now(),
             blocked: vm.blocked(),
-            clock: ThreadClock::current().and_then(|clock| Some((clock, clock.cpu()?))),
+            clock: ThreadClock::current().and_then(|clock| {
+                let cpu = clock.cpu()?;
+                Some((clock, cpu))
+            }),
             noticed: false,
             next_prompt: config.watchdog.prompt,
         });
         control.wake.notify_all();
+        shared_watchdog().notify();
         if control.closing.load(Ordering::Acquire) {
             cancellation.cancel();
             handle.terminate_execution();
@@ -1347,6 +1505,32 @@ impl Live {
             &hot,
             generation.clone(),
             reservation,
+        )?;
+        Ok(Self {
+            vm,
+            generation,
+            storage,
+            hot,
+            pins: Arc::new(()),
+            requests: vec![],
+            next_wake: None,
+        })
+    }
+    fn new_shared(
+        shared: Arc<crate::vm::SharedBuiltinIsolate>,
+        generation: Generation,
+        kind: &RealmKind,
+        config: &Config,
+        storage: Value,
+        hot: Value,
+    ) -> Result<Self> {
+        let vm = Vm::new_shared(
+            shared,
+            kind.snapshot_kind(),
+            config,
+            &storage,
+            &hot,
+            generation.clone(),
         )?;
         Ok(Self {
             vm,
@@ -1516,6 +1700,7 @@ impl Live {
                 error
             }
         })?;
+        let mut poll_us = 250u64;
         loop {
             if self.vm.task_cancelled() {
                 self.vm.handle().terminate_execution();
@@ -1531,7 +1716,8 @@ impl Live {
                 return Ok(value);
             }
             self.pump(config)?;
-            thread::sleep(Duration::from_millis(1));
+            thread::sleep(Duration::from_micros(poll_us));
+            poll_us = (poll_us * 2).min(4_000);
         }
     }
     fn commit(
@@ -1631,10 +1817,13 @@ fn worker(
     name: String,
     kind: RealmKind,
     config: Config,
+    shared_builtin: Option<Arc<crate::vm::SharedBuiltinIsolate>>,
 ) {
     let receiver = CloseMailbox(&mailbox);
     let notifier = Arc::downgrade(&mailbox);
-    let _watchdog = WatchdogThread::new(&control, &config);
+    let _watchdog = shared_builtin
+        .is_none()
+        .then(|| WatchdogThread::new(&control, &config));
     let pressure_sender = notifier.clone();
     // The governor tells every client its share at each rebalance (another
     // client came or went) with the level as it stands. Collecting at every
@@ -1658,22 +1847,37 @@ fn worker(
         realm: name.clone(),
         number: next_generation(),
     };
-    // Its heap, on its own thread: a full account makes this isolate wait its
-    // turn (the tasks sent meanwhile queue behind it) instead of refusing
-    // work someone asked for; closing the realm stops the wait.
-    let admitted = config
-        .admission
-        .reserve_waiting(HeapPlan::new(&config.limits).initial(), || {
-            !control.closing.load(Ordering::Acquire)
-        });
-    *control.admitted.lock().unwrap() = Some(admitted.as_ref().map(|_| ()).map_err(Clone::clone));
-    control.decided.notify_all();
-    let initial = admitted
-        .and_then(|reservation| {
+    let initial = if let Some(shared) = &shared_builtin {
+        *control.admitted.lock().unwrap() = Some(Ok(()));
+        control.decided.notify_all();
+        config.kernel.load_storage(&name).and_then(|storage| {
+            Live::new_shared(
+                shared.clone(),
+                generation,
+                &kind,
+                &config,
+                storage,
+                json!({}),
+            )
+        })
+    } else {
+        // Its heap, on its own thread: a full account makes this isolate wait its
+        // turn (the tasks sent meanwhile queue behind it) instead of refusing
+        // work someone asked for; closing the realm stops the wait.
+        let admitted = config
+            .admission
+            .reserve_waiting(HeapPlan::new(&config.limits).initial(), || {
+                !control.closing.load(Ordering::Acquire)
+            });
+        *control.admitted.lock().unwrap() =
+            Some(admitted.as_ref().map(|_| ()).map_err(Clone::clone));
+        control.decided.notify_all();
+        admitted.and_then(|reservation| {
             config.kernel.load_storage(&name).and_then(|storage| {
                 Live::new(generation, &kind, &config, storage, json!({}), reservation)
             })
-        });
+        })
+    };
     let mut current = initial;
     let mut retained: HashMap<u64, Live> = HashMap::new();
     // Set after work that grew a heap: an isolate idle this long gives back
@@ -1878,21 +2082,32 @@ fn worker(
                 }
                 let result = (|| -> Result<(Live, String)> {
                     let old = current.as_ref().map_err(Clone::clone)?;
-                    let reservation = config
-                        .admission
-                        .reserve(HeapPlan::new(&config.limits).initial())?;
                     let generation = Generation {
                         realm: name.clone(),
                         number: next_generation(),
                     };
-                    let mut candidate = Live::new(
-                        generation,
-                        &kind,
-                        &config,
-                        old.storage.clone(),
-                        old.hot.clone(),
-                        reservation,
-                    )?;
+                    let mut candidate = if let Some(shared) = &shared_builtin {
+                        Live::new_shared(
+                            shared.clone(),
+                            generation,
+                            &kind,
+                            &config,
+                            old.storage.clone(),
+                            old.hot.clone(),
+                        )?
+                    } else {
+                        let reservation = config
+                            .admission
+                            .reserve(HeapPlan::new(&config.limits).initial())?;
+                        Live::new(
+                            generation,
+                            &kind,
+                            &config,
+                            old.storage.clone(),
+                            old.hot.clone(),
+                            reservation,
+                        )?
+                    };
                     let guard =
                         Guard::new(&candidate.vm, &candidate.generation, id, &config, &control);
                     let result = candidate
@@ -2012,7 +2227,7 @@ fn worker(
     control.disposed.store(true, Ordering::Release);
 }
 /// How long an isolate that grew waits without work before it trims.
-const IDLE_TRIM: Duration = Duration::from_secs(5);
+const IDLE_TRIM: Duration = Duration::from_secs(2);
 /// How often a realm collects at most while memory pressure lasts.
 const SUSTAINED_TRIM: Duration = Duration::from_secs(5);
 /// Orders memory pressure levels (`pm_memory::Pressure` has no order).

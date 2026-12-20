@@ -9,8 +9,6 @@
 //! exchange, its save and the refresh never interleave.
 use crate::cloud_human::{self, HumanGate};
 use gpui::{App, AsyncApp, Global};
-use objc2::rc::Retained;
-use objc2_app_kit::NSWindow;
 use pm_agents::inference::{Billing, BillingAnswer};
 use pm_compat_runner::store_install;
 use pm_services::{
@@ -105,6 +103,40 @@ impl Keychain {
             items,
         }
     }
+    /// The split the Mac makes: `profile-session` builds keep the session in
+    /// the profile (Credential Manager has no per-build access list to prompt
+    /// on, but a dev store keeps tests off the real account), shipped builds
+    /// use Credential Manager, and release builds also read the sessions the
+    /// first launch migrated.
+    #[cfg(windows)]
+    pub fn for_app(profile: &Path) -> Self {
+        if cfg!(feature = "profile-session") {
+            let id =
+                crate::platform::bundle_id().unwrap_or_else(|| "com.powermove.native.dev".into());
+            return Self::with_items(
+                format!("{id} Powermove Cloud"),
+                "session".into(),
+                None,
+                Box::new(ProfileItems::new(profile)),
+            );
+        }
+        let mut keychain = Self::named("Powermove Cloud", "session");
+        if !cfg!(debug_assertions) {
+            keychain.migrated = Some(profile.to_owned());
+        }
+        keychain
+    }
+    /// `<bundle id> <name>` / `account`.
+    #[cfg(windows)]
+    pub fn named(name: &str, account: &str) -> Self {
+        let id = crate::platform::bundle_id().unwrap_or_else(|| "com.powermove.native.dev".into());
+        Self::with_items(
+            format!("{id} {name}"),
+            account.into(),
+            None,
+            Box::new(keychain::Mac),
+        )
+    }
 }
 impl Keychain {
     /// Where the first launch put the shipped app's Cloud session, newest
@@ -181,22 +213,32 @@ impl Items for ProfileItems {
     }
     fn write(&mut self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
         use std::io::Write as _;
-        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
         let failed = |e: std::io::Error| format!("Couldn’t save the session ({})", e.kind());
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)
-            .map_err(failed)?;
-        std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(failed)?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&self.dir)
+                .map_err(&failed)?;
+            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(&failed)?;
+        }
+        #[cfg(windows)]
+        {
+            std::fs::create_dir_all(&self.dir).map_err(&failed)?;
+        }
         let file = self.file(service, account);
         let temp = file.with_extension(format!("{}.tmp", std::process::id()));
-        let written = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let written = options
             .open(&temp)
             .and_then(|mut f| {
                 f.write_all(bytes)?;
@@ -914,6 +956,8 @@ struct Cloud {
     /// Powermove refused the session this launch: the quiet "Your session
     /// ended" until the person signs in again.
     ended: bool,
+    /// The stored session has been looked at this launch.
+    checked: bool,
 }
 impl Global for Cloud {}
 /// The account's billing, as Settings › Account shows it.
@@ -993,6 +1037,7 @@ pub(crate) fn init_with(
         billing: Billed::default(),
         human,
         ended: false,
+        checked: false,
     });
     crate::transcription::set_account(std::sync::Arc::new(AeroAccount(
         cx.global::<Cloud>().worker.clone(),
@@ -1023,6 +1068,7 @@ pub(crate) fn init_with(
             cx.update(|cx| {
                 let cloud = cx.global_mut::<Cloud>();
                 cloud.signed_in = signed;
+                cloud.checked = true;
                 // Offline: the cached account stays for display.
                 if let Ok(account) = account {
                     cloud.account = account.or(cloud.account.take().filter(|_| signed));
@@ -1231,6 +1277,12 @@ fn share_plan(cx: &App) {
         && matches!(&cloud.billing.state, Some(Ok(Some(billing)))
             if billing.subscribed() && billing.status == Some(pm_agents::inference::Status::Active));
     pm_builtins::speech::set_plan(pm_builtins::speech::Plan { signed_in, aerolite });
+    // The plan is known once the session is looked at and, signed in, its
+    // billing read (offline counts): only then may an unset Cloud | Local
+    // choice move the profile's speech model.
+    if cloud.checked && (!signed_in || cloud.billing.state.is_some()) {
+        pm_builtins::speech::migrate(true);
+    }
 }
 /// Every editor republishes its built-ins, so Settings shows the change.
 fn changed(cx: &mut App) {
@@ -1547,7 +1599,7 @@ pub(crate) fn sign_in_available(cx: &App) -> bool {
 
 /// Settings › Account › Sign In…, Home's and the Store's: the sign-in sheet
 /// on `window` (`sign_in`, the first run's sign-in in a sheet).
-pub fn open_sign_in(window: Retained<NSWindow>, cx: &mut App) {
+pub fn open_sign_in(window: crate::platform::Native, cx: &mut App) {
     if cx.has_global::<Cloud>() {
         crate::sign_in::open(window, cx);
     }
@@ -1996,6 +2048,7 @@ pub fn billing_returned(status: &str, cx: &mut App) {
 }
 /// The app became active: while Checkout or the Portal is open, or when
 /// the plan was read a while ago, it is read again.
+#[cfg(target_os = "macos")]
 fn follow_activation(cx: &mut App) {
     use objc2_app_kit::NSApplicationDidBecomeActiveNotification;
     let (tx, rx) = async_channel::unbounded::<()>();
@@ -2015,6 +2068,34 @@ fn follow_activation(cx: &mut App) {
             )
     };
     std::mem::forget(token);
+    cx.spawn(async move |cx| {
+        while rx.recv().await.is_ok() {
+            cx.update(|cx| {
+                let Some(cloud) = cx.try_global::<Cloud>() else {
+                    return;
+                };
+                let stale = cloud
+                    .billing
+                    .read_at
+                    .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(300));
+                if cloud.billing.waiting.is_some() || stale {
+                    refresh_billing(cx);
+                }
+            });
+        }
+    })
+    .detach();
+}
+/// See the macOS variant: the foreground observer (`telemetry::on_foreground`)
+/// stands in for the application-active notification.
+#[cfg(windows)]
+fn follow_activation(cx: &mut App) {
+    let (tx, rx) = async_channel::unbounded::<()>();
+    crate::telemetry::on_foreground(move |f| {
+        if f.switched && f.ours {
+            let _ = tx.try_send(());
+        }
+    });
     cx.spawn(async move |cx| {
         while rx.recv().await.is_ok() {
             cx.update(|cx| {
@@ -2072,7 +2153,7 @@ pub fn set_remember(remember: bool, cx: &mut App) {
     }
 }
 /// Settings › Account › Delete Account…, after its confirmation.
-pub fn delete_account(owner: Retained<NSWindow>, cx: &mut App) {
+pub fn delete_account(owner: crate::platform::Native, cx: &mut App) {
     use crate::alert::{Alert, Button};
     let confirm = copy::delete_account();
     let rx = Alert::new(
@@ -2197,6 +2278,7 @@ mod billing_tests {
 #[cfg(test)]
 mod profile_session_tests {
     use super::{Items as _, Keychain, ProfileItems, Vault as _};
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     /// The profile store keeps the session owner-only, reads back what it
@@ -2218,6 +2300,7 @@ mod profile_session_tests {
             Some(&br#"{"token":"two"}"#[..])
         );
         let dir = profile.path().join("cloud/secrets");
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
             0o700
@@ -2227,6 +2310,7 @@ mod profile_session_tests {
             .map(|e| e.unwrap().path())
             .collect();
         assert_eq!(files.len(), 1, "one file, no temp left: {files:?}");
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777,
             0o600
@@ -2244,4 +2328,214 @@ mod profile_session_tests {
         assert_eq!(vault.read().unwrap(), None);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }
+}
+
+/// Windows Credential Manager generic credentials, one per `{service}/{account}`
+/// target. A secret over the 2560-byte blob limit splits across
+/// `{service}/{account}/{n}` parts (the blob itself only on `[0]`); `delete`
+/// removes the base target and every part.
+#[cfg(windows)]
+pub(crate) mod keychain {
+    use windows::Win32::Foundation::ERROR_NOT_FOUND;
+    use windows::Win32::Security::Credentials::*;
+    use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows::core::{HRESULT, PCWSTR, PWSTR};
+
+    const BLOB_LIMIT: usize = CRED_MAX_CREDENTIAL_BLOB_SIZE as usize;
+
+    fn target(service: &str, account: &str, part: Option<usize>) -> Vec<u16> {
+        let name = match part {
+            None => format!("{service}/{account}"),
+            Some(i) => format!("{service}/{account}/{i}"),
+        };
+        name.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    /// Every Credential Manager call goes through here first. A development
+    /// build launched against the local fakes answers from their fake store,
+    /// and a missing or invalid fake-store setting refuses instead of falling
+    /// through to the real credentials (`pm_agents::edge::keychain_mode`).
+    fn fake() -> Option<Box<dyn pm_agents::edge::Secrets>> {
+        use pm_agents::edge::{KeychainMode, RefusedKeychain, keychain_mode};
+        let vars = std::env::vars().filter(|(k, _)| k.starts_with("PM_")).collect();
+        match keychain_mode(&vars) {
+            KeychainMode::Real => None,
+            KeychainMode::Fake(store) => Some(Box::new(store)),
+            KeychainMode::Refused(why) => Some(Box::new(RefusedKeychain(why))),
+        }
+    }
+    fn read_part(service: &str, account: &str, part: Option<usize>) -> Result<Option<Vec<u8>>, String> {
+        let name = target(service, account, part);
+        let mut credentials = std::ptr::null_mut();
+        let found = unsafe {
+            CredReadW(
+                PCWSTR::from_raw(name.as_ptr()),
+                CRED_TYPE_GENERIC,
+                None,
+                &mut credentials,
+            )
+        };
+        if let Err(error) = found {
+            if error.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) {
+                return Ok(None);
+            }
+            return Err(format!("Credential Manager read failed ({})", error.code().0));
+        }
+        if credentials.is_null() {
+            return Ok(None);
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (*credentials).CredentialBlob,
+                (*credentials).CredentialBlobSize as usize,
+            )
+            .to_vec()
+        };
+        unsafe { CredFree(credentials as *const _) };
+        Ok(Some(bytes))
+    }
+    pub fn read(service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+        use pm_agents::edge::Secrets as _;
+        if let Some(fake) = fake() {
+            return fake.read(service, account);
+        }
+        if let Some(bytes) = read_part(service, account, None)? {
+            return Ok(Some(bytes));
+        }
+        let mut bytes = Vec::new();
+        for i in 0.. {
+            match read_part(service, account, Some(i))? {
+                Some(part) => bytes.extend_from_slice(&part),
+                None if i == 0 => return Ok(None),
+                None => return Ok(Some(bytes)),
+            }
+        }
+        unreachable!()
+    }
+    fn delete_part(service: &str, account: &str, part: Option<usize>) -> Result<bool, String> {
+        let name = target(service, account, part);
+        let deleted = unsafe {
+            CredDeleteW(PCWSTR::from_raw(name.as_ptr()), CRED_TYPE_GENERIC, None)
+        };
+        match deleted {
+            Ok(()) => Ok(true),
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) => Ok(false),
+            Err(error) => Err(format!(
+                "Credential Manager delete failed ({})",
+                error.code().0
+            )),
+        }
+    }
+    pub fn delete(service: &str, account: &str) -> Result<(), String> {
+        use pm_agents::edge::Secrets as _;
+        if let Some(fake) = fake() {
+            return fake.delete(service, account);
+        }
+        delete_part(service, account, None)?;
+        for i in 0.. {
+            if !delete_part(service, account, Some(i))? {
+                break;
+            }
+        }
+        Ok(())
+    }
+    pub fn write(service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
+        use pm_agents::edge::Secrets as _;
+        if let Some(fake) = fake() {
+            return fake.write(service, account, bytes);
+        }
+        delete(service, account)?;
+        let parts: Vec<&[u8]> = bytes.chunks(BLOB_LIMIT).collect();
+        for (i, chunk) in parts.iter().enumerate() {
+            let mut name = target(
+                service,
+                account,
+                if parts.len() == 1 { None } else { Some(i) },
+            );
+            let credentials = CREDENTIALW {
+                LastWritten: unsafe { GetSystemTimeAsFileTime() },
+                Flags: CRED_FLAGS(0),
+                Type: CRED_TYPE_GENERIC,
+                TargetName: PWSTR::from_raw(name.as_mut_ptr()),
+                CredentialBlobSize: chunk.len() as u32,
+                CredentialBlob: chunk.as_ptr() as *mut _,
+                Persist: CRED_PERSIST_LOCAL_MACHINE,
+                ..CREDENTIALW::default()
+            };
+            unsafe {
+                CredWriteW(&credentials, 0)
+                    .map_err(|e| format!("Credential Manager write failed ({})", e.code().0))?;
+            }
+        }
+        Ok(())
+    }
+    /// The system credential store's `Items` (same name as the Mac's so
+    /// `provider_keys` and friends compile on either OS).
+    pub struct Mac;
+    impl super::Items for Mac {
+        fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+            read(service, account)
+        }
+        fn write(&mut self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
+            write(service, account, bytes)
+        }
+        fn delete(&mut self, service: &str, account: &str) -> Result<(), String> {
+            delete(service, account)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        const SERVICE: &str = "com.powermove.native.dev keychain-test";
+        const ACCOUNT: &str = "roundtrip";
+        #[test]
+        fn write_read_delete_roundtrip() {
+            roundtrip(SERVICE, ACCOUNT).unwrap();
+        }
+    }
+    /// The Credential Manager round-trip, shared by the unit test and the
+    /// `powermove://review/keychain` debug hook (the app test binary doesn't
+    /// build on Windows).
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn roundtrip(service: &str, account: &str) -> Result<(), String> {
+        delete(service, account)?;
+        if read(service, account)? != None {
+            return Err("read before write wasn't empty".into());
+        }
+        let small = b"session-token".to_vec();
+        write(service, account, &small)?;
+        if read(service, account)? != Some(small) {
+            return Err("small read-back differed".into());
+        }
+        // Over the 2560-byte blob limit: splits across …/0, …/1, …/2.
+        let big: Vec<u8> = (0..6 * 1024).map(|i| (i % 251) as u8).collect();
+        write(service, account, &big)?;
+        if read(service, account)? != Some(big) {
+            return Err("6KB read-back differed".into());
+        }
+        // Shrinking back leaves no part behind.
+        write(service, account, b"x")?;
+        if read(service, account)? != Some(b"x".to_vec()) {
+            return Err("shrunk read-back differed".into());
+        }
+        delete(service, account)?;
+        if read(service, account)? != None {
+            return Err("read after delete wasn't empty".into());
+        }
+        for i in 0..3 {
+            if read_part(service, account, Some(i))? != None {
+                return Err(format!("part {i} survived delete"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `powermove://review/keychain` on a development build: the Credential
+/// Manager round-trip against a throwaway service name, reported on stderr
+/// (the unit test doesn't build in this test binary).
+#[cfg(all(debug_assertions, windows))]
+pub(crate) fn review_keychain() {
+    let result = keychain::roundtrip("com.powermove.native.dev keychain-test", "roundtrip");
+    eprintln!("review: keychain roundtrip: {result:?}");
 }

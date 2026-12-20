@@ -9,7 +9,7 @@ use pm_kernel::{journal, persistence::DiskFormat, session::*, *};
 use pm_model::Value;
 use pm_model::ops::Op;
 use pm_model::patch::{Patch, PathPart};
-use std::os::unix::fs::MetadataExt;
+use pm_native_migrate::platform::{MetadataExt, lstat};
 use std::{fs, path::Path, time::SystemTime};
 
 fn value() -> Value {
@@ -109,7 +109,7 @@ struct OnDisk {
     changed: (i64, i64),
 }
 fn on_disk(path: &Path) -> OnDisk {
-    let meta = fs::symlink_metadata(path).unwrap();
+    let meta = lstat(path).unwrap();
     OnDisk {
         bytes: fs::read(path).unwrap(),
         inode: meta.ino(),
@@ -196,7 +196,7 @@ fn an_outside_write_then_save_writes() {
 #[test]
 fn a_file_changed_on_disk_then_save_writes() {
     // Touched: same bytes, a new modified time.
-    let root = TempDir::new("clean-save-touched");
+    let root = TempDir::documents("clean-save-touched");
     let (mut k, s) = fixture(&root);
     let path = root.path("project.pmv");
     let before = on_disk(&path);

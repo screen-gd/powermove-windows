@@ -319,6 +319,41 @@ fn a_click_survives_a_burst_of_panel_publications(cx: &mut TestAppContext) {
     assert_eq!(events(&view, &mut vcx), vec![(1, "click".to_owned())]);
 }
 
+/// A drawn canvas that skims (Final Cut's timeline): entering it and moving
+/// over it with no button down say where in it the pointer is, in its own
+/// points, beside `{ u, v }`. Without them every skim read its start.
+#[gpui::test]
+fn a_canvas_hovered_hears_where_the_pointer_is(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let ops = node_ops(
+        1,
+        0,
+        "canvas",
+        json!({"id":"strip","ops":[{"t":"rect","x":0,"y":0,"w":10,"h":10,"color":"#fff"}],"style":{"width":400,"height":100}}),
+        &["pointerenter", "pointermove", "pointerleave"],
+    );
+    let (view, mut vcx) = window(cx, &rig, synthetic(&rig, ops), Default::default());
+    vcx.run_until_parked();
+    let b = bounds(&mut vcx, "strip");
+    let at = b.origin + point(px(300.), px(40.));
+    vcx.simulate_mouse_move(at, None, Modifiers::none());
+    vcx.run_until_parked();
+    vcx.simulate_mouse_move(at + point(px(10.), px(0.)), None, Modifiers::none());
+    vcx.run_until_parked();
+    let log: Vec<(String, serde_json::Value)> = view.update(&mut vcx, |v, _| {
+        v.log.drain(..).map(|(_, e, d)| (e, d.value.unwrap_or_default())).collect()
+    });
+    let enter = log.iter().find(|(e, _)| e == "pointerenter").expect("an enter");
+    // The test platform reports the mouse at the window's corner when it
+    // draws; AppKit reports where it is. Either way the enter has a place.
+    assert!(enter.1["x"].is_number() && enter.1["width"].is_number(), "{log:?}");
+    let moved = log.iter().rfind(|(e, _)| e == "pointermove").expect("a hover move");
+    assert_eq!(moved.1["x"].as_f64().map(f64::round), Some(310.), "{log:?}");
+    assert_eq!(moved.1["width"].as_f64().map(f64::round), Some(400.));
+    assert!(moved.1["u"].as_f64().is_some_and(|u| (u - 0.775).abs() < 0.01), "{log:?}");
+}
+
 #[gpui::test]
 fn double_click_right_click_hover_wheel_and_pinch_reach_their_listeners(cx: &mut TestAppContext) {
     let rig = rig("viewer", 1);
@@ -3589,6 +3624,7 @@ fn conversation_page(rig: &Rig, rows: usize, tick: usize) -> Publication {
 
 /// Use the first frame drawn by each publication, before another layout can
 /// restore a row that was left out. The optional captures are those same frames.
+#[cfg(target_os = "macos")]
 #[test]
 fn streaming_conversation_never_paints_empty() {
     use gpui::HeadlessAppContext;
@@ -3866,18 +3902,23 @@ fn a_retheme_while_a_tree_compiles_shows_that_tree(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     let b = select("l1");
     let shown = b.surface.revision();
+    let before = view.read_with(&vcx, |v, _| v.shown());
     view.update(&mut vcx, |v, cx| {
         v.publish(b, cx);
-        v.retheme(
-            pm_design::Tokens::new(pm_design::Scheme::Light, Default::default()),
-            cx,
-        );
+        let tokens = pm_design::Tokens::new(pm_design::Scheme::Light, Default::default());
+        // The shell may render repeatedly before the preparation worker
+        // installs this table. Repeating the same retheme must not keep
+        // invalidating its in-flight compilation.
+        for _ in 0..64 {
+            v.retheme(tokens.clone(), cx);
+        }
     });
     let until = Instant::now() + Duration::from_secs(5);
     while Instant::now() < until && view.read_with(&vcx, |v, _| v.compiling()) {
         vcx.run_until_parked();
         std::thread::sleep(Duration::from_millis(2));
     }
+    assert_eq!(view.read_with(&vcx, |v, _| v.shown()), before + 2);
     assert_eq!(
         view.read_with(&vcx, |v, _| v.publication.surface.revision()),
         shown,
@@ -4073,4 +4114,252 @@ impl Render for EmptyView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
     }
+}
+
+#[gpui::test]
+fn reply_folder_follows_the_bottom_but_keeps_a_reader_in_history(cx: &mut TestAppContext) {
+    let rig = rig("agent", 1);
+    let _ = publication(&rig);
+    let page = |open: bool| {
+        let mut ops = node_ops(
+            1,
+            0,
+            "div",
+            json!({
+                "id":"agent-conversation", "metadata":{"scrollAnchor":"end","scrollToken":"same"},
+                "style":{"display":"flex","flexDirection":"column","overflow":"scroll"}
+            }),
+            &[],
+        );
+        ops.extend(node_ops(
+            2,
+            1,
+            "div",
+            json!({
+                "id":"earlier","style":{"height":900,"flexShrink":0}
+            }),
+            &[],
+        ));
+        ops.extend(node_ops(
+            3,
+            1,
+            "div",
+            json!({
+                "id":"reply","style":{"height":56,"flexShrink":0}
+            }),
+            &[],
+        ));
+        ops.extend(node_ops(4, 1, "div", json!({
+            "id":"folder","metadata":{"pmKit":{"agentFolder":open,"rows":3}},
+            "style":{"display":"flex","flexDirection":"column","flexShrink":0,"overflow":"hidden"}
+        }), &[]));
+        let mut page = synthetic(&rig, ops);
+        page.panel = "agent".into();
+        page
+    };
+    let (view, mut vcx) = window(cx, &rig, page(false), Default::default());
+    vcx.run_until_parked();
+    let before = bounds(&mut vcx, "reply").top();
+    let max_scroll = |vcx: &VisualTestContext| {
+        view.read_with(vcx, |v, _| f32::from(v.test_scroll_state(1).unwrap().2.y))
+    };
+    let collapsed = max_scroll(&vcx);
+    let height = 3. * tokens().metrics.agent_attachment;
+    let change = |vcx: &mut VisualTestContext, open| {
+        view.update(vcx, |v, cx| v.publish(page(open), cx));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let target = if open { height } else { 0. };
+        loop {
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+            let delta = max_scroll(vcx) - collapsed;
+            if !view.read_with(vcx, |v, _| v.compiling()) && (delta - target).abs() < 0.5 {
+                return;
+            }
+            assert!(Instant::now() < deadline, "folder grew by {delta}, expected {target}");
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    };
+    change(&mut vcx, true);
+    let rise = f32::from(before - bounds(&mut vcx, "reply").top());
+    assert!((rise - height).abs() < 1., "rise: {rise}");
+    view.update(&mut vcx, |v, cx| v.review_scroll_to(240., cx));
+    vcx.run_until_parked();
+    for open in [false, true] {
+        change(&mut vcx, open);
+        assert_eq!(
+            view.read_with(&vcx, |v, _| v.test_scroll_offset(1).unwrap().y),
+            px(-240.)
+        );
+    }
+}
+
+#[test]
+fn panel_layout_inputs_follow_the_published_tree() {
+    let mut ops = node_ops(1, 0, "div", json!({"metadata":{"menuAnchor":true}}), &[]);
+    ops.extend(node_ops(2, 1, "canvas", json!({"surface":"viewer"}), &[]));
+    ops.extend(node_ops(
+        3,
+        1,
+        "div",
+        json!({"metadata":{"pmKit":{"presence":true,"closing":true}}}),
+        &[],
+    ));
+    let mut surface = Surface::default();
+    surface
+        .apply(Commit {
+            base_revision: 0,
+            ops,
+        })
+        .unwrap();
+    let table = crate::v4_compile::TokenTable::with_controls(tokens(), Default::default());
+    let prepare =
+        |tree| crate::v4_compile::Prepared::new_for_panel(Arc::new(tree), "viewer", &table);
+    let before = prepare(surface.clone());
+    assert!(before.anchors.contains(&1));
+    assert_eq!(before.presences, vec![(3, false)]);
+    assert_eq!(
+        before.native_subtrees,
+        std::collections::HashSet::from([0, 1, 2])
+    );
+
+    surface
+        .apply(Commit {
+            base_revision: surface.revision(),
+            ops: vec![Op::Remove { id: 1 }],
+        })
+        .unwrap();
+    let after = prepare(surface);
+    assert!(after.anchors.is_empty());
+    assert!(after.presences.is_empty());
+    assert!(after.native_subtrees.is_empty());
+}
+
+/// Where each text block of a transcript starts in its message's quoted text:
+/// controls hold no quotable words, `quoteText` stands for the drawn words,
+/// and a message inside a message is part of both.
+#[test]
+fn quoted_blocks_are_placed_once_for_the_whole_tree() {
+    let mut ops = node_ops(1, 0, "div", json!({"metadata":{"quoteSource":"a"}}), &[]);
+    let text = |id: u64, parent: u64, words: &str| {
+        let mut ops = node_ops(id, parent, "text", json!({}), &[]);
+        ops.push(Op::SetText {
+            id,
+            text: words.into(),
+        });
+        ops
+    };
+    ops.extend(text(2, 1, "alpha"));
+    ops.extend(node_ops(3, 1, "div", json!({}), &["click"]));
+    ops.extend(text(4, 3, "control"));
+    ops.extend(node_ops(
+        5,
+        1,
+        "div",
+        json!({"metadata":{"quoteText":"beta"}}),
+        &[],
+    ));
+    ops.extend(text(6, 5, "be\u{200b}ta"));
+    ops.extend(node_ops(
+        7,
+        1,
+        "div",
+        json!({"metadata":{"quoteSource":"b"}}),
+        &[],
+    ));
+    ops.extend(text(8, 7, "gamma"));
+    ops.extend(text(9, 1, "delta"));
+    ops.extend(node_ops(
+        10,
+        3,
+        "div",
+        json!({"metadata":{"quoteSource":"c", "runs":[{"t":"inside", "b":true}]}}),
+        &[],
+    ));
+    let mut surface = Surface::default();
+    surface
+        .apply(Commit {
+            base_revision: 0,
+            ops,
+        })
+        .unwrap();
+    let surface = Arc::new(surface);
+    let table = crate::v4_compile::TokenTable::with_controls(tokens(), Default::default());
+    let prepared = crate::v4_compile::Prepared::new_for_panel(surface.clone(), "agent", &table);
+    let quotes = &prepared.quotes;
+    let placed = |id| {
+        let block = quotes.block(id)?;
+        Some((block.owner, block.offset, block.text.to_string()))
+    };
+    assert_eq!(placed(2), Some((1, 0, "alpha".into())));
+    assert_eq!(placed(4), None, "a control's words are not quoted");
+    assert_eq!(placed(6), Some((1, 6, "beta".into())));
+    assert_eq!(placed(8), Some((7, 0, "gamma".into())));
+    assert_eq!(placed(9), Some((1, 17, "delta".into())));
+    assert_eq!(placed(10), Some((10, 0, "inside".into())));
+    assert!(quotes.is_message(1));
+    assert_eq!(quotes.block(6).unwrap().indices.display(2), 5);
+    assert_eq!(quotes.text(1), "alpha\nbeta\ngamma\ndelta");
+    assert_eq!(quotes.text(7), "gamma");
+    let mut changed = (*surface).clone();
+    changed
+        .apply(Commit {
+            base_revision: surface.revision(),
+            ops: vec![Op::SetText {
+                id: 2,
+                text: "😀".into(),
+            }],
+        })
+        .unwrap();
+    let next = crate::v4_compile::Prepared::new_for_panel(Arc::new(changed), "agent", &table);
+    assert_eq!(next.quotes.block(6).unwrap().offset, 5);
+    assert_eq!(quotes.block(6).unwrap().offset, 6);
+    let other = crate::v4_compile::Prepared::new_for_panel(surface, "inspector", &table);
+    assert!(other.quotes.block(2).is_none());
+}
+
+/// Each block used to walk the whole message on every redraw. Exercise
+/// real frames and leave a wide margin for slower debug builds.
+#[gpui::test]
+fn a_long_reply_is_not_walked_again_for_every_block(cx: &mut TestAppContext) {
+    let rig = rig("agent", 1);
+    let _ = publication(&rig);
+    let mut ops = node_ops(
+        1,
+        0,
+        "div",
+        json!({"id":"quote-source-reply","metadata":{"quoteSource":"thread:reply"},
+            "style":{"display":"flex","flexDirection":"column"}}),
+        &["select"],
+    );
+    const BLOCKS: u64 = 1500;
+    for i in 0..BLOCKS {
+        let id = 2 + i;
+        ops.extend(node_ops(id, 1, "text", json!({}), &[]));
+        ops.push(Op::SetText {
+            id,
+            text: format!("Paragraph {i} of a long reply."),
+        });
+    }
+    let mut first = synthetic(&rig, ops);
+    first.panel = "agent".into();
+    let (view, mut vcx) = window(cx, &rig, first, Default::default());
+    vcx.run_until_parked();
+    let (before, prepared) = view.read_with(&vcx, |v, _| (v.renders, v.prepared.clone()));
+    assert_eq!(prepared.quotes.block(BLOCKS + 1).unwrap().owner, 1);
+    let frame = (0..3)
+        .map(|_| {
+            let started = Instant::now();
+            view.update(&mut vcx, |_, cx| cx.notify());
+            vcx.run_until_parked();
+            started.elapsed()
+        })
+        .min()
+        .unwrap();
+    view.read_with(&vcx, |v, _| {
+        assert!(v.renders >= before + 3);
+        assert!(std::rc::Rc::ptr_eq(&v.prepared, &prepared));
+    });
+    println!("a {BLOCKS}-block reply draws in {frame:?}");
+    assert!(frame < Duration::from_secs(1), "a frame took {frame:?}");
 }

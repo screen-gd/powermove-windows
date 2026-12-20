@@ -6,7 +6,9 @@ Upstream: crates.io `wgpu` 30.0.1 (git `40f4a34ebaf56f9a046231f54125ad046239d3f3
 and `apps/native/Cargo.toml` (the app and the engine's own tests run the same
 wgpu source). Each workspace's `Cargo.lock` then lists `wgpu` 30.0.1 without a
 registry source or checksum and with `pm-perf` among its dependencies.
-`wgpu-core`, `wgpu-hal` and `wgpu-types` are unchanged from crates.io.
+`wgpu-core` and `wgpu-types` are unchanged from crates.io. Both workspaces
+patch `wgpu-hal` to `../wgpu-hal` for its persistent DX12 shader cache; see
+`engine/third_party/wgpu-hal/POWERMOVE.md`.
 
 The only change: deterministic work counters (`pm-perf`, `docs/engine/perfbench.md`).
 

@@ -16,16 +16,22 @@ incremental = false
 debug = 0
 incremental = false
 
+# The inspector and easing tests measure interactive frame budgets. Optimize
+# this crate as the engine does for its timing tests, retaining debug checks.
+[profile.test.package.pm-builtins]
+opt-level = 2
+
 # Shipped app bundle binaries: thin-LTO, single codegen unit, line-table .dSYM
-# packed alongside, symbols stripped from the shipped Mach-O so crashes still
-# symbolicate via `atos -l`.
+# packed alongside. Debug info is stripped from the shipped Mach-O and function
+# names stay, so the hang watchdog and the panic hook name their frames as they
+# capture them (PostHog cannot symbolicate a `hang` event's text afterwards).
 [profile.dist]
 inherits = "release"
 lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
 split-debuginfo = "packed"
-strip = "symbols"
+strip = "debuginfo"
 
 # Release code with review links (`cfg(debug_assertions)`): the soak
 # (scripts/stability/soak.py) drives a release-optimised app through them.
@@ -36,10 +42,12 @@ strip = false
 
 # The engine's work counters (texture, buffer, pipeline and bind-group
 # creations, passes, draws, uploads, readbacks) reach a traced viewer's rows
-# through the same wgpu front crate the engine workspace builds with:
+# through the same wgpu front crate the engine workspace builds with, and
+# both workspaces patch wgpu-hal for its persistent DX12 shader cache:
 # engine/third_party/wgpu/POWERMOVE.md.
 [patch.crates-io]
 wgpu = { path = "../../engine/third_party/wgpu" }
+wgpu-hal = { path = "../../engine/third_party/wgpu-hal" }
 # GPUI's layout engine with taffy 0.14's measure cache: 0.13's measured every
 # level of nested flex columns again (vendor/taffy/POWERMOVE.md).
 taffy = { path = "vendor/taffy" }

@@ -481,6 +481,7 @@ pub(super) fn clean_with_manual(
     pinned: &BTreeSet<PathBuf>,
     idle: &impl Fn() -> bool,
 ) -> anyhow::Result<BTreeMap<Bucket, u64>> {
+    #[cfg(target_os = "macos")]
     anyhow::ensure!(
         objc2::MainThreadMarker::new().is_none(),
         "Storage cleanup needs a worker"
@@ -665,7 +666,9 @@ mod tests {
         fs::write(&fresh, vec![2u8; 8192]).unwrap();
         fs::write(&custom, vec![3u8; 8192]).unwrap();
         let now = SystemTime::now();
-        fs::File::open(&stale)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&stale)
             .unwrap()
             .set_modified(now - Duration::from_secs(600))
             .unwrap();
@@ -683,6 +686,7 @@ mod tests {
         assert!(custom.is_file(), "unrecognized user file must be kept");
     }
 
+    #[cfg(unix)]
     #[test]
     fn profile_hygiene_worker_protects_provider_state_and_linked_paths() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 //! Colour audit (w154): known code values carried through the whole chain a
 //! colourist uses — source decode, grade, scopes, export and viewer — and
 //! measured against values computed here from the published formulas, never

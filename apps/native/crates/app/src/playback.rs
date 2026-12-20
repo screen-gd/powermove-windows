@@ -1,10 +1,15 @@
 //! A native transport feed. This updates CALayers without notifying GPUI.
 use crate::session::Controller;
 use gpui::*;
+#[cfg(target_os = "macos")]
 use objc2::{MainThreadMarker, msg_send};
+#[cfg(target_os = "macos")]
 use objc2::{rc::Retained, runtime::AnyObject};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSPoint, NSRect, NSSize};
+#[cfg(target_os = "macos")]
 use pm_engine_service::layers::PlaybackLayers;
+#[cfg(target_os = "macos")]
 use std::{cell::RefCell, rc::Rc};
 /// When panels hear about the transport: every paused time change, and only
 /// the start and end of playback (S3: no GPUI repaint while playing).
@@ -71,25 +76,38 @@ pub(crate) fn viewer_readout_shown(placed: bool, header_hidden: bool, playing: b
 /// The native timecode layer's box: exactly the width of `00:00:00:00` in the
 /// timecode font (tabular digits, so every time fits), the slot the timeline's
 /// readout keeps for it, never over the frame rate beside it.
+#[cfg(target_os = "macos")]
 pub fn timecode_slot(t: &pm_design::Tokens) -> Slot {
-    let font = objc2_app_kit::NSFont::monospacedDigitSystemFontOfSize_weight(
-        t.typography.timecode as f64,
-        unsafe { objc2_app_kit::NSFontWeightMedium },
-    );
+    styled_timecode_slot(t, t.typography.timecode, 500.)
+}
+#[cfg(target_os = "macos")]
+fn timecode_font(size: f32, weight: f32) -> objc2::rc::Retained<objc2_app_kit::NSFont> {
+    use objc2_app_kit::*;
+    let weight = unsafe { match (weight / 100.).round() as u32 {
+        1 => NSFontWeightUltraLight, 2 => NSFontWeightThin, 3 => NSFontWeightLight,
+        4 => NSFontWeightRegular, 5 => NSFontWeightMedium, 6 => NSFontWeightSemibold,
+        7 => NSFontWeightBold, 8 => NSFontWeightHeavy, _ => NSFontWeightBlack,
+    }};
+    NSFont::monospacedDigitSystemFontOfSize_weight(size as f64, weight)
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn styled_timecode_slot(t: &pm_design::Tokens, size: f32, weight: f32) -> Slot {
+    let font = timecode_font(size, weight);
     let sample = objc2_foundation::NSString::from_str("00:00:00:00");
     let key: &objc2_foundation::NSString = unsafe { objc2_app_kit::NSFontAttributeName };
     let attributes = objc2_foundation::NSDictionary::<
         objc2_foundation::NSString,
         objc2::runtime::AnyObject,
     >::from_slices(&[key], &[&*font as &objc2::runtime::AnyObject]);
-    let size: NSSize = unsafe { msg_send![&*sample, sizeWithAttributes: &*attributes] };
+    let measured: NSSize = unsafe { msg_send![&*sample, sizeWithAttributes: &*attributes] };
     Slot {
-        w: size.width.ceil() as f32 + t.metrics.border,
-        h: (t.typography.timecode * t.typography.dense_leading).ceil(),
+        w: measured.width.ceil() as f32 + t.metrics.border,
+        h: (size * t.typography.dense_leading).ceil(),
     }
 }
 
 /// sRGB token colour as a CGColor (the type lives in objc2-core-graphics).
+#[cfg(target_os = "macos")]
 macro_rules! cg {
     ($color:expr) => {{
         let color: u32 = $color;
@@ -106,7 +124,12 @@ macro_rules! cg {
 /// A `width` pt outline just outside the composition frame (the viewer's
 /// Metal layer), shown only when the comp cannot be told from the surround.
 #[derive(Default)]
-pub struct FrameOutline(Option<Retained<AnyObject>>);
+#[cfg(target_os = "macos")]
+pub struct FrameOutline {
+    layer: Option<Retained<AnyObject>>,
+    last: Option<(usize, bool, u32, u32, [u64; 4])>,
+}
+#[cfg(target_os = "macos")]
 impl FrameOutline {
     pub fn show(&mut self, host: &pm_shell::Host, visible: bool, color: u32, width: f32) {
         let metal = host.viewer_layer();
@@ -119,13 +142,30 @@ impl FrameOutline {
     }
 
     fn show_on(&mut self, parent: *mut AnyObject, visible: bool, color: u32, width: f32) {
-        if !visible && self.0.is_none() {
+        if !visible && self.layer.is_none() {
             return;
         }
         unsafe {
+            let bounds: NSRect = msg_send![parent, bounds];
+            let key = (
+                parent as usize,
+                visible,
+                color,
+                width.to_bits(),
+                [
+                    bounds.origin.x.to_bits(),
+                    bounds.origin.y.to_bits(),
+                    bounds.size.width.to_bits(),
+                    bounds.size.height.to_bits(),
+                ],
+            );
+            if self.last == Some(key) {
+                return;
+            }
+            self.last = Some(key);
             let _: () = msg_send![objc2::class!(CATransaction), begin];
             let _: () = msg_send![objc2::class!(CATransaction), setDisableActions: true];
-            let outline = self.0.get_or_insert_with(|| {
+            let outline = self.layer.get_or_insert_with(|| {
                 let l: Retained<AnyObject> =
                     Retained::from_raw(msg_send![objc2::class!(CALayer), new]).unwrap();
                 let _: () = msg_send![parent, addSublayer: &*l];
@@ -133,7 +173,6 @@ impl FrameOutline {
                 let _: () = msg_send![&*l, setAutoresizingMask: 2u32 | 16u32];
                 l
             });
-            let bounds: NSRect = msg_send![parent, bounds];
             let w = width as f64;
             let _: () = msg_send![&**outline, setFrame: NSRect::new(
                 NSPoint::new(-w, -w),
@@ -145,9 +184,10 @@ impl FrameOutline {
         }
     }
 }
+#[cfg(target_os = "macos")]
 impl Drop for FrameOutline {
     fn drop(&mut self) {
-        if let Some(layer) = &self.0 {
+        if let Some(layer) = &self.layer {
             unsafe {
                 let _: () = msg_send![objc2::class!(CATransaction), begin];
                 let _: () = msg_send![objc2::class!(CATransaction), setDisableActions: true];
@@ -162,10 +202,12 @@ impl Drop for FrameOutline {
 /// its first real frame (PM-384): the frame the viewer last showed for it
 /// (`crate::poster::last_frame_files`), drawn over the viewer's layer, as
 /// the viewer fits its picture. Gone with the first frame of the project.
+#[cfg(target_os = "macos")]
 struct Placeholder {
     layer: Retained<AnyObject>,
     doc_id: u64,
 }
+#[cfg(target_os = "macos")]
 impl Placeholder {
     fn over(viewer: &metal::MetalLayer, poster: &std::path::Path, doc_id: u64) -> Option<Self> {
         let path = objc2_foundation::NSString::from_str(&poster.to_string_lossy());
@@ -194,9 +236,11 @@ impl Placeholder {
 }
 /// Whether a viewer bound again keeps the placeholder it has: one for the
 /// same document, when no new poster was staged for it.
+#[cfg(target_os = "macos")]
 fn placeholder_kept(shown: Option<u64>, staged: bool, doc: Option<u64>) -> bool {
     !staged && shown.is_some() && shown == doc
 }
+#[cfg(target_os = "macos")]
 impl Placeholder {
     fn show(&self, on: bool) {
         unsafe {
@@ -210,6 +254,7 @@ impl Placeholder {
         }
     }
 }
+#[cfg(target_os = "macos")]
 impl Drop for Placeholder {
     fn drop(&mut self) {
         unsafe {
@@ -221,6 +266,7 @@ impl Drop for Placeholder {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let layers = PlaybackLayers::new(MainThreadMarker::new().unwrap());
     // The viewer bar's time while playing: the timeline's timecode, again.
@@ -229,10 +275,10 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let host = entity.read(cx).host.clone();
     let mut playhead = None;
     let mut skimmer = None;
+    let mut audio_meter = None;
     if let Some(parent) = host.borrow().gpui.layer() {
         unsafe {
             let _: () = msg_send![&*parent,addSublayer:&*layers.timecode];
-            let _: () = msg_send![&*parent,addSublayer:&*layers.playhead];
             let _: () =
                 msg_send![&*layers.timecode,setAlignmentMode:objc2_quartz_core::kCAAlignmentLeft];
             let t = host.borrow().tokens.clone();
@@ -254,6 +300,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                 &parent,
                 layers.playhead.clone(),
             ));
+            audio_meter = Some(crate::playhead::AudioMeter::new(&parent));
         }
     }
     let (tx, rx) = async_channel::bounded(1);
@@ -317,23 +364,40 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let mut shown = None::<String>;
     let mut extension_notice = ExtensionNotice::default();
     let mut studio_status = None;
-    let mut measured = None::<(f32, Slot)>;
+    let mut measured = None::<((f32, f32), Slot)>;
     let mut last_playhead_style = None::<(pm_design::Playhead, u32, u64)>;
-    let mut last_timecode_style = None::<(u64, u32, u32, u32)>;
+    let mut last_timecode_style = None::<(u64, u32, u32, u32, Option<u32>)>;
     let mut last_playing_event = None::<bool>;
+    // The playhead as extensions last heard it (`time`), and when.
+    let mut last_time_event = None::<(f64, std::time::Instant)>;
+    let mut last_activity_gen = 0u64;
+    let activity_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut last_activity_time = None::<i64>;
     // The display link's next vsync (host seconds): where a playing playhead
     // and timecode will be seen, rather than where the last sample stood.
     let mut vsync = None::<f64>;
     let mut placeholder = None::<Placeholder>;
     cx.spawn(async move|cx| {
+        let mut retry = false;
         loop {
-            if rx.recv().await.is_err() { break; }
+            if retry {
+                // Yield to input even when the render worker is busy. A
+                // paused viewer may have no more display ticks to wake us.
+                cx.background_executor().timer(std::time::Duration::from_millis(1)).await;
+                retry = false;
+                let _ = rx.try_recv();
+            } else if rx.recv().await.is_err() {
+                break;
+            }
             if weak.update(cx, |v,cx| {
+                v.sync_easing_preview(cx);
                 let Some(viewer)=&v.viewer else{
                     link.set_paused(true); *current.borrow_mut()=None; binding=None; placeholder=None;
                     // A closed project (Home stays in the window) leaves no playhead.
+                    if let Some(p)=&mut playhead { p.hide(); p.place_easing(None, NSRect::default()); }
                     unsafe {let _:()=msg_send![&*layers.timecode,setHidden:true];let _:()=msg_send![&*layers.playhead,setHidden:true];let _:()=msg_send![&*viewer_time,setHidden:true];}
                     if let Some(s)=&mut skimmer { s.hide(); }
+                    if let Some(m)=&mut audio_meter { m.hide(); }
                     return
                 };
                 let new_viewer = current.borrow().as_ref().map(|v|v.identity()) != Some(viewer.identity());
@@ -365,11 +429,17 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         }) });
                     }
                 }
-                let tick = ticks.borrow_mut().take();
-                if let Some((target, _)) = tick {
+                // Only consume the phase after acquiring the snapshot. A
+                // newer display tick replaces it while a retry is pending.
+                let Some(sample) = viewer.try_playback_tick(*ticks.borrow()) else {
+                    retry = true;
+                    return;
+                };
+                if let Some((target, _)) = ticks.borrow_mut().take() {
                     vsync = Some(target);
                 }
-                let (status, viewer_stamp) = viewer.tick_and_status(tick);
+                let viewer_stamp = sample.stamp;
+                let status = &sample.status;
                 if status.frame.as_ref().is_some_and(|f| v.published.as_ref().is_some_and(|p| f.stamp.doc_id == p.snapshot.doc_id) && f.gpu_ok && f.completion_host_seconds.is_some()) { v.pro_media.first_frame_ready(); }
                 if status.frame.as_ref().is_some_and(|frame| frame.gpu_ok && !frame.stand_ins && viewer_stamp.is_some_and(|stamp| frame.stamp.generation == stamp.generation && frame.stamp.revision == stamp.revision && frame.stamp.doc_id == stamp.doc_id)) {
                     host.borrow_mut().reveal_viewer_raster();
@@ -412,8 +482,8 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         crate::error_log::shared(cx).borrow_mut().push("Viewer",e);
                         format!("Viewer: {first} Details are in Window ▸ Error Log.")
                     }
-                }).or_else(|| extension_notice.line(&status))
-                    .or_else(|| failures_line(&status, v.published.as_deref()))
+                }).or_else(|| extension_notice.line(status))
+                    .or_else(|| failures_line(status, v.published.as_deref()))
                     .or_else(|| status.notice());
                 if line!=shown {
                     // Layers newly left out (or back): Properties marks them.
@@ -425,14 +495,52 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     }
                     shown=line;
                 }
-                v.tick_builtins(cx);
+                let time = status.clock.map_or(0., |clock| {
+                    clock.media_time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64
+                });
+                v.tick_builtins_at(sample.playing, time, cx);
                 let scale=v.host.borrow().window.backingScaleFactor();
-                if let Some(clock)=status.clock { v.watch_run(&clock); v.sync_popout(&clock); v.sync_studio_pane_clock(&clock); }
+                let mut playing_now = sample.playing;
+                if let Some(clock) = status.clock {
+                    playing_now = v.watch_run(&clock, &sample);
+                    v.sync_popout(&clock);
+                    v.sync_studio_pane_clock(&clock);
+                }
                 v.sync_studio_panes(cx);
                 if let Some(clock)=status.clock {
                     // Shuttling is a run too: the live timecode shows at every speed.
                     let playing=status.wants_display && clock.state!=pm_protocol::clock::TransportState::Stopped;
-                    let playing_now = v.playing();
+                    let cur_ticks = clock.media_time.get();
+                    if playing_now || last_activity_time != Some(cur_ticks) {
+                        last_activity_time = Some(cur_ticks);
+                        last_activity_gen = last_activity_gen.wrapping_add(1);
+                        activity_gen.store(last_activity_gen, std::sync::atomic::Ordering::Release);
+                        if !playing_now {
+                            let expected = last_activity_gen;
+                            let gen_ref = activity_gen.clone();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_secs(3))
+                                    .await;
+                                if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected {
+                                    return;
+                                }
+                                let _ = this.update(cx, |v, _| {
+                                    if v.playing() {
+                                        return;
+                                    }
+                                    if let Some(runtime) = &v.builtins.runtime {
+                                        runtime.memory_pressure();
+                                    }
+                                    if let Some(host) = &v.extensions.host {
+                                        host.memory_pressure();
+                                    }
+                                    pm_engine_service::memory::pressure_relief();
+                                });
+                            })
+                            .detach();
+                        }
+                    }
                     if last_playing_event != Some(playing_now) {
                         last_playing_event = Some(playing_now);
                         if let Some(runtime) = &v.builtins.runtime {
@@ -447,6 +555,47 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                                 }),
                             );
                         }
+                        if !playing_now {
+                            let expected = last_activity_gen;
+                            let gen_ref = activity_gen.clone();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_secs(3))
+                                    .await;
+                                if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected {
+                                    return;
+                                }
+                                let _ = this.update(cx, |v, _| {
+                                    if v.playing() {
+                                        return;
+                                    }
+                                    if let Some(runtime) = &v.builtins.runtime {
+                                        runtime.memory_pressure();
+                                    }
+                                    if let Some(host) = &v.extensions.host {
+                                        host.memory_pressure();
+                                    }
+                                    pm_engine_service::memory::pressure_relief();
+                                });
+                            })
+                            .detach();
+                        }
+                    }
+                    // The playhead for extensions (`events.on("time")`): about
+                    // thirty times a second while it moves, and wherever it
+                    // lands when stopped, so a panel never polls for it.
+                    let seconds = clock.media_time.get() as f64
+                        / pm_protocol::common::TICKS_PER_SECOND as f64;
+                    let due = match last_time_event {
+                        None => true,
+                        Some((at, when)) => {
+                            (seconds - at).abs() > 1e-6
+                                && (!playing_now || when.elapsed() >= std::time::Duration::from_millis(33))
+                        }
+                    };
+                    if due && let Some(runtime) = &v.builtins.runtime {
+                        last_time_event = Some((seconds, std::time::Instant::now()));
+                        runtime.emit_event("time", &serde_json::json!({ "time": seconds, "playing": playing_now }));
                     }
                     // Playing, the head and timecode show the time at the vsync this
                     // tick lands on. A sample's own time only moves when a new one
@@ -472,17 +621,26 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     let metrics=host.tokens.metrics;
                     unsafe {
                         let colors=&host.tokens.colors;
-                        let timecode_style_key = (
-                            scale.to_bits(),
-                            host.tokens.typography.timecode.to_bits(),
-                            colors.text,
-                            colors.panel,
-                        );
+                        let style = if v.published.as_ref().is_some_and(|p|
+                            v.builtins.timeline_style_scope.as_ref().is_some_and(|(doc, _)| *doc == p.snapshot.doc_id)) {
+                            v.builtins.timecode_style
+                        } else { Default::default() };
+                        let size = style.size.unwrap_or_else(|| v.builtins.timeline_chrome.timecode_size
+                            .map(|n| n as f32).unwrap_or(host.tokens.typography.timecode));
+                        let weight = style.weight.unwrap_or(500.);
+                        let foreground = style.color.unwrap_or(colors.text);
+                        let timecode_style_key = (scale.to_bits(), size.to_bits(), weight.to_bits(),
+                            foreground, style.background);
                         if last_timecode_style != Some(timecode_style_key) {
                             last_timecode_style = Some(timecode_style_key);
-                            let fg = cg!(colors.text);
-                            let bg = crate::playhead::colour(colors.panel, 0.);
-                            let font_size = host.tokens.typography.timecode as f64;
+                            let fg = cg!(foreground);
+                            let bg = crate::playhead::colour(style.background.unwrap_or(colors.panel),
+                                if style.background.is_some() { 1. } else { 0. });
+                            let font_size = size as f64;
+                            let font = timecode_font(size, weight);
+                            let font_ref = objc2::rc::Retained::as_ptr(&font) as *const std::ffi::c_void;
+                            let _:()=msg_send![&*layers.timecode,setFont:font_ref];
+                            let _:()=msg_send![&*viewer_time,setFont:font_ref];
                             let _:()=msg_send![&*layers.timecode,setContentsScale:scale];
                             let _:()=msg_send![&*layers.timecode,setFontSize:font_size];
                             // The text ink, as the paused readout (the accent marks the playhead alone).
@@ -495,6 +653,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             let _:()=msg_send![&*viewer_time,setContentsScale:scale];
                             let _:()=msg_send![&*viewer_time,setFontSize:font_size];
                             let _:()=msg_send![&*viewer_time,setForegroundColor:&*fg];
+                            let _:()=msg_send![&*viewer_time,setBackgroundColor:&*bg];
                         }
                         // The head draws in the timeline's own tokens (its scopes, a
                         // look's playhead and the timeline chrome), as paused.
@@ -514,8 +673,18 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         }
                         let geometry=v.builtins.timeline_place;
                         let seconds=head_time.get()as f64/pm_protocol::common::TICKS_PER_SECOND as f64;
-                        // Playing, the timeline pages to keep its head in sight (v1).
-                        if playing && let Some(t)=&v.builtins.timeline { t.update(cx,|t,cx|t.follow_playhead(seconds,cx)); }
+                        // Both indicators sample the same presentation time, including
+                        // reverse playback, looping and the display link's lookahead.
+                        let easing = v.builtins.timeline.as_ref().and_then(|t| {
+                            t.update(cx, |t, cx| {
+                                if playing { t.follow_playhead(seconds, cx); }
+                                t.easing_playback(seconds, playing, cx)
+                            })
+                        });
+                        if let Some(p) = &mut playhead {
+                            let bounds = NSRect::new(NSPoint::new(0., 0.), NSSize::new(host.gpui.bounds().size.width, height));
+                            p.place_easing(geometry.and(easing), bounds);
+                        }
                         let (pps,scroll_time,column)=v.builtins.timeline.as_ref().map_or((100.,0.,0.),|t|t.read(cx).time_mapping());
                         // The playhead ends where the tracks do, above the bottom bar.
                         let bar=v.builtins.timeline.as_ref().map_or(0.,|t|t.read(cx).bar_height()) as f32;
@@ -531,8 +700,8 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         let head_shown=geometry.is_some_and(|(r,_)|offset>=column&&offset<=r.w as f64);
                         let _:()=msg_send![&*layers.playhead,setHidden:!head_shown];
                         // Measured once per timecode size, never per tick.
-                        if measured.as_ref().is_none_or(|(size,_)|*size!=host.tokens.typography.timecode) {
-                            measured=Some((host.tokens.typography.timecode,timecode_slot(&host.tokens)));
+                        if measured.as_ref().is_none_or(|(key,_)|*key!=(size,weight)) {
+                            measured=Some(((size,weight),styled_timecode_slot(&host.tokens, size, weight)));
                         }
                         let slot=&measured.as_ref().unwrap().1;
                         let timecode = if column <= 0.5 {
@@ -579,45 +748,63 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                                 _=>s.hide(),
                             }
                         }
+                        if let Some(m)=&mut audio_meter {
+                            if let Some(t)=&v.builtins.timeline {
+                                t.update(cx, |t, _| t.set_native_audio_meter(true));
+                                let (meter_rect, reset_gen) = {
+                                    let t = t.read(cx);
+                                    (t.audio_meter_rect(), t.audio_meter_reset_gen())
+                                };
+                                let place = geometry.zip(meter_rect).map(|((r, y), rect)| {
+                                    (r.x as f64 + rect.x, (r.y + y) as f64 + rect.y)
+                                });
+                                let peaks = status.levels.as_ref().map(|l| {
+                                    std::array::from_fn(|i| {
+                                        l.master.peak.get(i).or(l.master.peak.first()).copied().unwrap_or(0.) as f64
+                                    })
+                                });
+                                m.update(place, height, peaks, playing, reset_gen);
+                            } else {
+                                m.hide();
+                            }
+                        }
                         let _:()=msg_send![objc2::class!(CATransaction),commit];
                     }
-                } else if v.builtins.timeline_place.is_none() {
+                } else {
+                    if let Some(p)=&mut playhead { p.place_easing(None, NSRect::default()); }
+                    if v.builtins.timeline_place.is_some() { return; }
                     // No clock yet (or none any more): still nothing of a
                     // timeline that is not on screen.
                     unsafe {let _:()=msg_send![&*layers.timecode,setHidden:true];}
                     if let Some(p)=&mut playhead { p.hide(); }
                     if let Some(s)=&mut skimmer { s.hide(); }
+                    if let Some(m)=&mut audio_meter { m.hide(); }
                 }
             }).is_err(){break;}
         }
         drop(playhead);
         drop(skimmer);
+        drop(audio_meter);
         unsafe {let _:()=msg_send![&*layers.timecode,removeFromSuperlayer];let _:()=msg_send![&*layers.playhead,removeFromSuperlayer];let _:()=msg_send![&*viewer_time,removeFromSuperlayer];}
     }).detach();
 }
 
 /// The status line for layers a frame leaves out, by name, pointing at
 /// where the reason is (Properties shows each layer's own, in words).
+#[cfg(target_os = "macos")]
 fn failures_line(
     status: &pm_engine_service::ViewerStatus,
     published: Option<&pm_kernel::Published>,
 ) -> Option<String> {
-    let mut ids: Vec<&str> = vec![];
-    for f in &status.layer_failures {
-        if !ids.contains(&f.layer.as_str()) {
-            ids.push(&f.layer);
-        }
-    }
-    let first = *ids.first()?;
+    let first = &status.layer_failures.first()?.layer;
+    let ids: std::collections::BTreeSet<_> =
+        status.layer_failures.iter().map(|f| &f.layer).collect();
     let name = published
         .and_then(|p| {
             let root = p.snapshot.root()?;
             let at = pm_kernel::model::find_layer(root, first)?;
-            let layer = pm_kernel::model::layer_at(root, &at)?.to_value();
-            layer
-                .get("name")
-                .and_then(pm_model::Value::as_str)
-                .map(str::to_owned)
+            let layer = pm_kernel::model::layer_at(root, &at)?;
+            layer.get("name").and_then(crate::node_string)
         })
         .filter(|n| !n.is_empty());
     Some(match (ids.len(), name) {
@@ -631,7 +818,7 @@ fn failures_line(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod shown_at_tests {
     use super::{scrub_shown, shown_at};
     use pm_protocol::clock::{ClockSample, TransportState};
@@ -690,6 +877,7 @@ mod shown_at_tests {
 
 /// Per-layer compilation failures are not viewer-wide errors: record them
 /// before Properties points the person at the Error Log.
+#[cfg(target_os = "macos")]
 fn record_layer_failures(
     log: &mut crate::error_log::Log,
     failures: &[pm_render::LayerFailure],
@@ -706,6 +894,7 @@ fn record_layer_failures(
         }
     }
 }
+#[cfg(target_os = "macos")]
 fn definition_failure_source(
     layer: &str,
     definition: &str,
@@ -718,6 +907,7 @@ fn definition_failure_source(
         .unwrap_or(definition);
     format!("Extension {owner} ({definition}), layer {layer}")
 }
+#[cfg(target_os = "macos")]
 fn layer_failure_source(
     failure: &pm_render::LayerFailure,
     published: Option<&pm_kernel::Published>,
@@ -727,19 +917,18 @@ fn layer_failure_source(
         let root = p.snapshot.root()?;
         let comp = pm_kernel::model::comp_node(root, Some(&failure.composition)).unwrap_or(root);
         let at = pm_kernel::model::find_layer(comp, &failure.layer)?;
-        Some(pm_kernel::model::layer_at(comp, &at)?.to_value())
+        pm_kernel::model::layer_at(comp, &at)
     });
     match layer
-        .as_ref()
         .and_then(|layer| layer.get("d"))
         .and_then(|data| data.get("definition"))
-        .and_then(pm_model::Value::as_str)
+        .and_then(crate::node_string)
     {
         Some(definition) => definition_failure_source(&failure.layer, definition, contributions),
         None => format!("Layer {}", failure.layer),
     }
 }
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod extension_compile_log_tests {
     use super::{definition_failure_source, record_layer_failures};
     #[test]
@@ -763,7 +952,7 @@ mod extension_compile_log_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod placeholder_tests {
     /// A viewer bound again before the project's first frame (its document
     /// published again while it settles) keeps the stand-in picture; another
@@ -786,14 +975,14 @@ mod placeholder_tests {
 
         // Hidden outline before creation must not touch the viewer layer's sublayers.
         outline.show_on(parent_ptr, false, 0x333333, 1.);
-        assert!(outline.0.is_none());
+        assert!(outline.layer.is_none());
         let keys: *mut AnyObject = unsafe { msg_send![&*parent, animationKeys] };
         assert!(keys.is_null(), "hidden FrameOutline triggered animations");
 
         // Showing and dropping the outline must not attach a CoreAnimation
         // `transition` fade to the viewer Metal layer.
         outline.show_on(parent_ptr, true, 0x333333, 1.);
-        assert!(outline.0.is_some());
+        assert!(outline.layer.is_some());
         let keys: *mut AnyObject = unsafe { msg_send![&*parent, animationKeys] };
         assert!(keys.is_null(), "FrameOutline::show triggered implicit transition");
 
@@ -803,17 +992,19 @@ mod placeholder_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[path = "cursor_render_tests.rs"]
 mod cursor_render_tests;
 
 /// Give the latest switch precedence over earlier bypassed effects.
 #[derive(Default)]
+#[cfg(target_os = "macos")]
 struct ExtensionNotice {
     previous: Option<Vec<String>>,
     newest: Option<String>,
 }
 
+#[cfg(target_os = "macos")]
 impl ExtensionNotice {
     fn line(&mut self, status: &pm_engine_service::ViewerStatus) -> Option<String> {
         let disabled = || status.unavailable.iter().filter(|ext| ext.why == "is turned off");
@@ -841,7 +1032,7 @@ impl ExtensionNotice {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod extension_notice_tests {
     use super::ExtensionNotice;
     use pm_engine_service::{ViewerStatus, resources::Unavailable};
@@ -913,4 +1104,524 @@ mod viewer_readout_tests {
         // A timeline on screen keeps the time: the viewer shows none.
         assert!(!super::viewer_readout_shown(true, false, true, true));
     }
+}
+/// See the macOS variant. DirectWrite measures the sample in the family
+/// GPUI uses for `.SystemUIFont` on Windows, at the timeline's weight and
+/// with the same tabular figures, so the slot follows the painted readout.
+#[cfg(windows)]
+pub(crate) fn styled_timecode_slot(t: &pm_design::Tokens, size: f32, weight: f32) -> Slot {
+    use windows::Win32::Graphics::DirectWrite::*;
+    use windows::core::w;
+
+    let width = unsafe {
+        (|| -> Option<f32> {
+            let factory = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+            let format = factory
+                .CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT(weight as i32),
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("en-us"),
+                )
+                .ok()?;
+            let sample: Vec<u16> = "00:00:00:00".encode_utf16().collect();
+            let layout = factory
+                .CreateTextLayout(&sample, &format, f32::MAX, f32::MAX)
+                .ok()?;
+            let typography = factory.CreateTypography().ok()?;
+            typography
+                .AddFontFeature(DWRITE_FONT_FEATURE {
+                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                    parameter: 1,
+                })
+                .ok()?;
+            layout
+                .SetTypography(
+                    &typography,
+                    DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: sample.len() as u32,
+                    },
+                )
+                .ok()?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics).ok()?;
+            Some(metrics.width)
+        })()
+    };
+    Slot {
+        w: width.unwrap_or(size * 0.62 * 12.).ceil() + t.metrics.border,
+        h: (size * t.typography.dense_leading).ceil(),
+    }
+}
+
+#[cfg(windows)]
+pub fn timecode_slot(t: &pm_design::Tokens) -> Slot {
+    styled_timecode_slot(t, t.typography.timecode, 500.)
+}
+
+/// A `width` pt outline just outside the composition frame, shown only when
+/// the comp cannot be told from the surround. On Windows it is drawn by the
+/// shell's overlay around the fitted picture.
+#[cfg(windows)]
+#[derive(Default)]
+pub struct FrameOutline;
+#[cfg(windows)]
+impl FrameOutline {
+    pub fn show(&mut self, host: &pm_shell::Host, visible: bool, color: u32, width: f32) {
+        host.overlay.borrow_mut().frame = visible.then_some((color, width));
+    }
+}
+
+/// The shell's copy of one shared GPU frame: same handles and fence value,
+/// with its device-pixel size in GPUI's shape.
+#[cfg(windows)]
+fn capture_gpu_frame(shared: &pm_engine_service::SharedPresented) -> gpui::WindowsSharedFrame {
+    gpui::WindowsSharedFrame {
+        texture: shared.texture,
+        fence: shared.fence,
+        value: shared.value,
+        generation: shared.generation,
+        size: gpui::size(
+            gpui::DevicePixels(shared.width as i32),
+            gpui::DevicePixels(shared.height as i32),
+        ),
+    }
+}
+
+/// The shell's GPUI image of one CPU frame: premultiplied sRGB8, with the
+/// engine's RGBA bytes swapped into GPUI's BGRA order.
+#[cfg(windows)]
+fn capture_cpu_frame(
+    frame: &pm_engine_service::PresentedFrame,
+) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    let mut bgra = frame.rgba.clone();
+    for p in bgra.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    image::RgbaImage::from_raw(frame.width, frame.height, bgra).map(|raw| {
+        std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(raw)]))
+    })
+}
+
+/// One viewer status tick: pumps the engine, keeps the presented frame for
+/// the shell view (shared GPU handles when `presented_gpu` is reported —
+/// the engine then skips its CPU readback — the `RenderImage` otherwise),
+/// and returns whether playback is running, which drives the tick cadence.
+#[cfg(windows)]
+fn tick(v: &mut Controller, cx: &mut Context<Controller>, feed: &mut FeedLoop) -> bool {
+    let Some(viewer) = &v.viewer else {
+        // A closed project (Home stays in the window) leaves no playhead.
+        v.host.borrow().overlay.borrow_mut().timecode = None;
+        if let Some(p) = &mut feed.playhead {
+            p.hide();
+            p.place_easing(None);
+        }
+        if let Some(s) = &mut feed.skimmer {
+            s.hide();
+        }
+        return false;
+    };
+    let Some(mut sample) = viewer.try_playback_tick(None) else {
+        return feed.armed;
+    };
+    let host = v.host.clone();
+    let shown = sample.present_synced(|frame| {
+        if let Some(shared) = frame.presented_gpu.as_deref() {
+            let host = host.borrow();
+            host.presented_gpu.replace(Some(capture_gpu_frame(shared)));
+            // A GPU frame replaces the CPU fallback, just as CPU replaces GPU.
+            host.presented_frame.replace(None);
+            return true;
+        }
+        if let Some(image) = frame
+            .presented
+            .as_deref()
+            .and_then(|frame| capture_cpu_frame(frame))
+        {
+            let host = host.borrow();
+            host.presented_frame.replace(Some(image));
+            // A CPU frame reporting means the shared ring is off again:
+            // the stale GPU frame must not keep painting over it.
+            host.presented_gpu.replace(None);
+            return true;
+        }
+        false
+    });
+    v.tell_presented(shown);
+    v.settle_gizmos(shown);
+    v.watch_still(shown, cx);
+    let status = sample.status;
+    let playing = status
+        .clock
+        .as_ref()
+        .is_some_and(|c| c.rate != pm_protocol::common::PlaybackRate::STOPPED);
+    // The overlays: playhead (with trail and graph marks) and skimmer live
+    // in the window's shared overlay state the shell view paints, as the
+    // CALayers of the macOS feed do. Playing, the head shows the time at
+    // this tick; a ruler scrub shows the time the pointer asked (PM-310).
+    if let Some(clock) = status.clock.clone() {
+        let playing = status.wants_display
+            && clock.state != pm_protocol::clock::TransportState::Stopped;
+        let clock = scrub_shown(
+            clock,
+            playing,
+            v.builtins
+                .scrubbing
+                .then_some(v.builtins.scrub_time)
+                .flatten(),
+        );
+        let at = shown_at(&clock, None, playing);
+        let head_time = clock.media_time_at(at);
+        let seconds =
+            head_time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64;
+        // Playing, the timeline pages to keep its head in sight (v1).
+        if playing && let Some(t) = &v.builtins.timeline {
+            t.update(cx, |t, cx| t.follow_playhead(seconds, cx));
+        }
+        let (pps, scroll_time, column) = v
+            .builtins
+            .timeline
+            .as_ref()
+            .map_or((100., 0., 0.), |t| t.read(cx).time_mapping());
+        // The playhead ends where the tracks do, above the bottom bar.
+        let bar = v
+            .builtins
+            .timeline
+            .as_ref()
+            .map_or(0., |t| t.read(cx).bar_height()) as f32;
+        let offset = column + (seconds - scroll_time) * pps;
+        let geometry = v.builtins.timeline_place;
+        let (overlay, tokens, metrics) = {
+            let host = v.host.borrow();
+            (
+                host.overlay.clone(),
+                host.tokens.clone(),
+                host.tokens.metrics,
+            )
+        };
+        // The header's time: the slot is measured once per timecode size,
+        // never per tick; no slot on screen (or its field open), no time.
+        if feed
+            .slot
+            .as_ref()
+            .is_none_or(|(size, _)| *size != tokens.typography.timecode)
+        {
+            feed.slot = Some((tokens.typography.timecode, timecode_slot(&tokens)));
+        }
+        let slot = &feed.slot.as_ref().unwrap().1;
+        overlay.borrow_mut().timecode = geometry
+            .and_then(|(r, _)| {
+                v.builtins
+                    .views
+                    .get("timeline")?
+                    .read(cx)
+                    .timeline_timecode_bounds(px(r.x + r.w), px(slot.w))
+            })
+            .map(|b| {
+                timecode_overlay(b, slot, timecode_label(v.rate, head_time.get()), &tokens)
+            });
+        let playhead = feed
+            .playhead
+            .get_or_insert_with(|| crate::playhead::Playhead::new(overlay.clone(), ()));
+        let easing = v.builtins.timeline.as_ref().and_then(|t| {
+            t.update(cx, |t, cx| t.easing_playback(seconds, playing, cx))
+        });
+        playhead.place_easing(geometry.and(easing));
+        let skimmer = feed
+            .skimmer
+            .get_or_insert_with(|| crate::playhead::Skimmer::new(overlay.clone(), &tokens));
+        let head_shown =
+            geometry.is_some_and(|(r, _)| offset >= column && offset <= r.w as f64);
+        if let Some((r, y)) = geometry {
+            let foot = bar.max(metrics.inset);
+            let tall = (r.h - y - foot).max(0.) as f64;
+            if head_shown {
+                playhead.place(
+                    r.x as f64 + offset,
+                    seconds * pps,
+                    r.x as f64 + column,
+                    (r.y + y) as f64,
+                    metrics.playhead as f64,
+                    tall,
+                    metrics.ruler as f64,
+                    playing,
+                    &tokens,
+                );
+                // The Value Graph's readouts ride on the head (v1).
+                let marks = v
+                    .builtins
+                    .timeline
+                    .as_ref()
+                    .map(|t| t.read(cx).graph_marks(seconds))
+                    .unwrap_or_default();
+                playhead.marks(&marks, 0., 1., &tokens);
+            } else {
+                playhead.hide();
+            }
+        } else {
+            playhead.hide();
+        }
+        // The skimmer, as the head: outside the panel, so a scroll under a
+        // resting pointer moves the time under it with no panel draw.
+        let skim = v
+            .builtins
+            .timeline
+            .as_ref()
+            .and_then(|t| t.read(cx).skimmer_mark());
+        match (geometry, skim) {
+            (Some((r, y)), Some((x, code))) => skimmer.place(
+                r.x as f64 + x,
+                (r.y + y) as f64,
+                (r.y + r.h) as f64,
+                &code,
+                0.,
+                1.,
+                &tokens,
+            ),
+            _ => skimmer.hide(),
+        }
+        cx.notify();
+    } else if v.builtins.timeline_place.is_none() {
+        // No clock yet (or none any more): nothing of a timeline that is
+        // not on screen.
+        v.host.borrow().overlay.borrow_mut().timecode = None;
+        if let Some(p) = &mut feed.playhead {
+            p.hide();
+            p.place_easing(None);
+        }
+        if let Some(s) = &mut feed.skimmer {
+            s.hide();
+        }
+    }
+    if status.frame.is_some() {
+        cx.notify();
+    }
+    playing
+}
+
+/// Per-window frame-driven loop state for `install` (see it).
+#[cfg(windows)]
+struct FeedLoop {
+    window: Option<gpui::AnyWindowHandle>,
+    /// GPUI's adapter LUID was handed to `prefer_gpu_present`.
+    luid_reported: bool,
+    /// An `on_next_frame` chain is live; re-armed each frame while playing.
+    armed: bool,
+    /// The playhead and skimmer, placed each tick on the window's overlay.
+    playhead: Option<crate::playhead::Playhead>,
+    skimmer: Option<crate::playhead::Skimmer>,
+    /// The timecode slot, with the timecode size it was measured at.
+    slot: Option<(f32, Slot)>,
+}
+
+/// The label the timeline's live time shows at `ticks`: the macOS feed's
+/// (`PlaybackLayers::update`), drop-frame at 29.97 and 59.94.
+#[cfg(windows)]
+fn timecode_label(rate: pm_time::Rate, ticks: i64) -> String {
+    pm_time::timecode::TimecodeFormat::for_rate(rate).format(rate.frame_of(ticks))
+}
+
+/// The timeline's time in its header slot `bounds`, placed as the macOS
+/// timecode layer: a `slot`-sized box at the slot's left, centred on it
+/// vertically, in the paused readout's text ink.
+#[cfg(windows)]
+fn timecode_overlay(
+    bounds: Bounds<Pixels>,
+    slot: &Slot,
+    code: String,
+    t: &pm_design::Tokens,
+) -> pm_shell::overlay::Timecode {
+    pm_shell::overlay::Timecode {
+        rect: [
+            f32::from(bounds.left()),
+            f32::from(bounds.center().y) - slot.h / 2.,
+            slot.w,
+            slot.h,
+        ],
+        code,
+        text_size: t.typography.timecode,
+        weight: t.typography.medium_weight,
+        ink: t.colors.text,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod timecode_overlay_tests {
+    use super::{Slot, capture_cpu_frame, capture_gpu_frame, timecode_label, timecode_overlay};
+    use pm_time::Rate;
+
+    /// The label is the macOS layer's: non-drop at whole rates, drop-frame
+    /// (`;`) at 29.97, where minute one opens on frame 2.
+    #[test]
+    fn the_label_matches_the_macos_layer() {
+        assert_eq!(timecode_label(Rate::FPS_24, 0), "00:00:00:00");
+        let ninety = Rate::FPS_24.frame_start(90 * 24 + 12).unwrap();
+        assert_eq!(timecode_label(Rate::FPS_24, ninety), "00:01:30:12");
+        let minute = Rate::FPS_29_97.frame_start(1800).unwrap();
+        assert_eq!(timecode_label(Rate::FPS_29_97, minute), "00:01:00;02");
+    }
+
+    /// The box sits at the slot's left, centred on it, slot-sized, in the
+    /// timecode size, medium weight and the text ink.
+    #[test]
+    fn the_box_follows_the_header_slot() {
+        let t = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+        let slot = Slot { w: 80., h: 16. };
+        let bounds = gpui::Bounds::new(
+            gpui::point(gpui::px(200.), gpui::px(10.)),
+            gpui::size(gpui::px(90.), gpui::px(24.)),
+        );
+        let tc = timecode_overlay(bounds, &slot, "00:00:01:00".into(), &t);
+        assert_eq!(tc.rect, [200., 14., 80., 16.]);
+        assert_eq!(tc.code, "00:00:01:00");
+        assert_eq!(tc.text_size, t.typography.timecode);
+        assert_eq!(tc.weight, t.typography.medium_weight);
+        assert_eq!(tc.ink, t.colors.text);
+    }
+
+    /// The capture handoff preserves GPU handles and converts the CPU fallback
+    /// from the engine's RGBA into GPUI's BGRA.
+    #[test]
+    fn windows_capture_converts_gpu_and_cpu_frames() {
+        let shared = pm_engine_service::SharedPresented {
+            texture: 11,
+            fence: 12,
+            value: 13,
+            generation: 14,
+            width: 320,
+            height: 180,
+            adapter_luid: 15,
+        };
+        let gpu = capture_gpu_frame(&shared);
+        assert_eq!(gpu.texture, 11);
+        assert_eq!(gpu.fence, 12);
+        assert_eq!(gpu.value, 13);
+        assert_eq!(gpu.generation, 14);
+        assert_eq!(
+            gpu.size,
+            gpui::size(gpui::DevicePixels(320), gpui::DevicePixels(180))
+        );
+
+        let cpu = pm_engine_service::PresentedFrame {
+            width: 1,
+            height: 1,
+            rgba: vec![1, 2, 3, 4],
+        };
+        let image = capture_cpu_frame(&cpu).unwrap();
+        assert_eq!(image.as_bytes(0).unwrap(), &[3, 2, 1, 4]);
+        assert_eq!(
+            image.size(0),
+            gpui::size(gpui::DevicePixels(1), gpui::DevicePixels(1))
+        );
+        assert!(
+            capture_cpu_frame(&pm_engine_service::PresentedFrame {
+                width: 2,
+                height: 1,
+                rgba: vec![1, 2, 3, 4],
+            })
+            .is_none()
+        );
+    }
+}
+
+/// The `on_next_frame` link of `install`'s frame chain: one status tick per
+/// drawn frame while playing; when playback stops it unarms and the ~100 ms
+/// heartbeat loop takes over (and re-arms the chain when it resumes).
+#[cfg(windows)]
+fn frame_step(
+    window: &mut gpui::Window,
+    weak: &WeakEntity<Controller>,
+    state: &std::rc::Rc<std::cell::RefCell<FeedLoop>>,
+    cx: &mut App,
+) {
+    let playing = weak
+        .update(cx, |v, cx| {
+            let mut feed = state.borrow_mut();
+            tick(v, cx, &mut feed)
+        })
+        .unwrap_or(false);
+    if playing {
+        let weak = weak.clone();
+        let state = state.clone();
+        window.on_next_frame(move |window, cx| frame_step(window, &weak, &state, cx));
+    } else {
+        state.borrow_mut().armed = false;
+    }
+}
+
+/// See the macOS variant. On Windows there are no CALayer overlays: the feed
+/// ticks the viewer, keeps the presented frame for the shell view to paint
+/// in the viewer hole, and forwards the same status the mac feed forwards.
+/// Ticking is frame-driven while playing (one tick per drawn frame via
+/// `on_next_frame`); a ~100 ms heartbeat covers pauses and scrubbing. The
+/// playhead, timecode and skimmer paint from the shell's overlay; the
+/// placeholder stays pending.
+#[cfg(windows)]
+pub fn install(entity: &Entity<Controller>, cx: &mut App) {
+    let weak = entity.downgrade();
+    cx.spawn(async move |cx| {
+        let state = std::rc::Rc::new(std::cell::RefCell::new(FeedLoop {
+            window: None,
+            luid_reported: false,
+            armed: false,
+            playhead: None,
+            skimmer: None,
+            slot: None,
+        }));
+        loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(100))
+                .await;
+            if weak
+                .update(cx, |v, cx| {
+                    let playing = {
+                        let mut feed = state.borrow_mut();
+                        tick(v, cx, &mut feed)
+                    };
+                    let mut feed = state.borrow_mut();
+                    if !feed.luid_reported {
+                        let hwnd = v.host.borrow().window.0;
+                        if let Some(luid) = gpui_windows::d3d11_adapter_luid(hwnd) {
+                            // Same adapter → the engine hands shared
+                            // textures; different → it keeps the CPU
+                            // readback (the probe still ran once).
+                            pm_engine_service::prefer_gpu_present(luid);
+                            feed.luid_reported = true;
+                        }
+                    }
+                    if playing {
+                        if feed.window.is_none() {
+                            feed.window = cx
+                                .windows()
+                                .into_iter()
+                                .find(|h| h.window_id().as_u64() == v.window_key);
+                        }
+                        if !feed.armed && let Some(handle) = feed.window {
+                            feed.armed = true;
+                            let weak2 = weak.clone();
+                            let state2 = std::rc::Rc::clone(&state);
+                            if cx
+                                .update_window(handle, move |_, window, _| {
+                                    window.on_next_frame(move |window, cx| {
+                                        frame_step(window, &weak2, &state2, cx)
+                                    });
+                                })
+                                .is_err()
+                            {
+                                feed.armed = false;
+                            }
+                        }
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+    .detach();
 }

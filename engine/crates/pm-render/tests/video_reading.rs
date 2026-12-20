@@ -260,7 +260,7 @@ fn codes(frame: &DecodedFrame) -> Codes {
 fn reference(r: &Reading, frame: &DecodedFrame) -> (Vec<[f64; 4]>, Vec<bool>) {
     use pm_reference::chroma::reconstruct_lanczos3;
     use pm_reference::color::{
-        Primaries as P, Transfer as T, apply, dequantize_chroma, dequantize_luma, hlg_ootf, invert,
+        Primaries as P, Transfer as T, apply, dequantize_chroma, dequantize_luma, invert,
         matrix_coefficients, mul, ycbcr_to_rgb,
     };
     let c = codes(frame);
@@ -353,19 +353,17 @@ fn reference(r: &Reading, frame: &DecodedFrame) -> (Vec<[f64; 4]>, Vec<bool>) {
                     apply(&to709, rgb.map(|v| T::Srgb.to_linear(v))).map(|l| T::Srgb.from_linear(l))
                 }
                 hdr => {
-                    // PQ/HLG are defined on 0..1. No fixture carries
-                    // mastering metadata: a 1000 cd/m² content peak.
+                    // PQ/HLG are defined on 0..1. Their default video tone
+                    // mapping is the reference conversion; its Rec.709 codes
+                    // read as working values through the display curve.
                     let s = rgb.map(|v| v.clamp(0.0, 1.0));
-                    let nits = if hdr == "pq" {
-                        s.map(|v| T::Pq.to_linear(v) * 10_000.0)
+                    let signal = if hdr == "pq" {
+                        pm_color::tonemap::HdrSignal::Pq
                     } else {
-                        hlg_ootf(s.map(|v| T::Hlg.to_linear(v)), 1000.0).map(|v| v * 1000.0)
+                        pm_color::tonemap::HdrSignal::Hlg
                     };
-                    // The default tone mapping: the one step taken from
-                    // `pm_color::perceptual` (its own tests and w155's
-                    // independent model pin it).
-                    pm_color::perceptual::map(apply(&to709, nits.map(|n| n / 203.0)), 1000.0)
-                        .map(|l| T::Srgb.from_linear(l))
+                    pm_color::reference::to_sdr(signal, s, &to709)
+                        .map(pm_color::transfer::display_encode)
                 }
             };
             let k = alpha * 255.0;

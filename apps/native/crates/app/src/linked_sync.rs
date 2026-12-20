@@ -80,7 +80,9 @@ impl Sync {
                     let handles: BTreeMap<_, _> = roots
                         .iter()
                         .filter_map(|(id, path)| {
-                            std::fs::File::open(path).ok().map(|f| (id.clone(), f))
+                            pm_native_migrate::platform::open_dir(path)
+                                .ok()
+                                .map(|f| (id.clone(), f))
                         })
                         .collect();
                     let mut trees: BTreeMap<String, Tree> = BTreeMap::new();
@@ -188,6 +190,7 @@ impl Sync {
 }
 
 /// An open directory descriptor follows Finder renames and moves on its volume.
+#[cfg(target_os = "macos")]
 fn directory_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
     use std::os::fd::AsRawFd;
     let mut bytes = [0u8; 1024];
@@ -199,6 +202,31 @@ fn directory_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     Some(std::ffi::OsString::from_vec(bytes[..end].to_vec()).into())
 }
+/// The open directory's path (GetFinalPathNameByHandle; moves while open are
+/// not tracked yet).
+#[cfg(windows)]
+fn directory_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW};
+    let mut wide = vec![0u16; 1024];
+    // SAFETY: the buffer is writable for `wide.len()` elements.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(
+            HANDLE(file.as_raw_handle() as _),
+            &mut wide,
+            FILE_NAME_NORMALIZED,
+        )
+    };
+    if n == 0 || n as usize >= wide.len() {
+        return None;
+    }
+    let text = String::from_utf16_lossy(&wide[..n as usize]);
+    // The API returns a `\\?\`-prefixed path.
+    Some(std::path::PathBuf::from(
+        text.strip_prefix(r"\\?\").unwrap_or(&text),
+    ))
+}
 
 #[cfg(test)]
 mod tests {
@@ -207,13 +235,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let before = dir.path().join("Before");
         std::fs::create_dir(&before).unwrap();
-        let handle = std::fs::File::open(&before).unwrap();
+        let handle = pm_native_migrate::platform::open_dir(&before).unwrap();
         let after = dir.path().join("After");
         std::fs::rename(&before, &after).unwrap();
-        assert_eq!(
-            super::directory_path(&handle),
-            Some(after.canonicalize().unwrap())
+        // Windows `canonicalize` keeps the `\\?\` prefix `directory_path`
+        // strips; macOS paths never carry it.
+        let expected = after.canonicalize().unwrap();
+        let expected = std::path::PathBuf::from(
+            expected
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_string(),
         );
+        assert_eq!(super::directory_path(&handle), Some(expected));
     }
 }
 

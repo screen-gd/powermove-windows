@@ -65,8 +65,8 @@ impl ServiceStorage {
             let mut marker = private_file(&root.join("pm-services-root"))?;
             marker.write_all(b"pm-services-v1\n")?;
             marker.sync_all()?;
-            File::open(root)?.sync_all()?;
-            File::open(root.parent().context("missing root parent")?)?.sync_all()?;
+            sync_dir(root)?;
+            sync_dir(root.parent().context("missing root parent")?)?;
         }
         let lock_path = root.join("writer.lock");
         reject_symlink(&lock_path)?;
@@ -92,8 +92,8 @@ impl ServiceStorage {
         let path = parent.join(digest(key.as_bytes()));
         reject_symlink(&path)?;
         fs::create_dir_all(&path)?;
-        File::open(&parent)?.sync_all()?;
-        File::open(&self.root)?.sync_all()?;
+        sync_dir(&parent)?;
+        sync_dir(&self.root)?;
         Ok(path)
     }
 
@@ -222,12 +222,12 @@ impl ServiceStorage {
         receipt.write_all(checksum.as_bytes())?;
         receipt.sync_all()?;
         // A published generation must never outlive its integrity receipt.
-        File::open(directory)?.sync_all()?;
+        sync_dir(directory)?;
         let destination = directory.join(format!("{generation:020}.data"));
         // Hard-link is an atomic no-clobber publication. Keep the staging name as archive.
         fs::hard_link(&staging, &destination)?;
-        File::open(directory)?.sync_all()?;
-        File::open(directory.parent().context("missing parent")?)?.sync_all()?;
+        sync_dir(directory)?;
+        sync_dir(directory.parent().context("missing parent")?)?;
         Ok((generation, destination))
     }
 }
@@ -280,6 +280,26 @@ pub(crate) fn reject_symlink(path: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     Ok(())
+}
+
+/// `File::open(dir).sync_all()` makes a directory's entries durable on
+/// Unix; on Windows a directory handle needs backup semantics and write
+/// access to flush.
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?
+            .sync_all()
+    }
 }
 
 fn private_file(path: &Path) -> std::io::Result<File> {

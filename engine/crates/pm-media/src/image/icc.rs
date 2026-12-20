@@ -235,7 +235,18 @@ mod tests {
         assert_eq!(classify(&[0u8; 40]), IccClass::Other);
     }
 
+    /// Windows' own sRGB profile (the system default color profile).
     #[test]
+    #[cfg(windows)]
+    fn windows_system_profile() {
+        let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+        let path = std::path::Path::new(&windir).join("System32/spool/drivers/color/sRGB Color Space Profile.icm");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(classify(&bytes), IccClass::Srgb);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
     fn system_profiles() {
         let dir = std::path::Path::new("/System/Library/ColorSync/Profiles");
         let read = |n: &str| std::fs::read(dir.join(n)).unwrap_or_else(|e| panic!("{n}: {e}"));

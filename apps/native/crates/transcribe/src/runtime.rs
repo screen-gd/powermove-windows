@@ -1,7 +1,7 @@
-//! The transcribe.cpp C API (v0.3.1, header 57b1af43650f195d), loaded from the
-//! library main ships (`@transcribe-cpp/darwin-arm64-metal`). The library's
-//! `contract.json` and every struct size are checked before any call, so a
-//! drifted library refuses with a reason instead of faulting in native code.
+//! The transcribe.cpp C API (v0.6.0, header bbf5386cbd965136), loaded from the
+//! platform library main ships. The library's `contract.json` and every struct
+//! size are checked before any call, so a drifted library refuses with a reason
+//! instead of faulting in native code.
 use libloading::{Library, Symbol};
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -9,20 +9,25 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-pub const VERSION: &str = "0.3.1";
-pub const HEADER_HASH: &str = "57b1af43650f195d";
+pub const VERSION: &str = "0.6.0";
+pub const HEADER_HASH: &str = "bbf5386cbd965136";
 pub const SAMPLE_RATE: usize = 16_000;
 const ERR_ABORTED: c_int = 13;
 const ERR_OUTPUT_TRUNCATED: c_int = 18;
 const ERR_OUTPUT_REPETITION: c_int = 19;
 const TIMESTAMPS_AUTO: c_int = 1;
 const BACKEND_AUTO: c_int = 0;
+const FEATURE_TRANSCRIPT_STYLE: c_int = 11;
+/// Every um, restart and repeat as spoken, for models that can also tidy.
+const TRANSCRIPT_STYLE_VERBATIM: c_int = 1;
 
 #[repr(C)]
 struct ModelLoadParams {
     struct_size: u64,
     backend: c_int,
     device: *mut c_void,
+    no_mmap: bool,
+    metadata_only: bool,
 }
 #[repr(C)]
 struct SessionParams {
@@ -48,6 +53,7 @@ struct RunParams {
     n_vocabulary: i32,
     prompt: *const c_char,
     prefix: *const c_char,
+    transcript_style: c_int,
 }
 #[repr(C)]
 struct Capabilities {
@@ -154,7 +160,7 @@ fn reinstall(problem: impl std::fmt::Display) -> Error {
         "Transcription can’t start: {problem}. Reinstall Powermove."
     ))
 }
-/// '0.3.1' from '0.3.1.post2' or '0.3.1-beta' (the binding's own rule).
+/// '0.6.0' from '0.6.0.post2' or '0.6.0-beta' (the binding's own rule).
 fn base(version: &str) -> &str {
     let version = version.trim();
     let end = version
@@ -168,8 +174,57 @@ fn base(version: &str) -> &str {
         .unwrap_or(0);
     version[..end].trim_end_matches('.')
 }
+/// The native library in `dir`, as the platform packages name it. Windows
+/// accepts a lib-prefixed build when the unprefixed one is absent.
+fn library_path(dir: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        dir.join("libtranscribe.dylib")
+    }
+    #[cfg(windows)]
+    {
+        let primary = dir.join("transcribe.dll");
+        let fallback = dir.join("libtranscribe.dll");
+        if primary.is_file() || !fallback.is_file() {
+            primary
+        } else {
+            fallback
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        dir.join("libtranscribe.so")
+    }
+}
+/// Load `path`. On Windows, the DLL's own folder is on the dependency search
+/// path so `transcribe.dll` reliably finds its sibling ggml/Vulkan/OpenMP DLLs.
+unsafe fn load_library(path: &Path) -> std::result::Result<Library, libloading::Error> {
+    #[cfg(windows)]
+    {
+        use libloading::os::windows::{
+            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+            Library as WindowsLibrary,
+        };
+        // SAFETY: the caller vouches for this pinned library; loading runs its
+        // initialisers. These flags keep sibling dependency resolution private
+        // to the runtime folder instead of the process's current directory.
+        unsafe {
+            WindowsLibrary::load_with_flags(
+                path,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+        }
+        .map(Library::from)
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: the caller vouches for this pinned library; loading runs its
+        // initialisers.
+        unsafe { Library::new(path) }
+    }
+}
 impl Runtime {
-    /// Load `dir/libtranscribe.dylib` after checking `dir/contract.json`
+    /// Load the platform library in `dir` after checking `dir/contract.json`
     /// (main's `verifyRuntime`) and initialise its backends from `dir`.
     pub fn load(dir: &Path) -> Result<Self> {
         let contract: serde_json::Value = std::fs::read(dir.join("contract.json"))
@@ -195,7 +250,7 @@ impl Runtime {
         }
         // SAFETY: loading the library runs its initialisers; it is the pinned
         // build whose contract was checked above.
-        let lib = unsafe { Library::new(dir.join("libtranscribe.dylib")) }
+        let lib = unsafe { load_library(&library_path(dir)) }
             .map_err(|e| reinstall(format!("its library didn’t load ({e})")))?;
         let runtime = Self {
             lib,
@@ -264,6 +319,8 @@ impl Runtime {
             struct_size: 0,
             backend: 0,
             device: std::ptr::null_mut(),
+            no_mmap: false,
+            metadata_only: false,
         };
         let mut handle = std::ptr::null_mut();
         // SAFETY: the init fills our checked-size struct; load reads it and the path.
@@ -275,11 +332,15 @@ impl Runtime {
                 "loading the model",
             )?;
         }
+        let supports: Symbol<unsafe extern "C" fn(*mut c_void, c_int) -> bool> =
+            self.symbol("transcribe_model_supports")?;
         let mut model = Model {
             runtime: self,
             handle,
             session: std::ptr::null_mut(),
             languages: vec![],
+            // SAFETY: a query of the live model handle.
+            verbatim: unsafe { supports(handle, FEATURE_TRANSCRIPT_STYLE) },
         };
         model.languages = model.capabilities()?;
         let init: Symbol<unsafe extern "C" fn(*mut SessionParams)> =
@@ -312,6 +373,8 @@ pub struct Model<'a> {
     session: *mut c_void,
     /// The model's own language tags (Nemotron says de-DE where we say de).
     pub languages: Vec<String>,
+    /// The model can tidy its transcript, so runs ask for it verbatim.
+    verbatim: bool,
 }
 // SAFETY: transcribe.cpp handles are used from one thread at a time; `Model`
 // is moved to the transcription worker, never shared.
@@ -384,6 +447,9 @@ impl Model<'_> {
             let mut params: RunParams = std::mem::zeroed();
             init(&mut params);
             params.timestamps = TIMESTAMPS_AUTO;
+            if self.verbatim {
+                params.transcript_style = TRANSCRIPT_STYLE_VERBATIM;
+            }
             if let Some(language) = &language {
                 params.language = language.as_ptr();
             }
@@ -487,9 +553,27 @@ mod tests {
     use super::*;
     #[test]
     fn versions_compare_by_their_numeric_base() {
-        assert_eq!(base("0.3.1.post2"), "0.3.1");
-        assert_eq!(base("0.3.1-beta"), "0.3.1");
-        assert_eq!(base(" 0.3.1 "), "0.3.1");
+        assert_eq!(base("0.6.0.post2"), "0.6.0");
+        assert_eq!(base("0.6.0-beta"), "0.6.0");
+        assert_eq!(base(" 0.6.0 "), "0.6.0");
+    }
+    #[test]
+    fn the_library_name_matches_the_platform_package() {
+        let dir = std::env::temp_dir().join(format!("pm-transcribe-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(library_path(&dir), dir.join("libtranscribe.dylib"));
+        #[cfg(windows)]
+        {
+            assert_eq!(library_path(&dir), dir.join("transcribe.dll"));
+            std::fs::write(dir.join("libtranscribe.dll"), b"").unwrap();
+            assert_eq!(library_path(&dir), dir.join("libtranscribe.dll"));
+            std::fs::write(dir.join("transcribe.dll"), b"").unwrap();
+            assert_eq!(library_path(&dir), dir.join("transcribe.dll"));
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        assert_eq!(library_path(&dir), dir.join("libtranscribe.so"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn a_missing_or_drifted_runtime_refuses_with_a_reason() {
@@ -502,24 +586,32 @@ mod tests {
         );
         std::fs::write(
             dir.join("contract.json"),
-            r#"{"version":"0.3.1","header_hash":"0000"}"#,
+            r#"{"version":"0.6.0","header_hash":"0000"}"#,
         )
         .unwrap();
         let err = Runtime::load(&dir).err().unwrap().to_string();
         assert!(
-            err.contains("built for header 0000, but its binding expects 57b1af43650f195d"),
+            err.contains("built for header 0000, but its binding expects bbf5386cbd965136"),
             "{err}"
         );
         std::fs::write(
             dir.join("contract.json"),
-            r#"{"version":"0.4.0","header_hash":"57b1af43650f195d"}"#,
+            r#"{"version":"0.7.0","header_hash":"bbf5386cbd965136"}"#,
         )
         .unwrap();
         let err = Runtime::load(&dir).err().unwrap().to_string();
         assert!(
-            err.contains("version 0.4.0, but its binding is 0.3.1"),
+            err.contains("version 0.7.0, but its binding is 0.6.0"),
             "{err}"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// The pinned Windows runtime loads with every checked struct size.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires PM_TRANSCRIBE_RUNTIME from fetch-transcribe-windows.ps1"]
+    fn loads_pinned_windows_runtime() {
+        let dir = std::env::var_os("PM_TRANSCRIBE_RUNTIME").expect("set PM_TRANSCRIBE_RUNTIME");
+        Runtime::load(Path::new(&dir)).unwrap();
     }
 }

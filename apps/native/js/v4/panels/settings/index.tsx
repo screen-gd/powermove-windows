@@ -577,7 +577,7 @@ const extensionSymbols: Record<ExtensionCategory, string> = {
 };
 const extensionFilters = Object.keys(extensionFilterLabels) as ExtensionFilter[];
 const attentionLabel = (item: Extension) =>
-  item.attention === "missing" ? "Missing files" : "Needs attention";
+  item.attention === "missing" ? "Missing files" : "Couldn't start";
 
 function ExtensionRows({
   category,
@@ -620,7 +620,8 @@ function ExtensionRows({
             metadata={{
               rowCount: rows.length,
               rowFloor: Math.min(rows.length, 40),
-              rowHeight: 48,
+              // A row is a name over one secondary line: 44pt.
+              rowHeight: 44,
               rowHeightToken: "metrics.form_row",
               anchorId: anchorId ?? "",
             }}
@@ -651,15 +652,16 @@ function ExtensionRows({
                     metadata={{ settingsLayout: "nameButton" }}
                     onClick={() => model.viewExtension(item.id)}
                   />
-                  {subtitle ? (
+                  {item.attention ? (
+                    // The status takes the subtitle's line: the row keeps one
+                    // height and its switch stays in the trailing column.
+                    <text role="status" metadata={{ settingsLayout: "error" }} style={{ whiteSpace: "nowrap" }}>
+                      {item.attention === "error" ? `${attentionLabel(item)} · open for details` : attentionLabel(item)}
+                    </text>
+                  ) : subtitle ? (
                     <text metadata={{ settingsLayout: "secondary" }} style={{ whiteSpace: "nowrap" }}>{subtitle}</text>
                   ) : null}
                   <div metadata={{ settingsLayout: "line" }}>
-                    {item.attention && (
-                      <text role="status" metadata={{ settingsLayout: "error" }} style={{ whiteSpace: "nowrap" }}>
-                        {attentionLabel(item)}
-                      </text>
-                    )}
                     <UI.Switch
                       {...(item.binding
                         ? { binding: item.binding, disabled: !model.services || model.pending.has(item.id) }
@@ -750,7 +752,10 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           </div>
           {detail.attention && (
             <div role="group" label="Extension status" metadata={{ settingsLayout: "row" }}>
-              <RowCopy title="Extension status" detail={attentionLabel(detail)} />
+              <RowCopy
+                title="Extension status"
+                detail={detail.attentionError ? `${attentionLabel(detail)}: ${detail.attentionError}` : attentionLabel(detail)}
+              />
               {detail.enabled && detail.attention === "error" && (
                 <Button
                   label="Reload"
@@ -874,23 +879,15 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           <text role="heading" metadata={{ settingsLayout: "heading" }}>Mods &amp; Extensions</text>
         </div>
       ) : null}
-      {/* Search */}
+      {/* Search on its own full-width line, the type beside it; the status
+          filter under them. "Needs attention" appears only while something does. */}
       <div metadata={{ settingsLayout: "line" }}>
-        <UI.SegmentedControl
-          label="Extension status"
-          value={model.extensionFilter}
-          options={extensionFilters.map((filter) => ({
-            id: filter,
-            label: `${extensionFilterLabels[filter]} ${counts[filter]}`,
-          }))}
-          onChange={(id) => model.setExtensionFilter(id as ExtensionFilter)}
-        />
         <UI.TextField
-          label="Filter mods & extensions"
+          label="Search mods & extensions"
           binding={bindings.extensionSearch}
           value={model.extensionQuery}
           metadata={{
-            placeholder: "Filter mods & extensions",
+            placeholder: "Search mods & extensions",
             search: true,
             settingsLayout: "filterField",
           }}
@@ -914,6 +911,24 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
             }}
           />
         ) : null}
+      </div>
+      <div metadata={{ settingsLayout: "line" }}>
+        <UI.SegmentedControl
+          label="Extension status"
+          value={model.extensionFilter}
+          options={extensionFilters
+            .filter(
+              (filter) =>
+                filter !== "attention" ||
+                counts.attention > 0 ||
+                model.extensionFilter === "attention",
+            )
+            .map((filter) => ({
+              id: filter,
+              label: `${extensionFilterLabels[filter]} ${counts[filter]}`,
+            }))}
+          onChange={(id) => model.setExtensionFilter(id as ExtensionFilter)}
+        />
       </div>
       {/* Interface Mods collapsible disclosure group (matches extension categories) */}
       {showInterfaceModsList ? (() => {
@@ -1101,9 +1116,10 @@ function MemoryNotes({ model }: { model: SettingsModel }) {
  * one letter matching hundreds of commands stays one page the host takes;
  * the rest are counted under them. */
 const SEARCH_ROWS = 40;
-/** Shortcut rows per commit: a row is about 5 KB of ops, a commit at most
- * 1 MiB. */
-const SHORTCUT_CHUNK = 60;
+/** Shortcut rows per commit: a row is about 2.2 KB of ops, keeping a commit
+ * well below the host's 1 MiB argument quota while loading the full command
+ * list in one commit. */
+const SHORTCUT_CHUNK = 280;
 function More({ count, title }: { count: number; title: string }) {
   if (count <= 0) return null;
   return (
@@ -1251,7 +1267,16 @@ function Shortcuts({
   }, [key, limit, all.length, shown.key]);
   if (!page) return null;
   const rows = all.slice(0, limit);
-  const menus = [...new Set(rows.map((row) => row.menu))];
+  const byMenu = new Map<string, import("./model").ShortcutRow[]>();
+  for (const row of rows) {
+    let list = byMenu.get(row.menu);
+    if (!list) {
+      list = [];
+      byMenu.set(row.menu, list);
+    }
+    list.push(row);
+  }
+  const menus = [...byMenu.keys()];
   const act = (op: "record" | "reset" | "clear", id: string) => {
     void model.perform({ type: "shortcut", op, id });
   };
@@ -1331,7 +1356,7 @@ function Shortcuts({
           </div>
           {menu === null ? null : (
             <UI.FormGroup label={menu}>
-              {rows.filter((row) => row.menu === menu).map(commandRow)}
+              {(byMenu.get(menu) ?? []).map(commandRow)}
             </UI.FormGroup>
           )}
         </div>
@@ -1441,7 +1466,7 @@ function SectionContent({
   );
   const rows = searching ? listed.slice(0, SEARCH_ROWS) : listed;
   const groups = [...new Set(rows.map((row) => row.group))];
-  // The recommended model first (Parakeet Ultra, as onboarding lists it), then
+  // The recommended model first (Cohere Transcribe 2 Nano, as onboarding lists it), then
   // the rest in catalogue order.
   const speech = model.publication.speech
     .filter(

@@ -546,6 +546,7 @@ fn artifacts(cfg: &Config, t: &Task, rep: u32) -> Value {
 /// A stand-in for `codex exec` that finds the run's profile (after
 /// `--add-dir`), hands the prompt to the fake host, runs `actions` with
 /// `$profile` and `$run` set, and ends its turn.
+#[cfg(unix)]
 fn script_harness(dir: &Path, actions: &str) -> PathBuf {
     let p = dir.join("harness.sh");
     std::fs::write(
@@ -561,6 +562,7 @@ fn script_harness(dir: &Path, actions: &str) -> PathBuf {
 
 // ------------------------------------------------------------ P1-4 isolation
 
+#[cfg(unix)]
 #[test]
 fn recheck_an_extension_root_that_is_a_symlink_is_never_walked() {
     let (t, mut cfg) = setup();
@@ -587,6 +589,7 @@ fn recheck_an_extension_root_that_is_a_symlink_is_never_walked() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn recheck_a_saved_project_behind_a_symlinked_exports_folder_is_never_read() {
     let (t, mut cfg) = setup();
@@ -628,6 +631,7 @@ fn recheck_a_saved_project_behind_a_symlinked_exports_folder_is_never_read() {
 
 // ------------------------------------------------------------ P1-5 deadlines
 
+#[cfg(unix)]
 #[test]
 fn recheck_an_rpc_whose_write_blocks_stops_at_its_deadline() {
     // Sol: an RPC with a 50 ms deadline sat 310 ms in its write, until the
@@ -652,6 +656,7 @@ fn recheck_an_rpc_whose_write_blocks_stops_at_its_deadline() {
     assert!(took < Duration::from_millis(200), "{took:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn recheck_cancelling_aero_on_a_host_that_stopped_reading_is_bounded() {
     // The host never reads its input: the aero/run request, its cancel and
@@ -810,6 +815,7 @@ fn recheck_aero_counts_a_tool_call_when_it_starts() {
 // ------------------------------------------------------------ network boundary
 
 /// This Mac's IPv4 addresses other than loopback, and its global IPv6 ones.
+#[cfg(target_os = "macos")]
 fn host_addresses() -> (Vec<String>, Vec<String>) {
     let out = std::process::Command::new("/sbin/ifconfig")
         .output()
@@ -832,6 +838,7 @@ fn host_addresses() -> (Vec<String>, Vec<String>) {
     (v4, v6)
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn boundary_a_replay_succeeds_and_cannot_reach_an_unrelated_loopback_listener() {
     let (_t, mut cfg) = setup();
@@ -853,6 +860,7 @@ fn boundary_a_replay_succeeds_and_cannot_reach_an_unrelated_loopback_listener() 
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn boundary_a_replay_cannot_reach_a_listener_on_this_macs_own_address() {
     let (v4, _) = host_addresses();
@@ -876,6 +884,7 @@ fn boundary_a_replay_cannot_reach_a_listener_on_this_macs_own_address() {
 
 /// Bind a listening TCP socket at `ip:port` with the given options; the
 /// error number when refused.
+#[cfg(target_os = "macos")]
 fn try_bind(ip: &str, port: u16, reuse_addr: bool, reuse_port: bool) -> Result<(), i32> {
     let ip: std::net::IpAddr = ip.parse().unwrap();
     // SAFETY: plain socket calls on a socket this function owns and closes.
@@ -937,6 +946,7 @@ fn try_bind(ip: &str, port: u16, reuse_addr: bool, reuse_port: bool) -> Result<(
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn boundary_no_other_listener_can_take_the_replay_port() {
     let rec = support::fake_recording("codex", CUT, "fake-model", "high", "prompt");

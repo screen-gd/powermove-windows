@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-[dependencies]
+# A macOS spike: on other systems its binaries only say so.
+[target.'cfg(target_os = "macos")'.dependencies]
 anyhow = "1"
 gpui = { package = "gpui-ce", path = "../../vendor/gpui-ce/crates/gpui", default-features = false }
 gpui_macos = { package = "gpui_ce_macos", path = "../../vendor/gpui-ce/crates/gpui_macos" }

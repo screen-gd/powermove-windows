@@ -19,6 +19,9 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[path = "../../../../tests/media_paths.rs"]
+mod media_paths;
+
 pub fn manifest() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -30,12 +33,7 @@ pub fn fixtures_dir() -> PathBuf {
 /// The generated corpus (tests/corpus/gen.sh): `PM_MEDIA_CORPUS` or the
 /// default cache directory. Panics with instructions when missing.
 pub fn corpus_dir() -> PathBuf {
-    let dir = std::env::var_os("PM_MEDIA_CORPUS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/media-corpus")
-        });
+    let dir = media_paths::media_corpus();
     assert!(
         dir.join("h264-bpyramid.mp4").is_file(),
         "the media corpus is missing at {}; run engine/crates/pm-media/tests/corpus/gen.sh",
@@ -45,13 +43,7 @@ pub fn corpus_dir() -> PathBuf {
 }
 
 pub fn ffmpeg_bin() -> PathBuf {
-    let dir = std::env::var_os("PM_FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        });
-    dir.join("bin/ffmpeg")
+    media_paths::ffmpeg_tool("ffmpeg")
 }
 
 pub fn videos(dir: &Path, filter: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
@@ -308,7 +300,9 @@ fn reference_for(src: &MediaSource, run: &BackendRun) -> Option<(String, usize, 
                 "libvpx"
             },
         ]),
-        Backend::Ffmpeg => {}
+        // H.264, HEVC, VP9 and AV1 decoding is exact: D3D11VA frames match
+        // FFmpeg's software decode.
+        Backend::Ffmpeg | Backend::D3d11va => {}
     }
     if run.copied_frames > 0 && run.backend == Backend::Ffmpeg && run.name.contains("converted") {
         return None;
@@ -334,6 +328,8 @@ fn reference_for(src: &MediaSource, run: &BackendRun) -> Option<(String, usize, 
     ))
 }
 
+// Off macOS every frame is in pool memory.
+#[cfg_attr(not(target_os = "macos"), allow(irrefutable_let_patterns))]
 pub fn run_file(path: &Path, only: Option<&[Backend]>, purpose: DecodePurpose) -> FileRun {
     let name = path.file_name().unwrap().to_string_lossy().to_string();
     let source = MediaSource::open(path).unwrap_or_else(|e| panic!("{name}: open: {e}"));
@@ -411,13 +407,13 @@ pub fn run_file(path: &Path, only: Option<&[Backend]>, purpose: DecodePurpose) -
             if f.copied() {
                 copied += 1;
             }
-            match &f.pixels {
-                Pixels::CoreVideo(_) => {}
-                Pixels::Pool(p) => assert!(
+            // CoreVideo buffers (macOS) have no pool planes to check.
+            if let Pixels::Pool(p) = &f.pixels {
+                assert!(
                     p.planes
                         .iter()
                         .all(|pl| pl.ptr() as usize == pl.decoder_ptr)
-                ),
+                );
             }
             seq_md5.push(f.md5_hex().unwrap());
             norm.push(norm_hash(f));

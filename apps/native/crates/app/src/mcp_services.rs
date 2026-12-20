@@ -220,12 +220,36 @@ pub(crate) fn connect_engine_with_executable(
     if let Err(error) = pm_mcp::extensions::recover_all(&extensions) {
         eprintln!("Extension change recovery failed: {error}");
     }
+    // Forks of built-in panels follow the shipped built-ins quietly: only a
+    // launch after an update that changed one does any work, and only a clean
+    // merge that builds replaces the fork (no prompt either way).
+    {
+        let profile = tools.host.profile.clone();
+        std::thread::spawn(move || {
+            let extensions = crate::extension_authoring::AppExtensions::new(profile);
+            match pm_mcp::extensions::follow_shipped(&extensions) {
+                Ok(outcomes) => {
+                    for outcome in outcomes {
+                        eprintln!("Fork follows the shipped built-in: {outcome}");
+                    }
+                }
+                Err(error) => eprintln!("Following the shipped built-ins failed: {error}"),
+            }
+        });
+    }
     // Then every extension's history: first versions, then the person's saves.
     crate::extension_history::start(tools.host.profile.clone());
     automation.extensions = Some(Arc::new(extensions));
     automation.store_reads = Some(Arc::new(StoreHttp));
     automation.services = Some(jobs.clone());
     Ok(jobs)
+}
+
+impl Tools {
+    /// App connections use the live UI bridge until the engine is attached.
+    pub fn new(host: Arc<crate::mcp::Host>, exports: PathBuf) -> Self {
+        Self::with_services(host, exports, Some(Arc::new(LiveBridgeServices)))
+    }
 }
 
 /// Live GPUI bridge delegate for `pm_mcp::services::McpServices` when running inside the app.
@@ -243,6 +267,13 @@ impl McpServices for LiveBridgeServices {
 
     fn capture_ui_snapshot(&self, project: Option<&str>) -> Option<Result<serde_json::Value>> {
         crate::panel_bridge::live_bridge().and_then(|bridge| bridge.capture_ui_snapshot(project))
+    }
+
+    fn record_ui_history(&self, project: Option<&str>, before: &serde_json::Value, after: &serde_json::Value) -> Option<Result<()>> {
+        crate::panel_bridge::live_bridge().and_then(|bridge| {
+            bridge.control_call(project, "ui.history.record", &serde_json::json!({"before":before,"after":after}))
+                .map(|result|result.map(|_| ()))
+        })
     }
 
     fn restore_ui_snapshot(
@@ -267,6 +298,13 @@ impl McpServices for EngineJobs {
 
     fn capture_ui_snapshot(&self, project: Option<&str>) -> Option<Result<serde_json::Value>> {
         crate::panel_bridge::live_bridge().and_then(|bridge| bridge.capture_ui_snapshot(project))
+    }
+
+    fn record_ui_history(&self, project: Option<&str>, before: &serde_json::Value, after: &serde_json::Value) -> Option<Result<()>> {
+        crate::panel_bridge::live_bridge().and_then(|bridge| {
+            bridge.control_call(project, "ui.history.record", &serde_json::json!({"before":before,"after":after}))
+                .map(|result|result.map(|_| ()))
+        })
     }
 
     fn restore_ui_snapshot(
@@ -454,6 +492,8 @@ impl AdaptiveSession {
         launch: Option<PathBuf>,
     ) -> anyhow::Result<(HeadlessRuntime, pm_mcp::transport::LoopbackServer)> {
         let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
+            #[cfg(windows)]
+            lock_root: crate::preview::lock_root(&self.profile),
             journal_root: Some(self.profile.join("journals")),
             backup_root: Some(self.profile.join("backups")),
             write_coordinator: Some(crate::file_coordination::system()),
@@ -655,6 +695,8 @@ pub fn headless(
     crate::mcp_extensions::run(move |fonts| -> anyhow::Result<()> {
         if eval {
             let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
+                #[cfg(windows)]
+                lock_root: Some(profile.join("project-locks")),
                 journal_root: Some(profile.join("journals")),
                 backup_root: Some(profile.join("backups")),
                 write_coordinator: Some(crate::file_coordination::system()),
@@ -1024,7 +1066,8 @@ impl EngineJobs {
             .ok_or_else(|| Error::conflict("The composition changed during engine work"))
     }
 
-    fn start(
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_still_times(
         &self,
         published: &Arc<Published>,
         settings: ExportSettings,
@@ -1035,6 +1078,7 @@ impl EngineJobs {
         offline_as_nothing: bool,
         studio_quality: Option<serde_json::Value>,
         studio_render_scale: Option<f32>,
+        still_times: Option<Vec<i64>>,
         resources: Resources,
     ) -> AnyResult<ExportHandle> {
         let media = crate::media::for_session(
@@ -1059,6 +1103,7 @@ impl EngineJobs {
         request.replace = replace;
         request.studio_quality = studio_quality;
         request.studio_render_scale = studio_render_scale;
+        request.still_times = still_times;
         // The definitions its caller pinned (`Self::resources`): the
         // window's, or with no window the same host run without a page.
         request.resources = (*resources).clone();
@@ -1079,6 +1124,35 @@ impl EngineJobs {
             overrides.pin(&mut session, published, look && current);
         }
         ExportHandle::start_scheduled(&self.executable, session, self.activity.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        &self,
+        published: &Arc<Published>,
+        settings: ExportSettings,
+        destination: PathBuf,
+        replace: bool,
+        look: bool,
+        preview: bool,
+        offline_as_nothing: bool,
+        studio_quality: Option<serde_json::Value>,
+        studio_render_scale: Option<f32>,
+        resources: Resources,
+    ) -> AnyResult<ExportHandle> {
+        self.start_with_still_times(
+            published,
+            settings,
+            destination,
+            replace,
+            look,
+            preview,
+            offline_as_nothing,
+            studio_quality,
+            studio_render_scale,
+            None,
+            resources,
+        )
     }
 }
 /// An agent's export as the Export sheet's options
@@ -1130,6 +1204,33 @@ fn finished(handle: ExportHandle) -> Result<(PathBuf, Vec<String>)> {
         ))),
     }
 }
+/// Streams the stereo mix through the native AAC writer and returns the
+/// number of samples that exceeded full scale.
+#[cfg(windows)]
+fn write_m4a(
+    mixer: &mut pm_audio::Mixer,
+    first: i64,
+    last: i64,
+    out: &std::path::Path,
+    kbps: u32,
+    replace: bool,
+) -> Result<u64> {
+    if last <= first {
+        return Err(Error::invalid("The selected range is empty."));
+    }
+    let mut writer = pm_export::win::M4aWriter::new(out, kbps, replace).map_err(failed)?;
+    let mut clipped = 0;
+    pm_audio::offline::render(mixer, first, last, 4096, |_, samples| {
+        clipped += samples.iter().filter(|v| v.abs() > 1.).count() as u64;
+        writer
+            .write(samples)
+            .map_err(|e| pm_audio::AudioError::Io(std::io::Error::other(e.to_string())))
+    })
+    .map_err(failed)?;
+    writer.finish().map_err(failed)?;
+    Ok(clipped)
+}
+
 impl EngineJobs {
     /// The mix as sound alone (wav: 24-bit 48 kHz; m4a: AAC through the
     /// system's encoder), and with `stems` each track alone (its clips as
@@ -1178,13 +1279,8 @@ impl EngineJobs {
         );
         let cache = pm_audio::SourceCache::new(64 << 20, 0);
         let document = published.snapshot.document.clone();
-        // One file from one graph: a wav, or a wav made into AAC.
+        // One file from one graph: a wav, or AAC through the platform encoder.
         let write = |graph: pm_audio::MixGraph, out: &std::path::Path| -> Result<u64> {
-            let wav = if m4a {
-                out.with_file_name(format!(".{}.wav", out.file_stem().unwrap_or_default().to_string_lossy()))
-            } else {
-                out.to_path_buf()
-            };
             let mut mixer = pm_audio::Mixer::new(
                 pm_audio::MixFormat::stereo(RATE),
                 document.clone(),
@@ -1192,6 +1288,15 @@ impl EngineJobs {
                 pm_eval::Evaluator::new(),
                 cache.clone(),
             );
+            #[cfg(windows)]
+            if m4a {
+                return write_m4a(&mut mixer, first, last, out, kbps, options.replace);
+            }
+            let wav = if m4a {
+                out.with_file_name(format!(".{}.wav", out.file_stem().unwrap_or_default().to_string_lossy()))
+            } else {
+                out.to_path_buf()
+            };
             let mut writer = pm_audio::offline::WavWriter::new(
                 std::io::BufWriter::new(std::fs::File::create(&wav)?),
                 pm_audio::offline::PcmFormat::S24,
@@ -1202,6 +1307,7 @@ impl EngineJobs {
             pm_audio::offline::render(&mut mixer, first, last, 4096, |at, samples| writer.write(at, samples))
                 .map_err(failed)?;
             let (_, _, clipped) = writer.finish().map_err(failed)?;
+            #[cfg(target_os = "macos")]
             if m4a {
                 let made = std::process::Command::new("/usr/bin/afconvert")
                     .args(["-f", "m4af", "-d", "aac", "-b", &(kbps * 1000).to_string()])
@@ -1773,6 +1879,18 @@ fn frames_side_by_side(
     resources: &Resources,
     budget: Option<Duration>,
 ) -> AnyResult<Vec<Vec<u8>>> {
+    // For multi-frame 3D renders, reuse a single warm child process so MetalFX,
+    // Studio shaders, BLAS acceleration structures, and photon maps are built
+    // once across all requested frames instead of once per timestamp.
+    if times.len() > 1
+        && budget.is_none()
+        && pm_engine_service::draws_studio(
+            &published.snapshot.document,
+            &published.snapshot.render_comp(),
+        )
+    {
+        return frames_studio_batch(jobs, published, fps, times, size, capture, resources.clone());
+    }
     let started = Instant::now();
     let mut out = Vec::with_capacity(times.len());
     for round in times.chunks(FRAMES_AT_ONCE) {
@@ -1889,6 +2007,81 @@ pub(crate) fn poster_missed_media(project: &str) -> bool {
         .unwrap()
         .as_ref()
         .is_some_and(|all| all.contains(project))
+}
+fn frames_studio_batch(
+    jobs: &EngineJobs,
+    published: &Arc<Published>,
+    fps: f64,
+    times: &[f64],
+    size: Size,
+    capture: Capture,
+    resources: Resources,
+) -> AnyResult<Vec<Vec<u8>>> {
+    let rate = pm_time::rate_from_document(None, fps)?.rate;
+    let still_ticks: Vec<i64> = times
+        .iter()
+        .map(|&t| pm_time::ticks_from_seconds(t))
+        .collect::<std::result::Result<_, _>>()?;
+    let start = still_ticks.first().copied().unwrap_or(0);
+    let span = rate.den() as f64 / rate.num() as f64;
+    let end = pm_time::ticks_from_seconds(times.first().copied().unwrap_or(0.0) + span)?;
+    let output = tempfile::tempdir_in(jobs.cache.as_path())?;
+    let destination = output.path().join("frames");
+    let settings = ExportSettings {
+        format: ExportFormat::PngSequence { sixteen_bit: false },
+        alpha: MCP_LOOK.alpha,
+        quality: QualityTier::High,
+        size,
+        frame_rate: FrameRate::new(u32::try_from(rate.num())?, u32::try_from(rate.den())?),
+        range: TickRange {
+            start: Ticks::new(start)?,
+            end: Ticks::new(end)?,
+        },
+        audio: false,
+        audio_index_playhead: None,
+        motion_blur: MCP_LOOK.motion_blur,
+        color: OutputColor::SrgbImage,
+        precision: Precision::Float16,
+        dither: false,
+        draft_from_proxies: true,
+        delivery: Default::default(),
+    };
+    let handle = jobs.start_with_still_times(
+        published,
+        settings,
+        destination,
+        false,
+        true,
+        capture.draws_offline_cards(),
+        capture == Capture::Poster,
+        None,
+        None,
+        Some(still_ticks),
+        resources,
+    )?;
+    while matches!(
+        handle.status().state,
+        JobState::Queued | JobState::Running | JobState::WaitingForMedia
+    ) {
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    let (directory, _) = finished(handle)?;
+    let mut files = std::fs::read_dir(&directory)?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|e| e == "png"))
+        .collect::<Vec<_>>();
+    files.sort();
+    if files.len() != times.len() {
+        anyhow::bail!(
+            "Studio still batch produced {} frames, expected {}",
+            files.len(),
+            times.len()
+        );
+    }
+    files
+        .into_iter()
+        .map(|path| Ok(std::fs::read(path)?))
+        .collect()
 }
 fn first_png(directory: &Path) -> AnyResult<Vec<u8>> {
     let mut frames = std::fs::read_dir(directory)?
@@ -3283,7 +3476,11 @@ impl EngineHook for EngineJobs {
             .collect();
         let big = if probes.is_empty() { vec![] } else { self.source_frames(&r.request, &probes, size).unwrap_or_default() };
         let read = big.len() == probes.len();
-        let texts = if read { crate::faces::text(&big) } else { vec![] };
+        let texts = if read {
+            crate::faces::text(&big).map_err(Error::invalid)?
+        } else {
+            vec![]
+        };
         let out = Structure {
             step,
             boundaries,
@@ -3292,20 +3489,26 @@ impl EngineHook for EngineJobs {
                 .enumerate()
                 .map(|(i, shot)| {
                     let here = read && i < READ;
-                    StructureShot {
-                        faces: here.then(|| crate::faces::detect(&big[2 * i..2 * i + 2])),
+                    Ok(StructureShot {
+                        faces: if here {
+                            Some(crate::faces::detect(&big[2 * i..2 * i + 2]).map_err(Error::invalid)?)
+                        } else {
+                            None
+                        },
                         // The text both frames show (a card holds still; a
                         // caption over moving footage changes): the frame
                         // with less of it.
-                        text: here.then(|| {
+                        text: if here {
                             let (a, b) = (&texts[2 * i], &texts[2 * i + 1]);
                             let area = |v: &Vec<[f64; 4]>| v.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum::<f64>();
-                            if area(a) <= area(b) { a.clone() } else { b.clone() }
-                        }),
+                            Some(if area(a) <= area(b) { a.clone() } else { b.clone() })
+                        } else {
+                            None
+                        },
                         shot,
-                    }
+                    })
                 })
-                .collect(),
+                .collect::<Result<Vec<_>>>()?,
         };
         if let Ok(mut k) = KEPT.lock() {
             if k.len() >= 16 {
@@ -3364,18 +3567,21 @@ impl EngineHook for EngineJobs {
         if small.len() != times.len() || big.len() != times.len() {
             return Err(Error::invalid("Engine did not return every requested media frame"));
         }
-        Ok(changes
+        let pictures = changes
             .into_iter()
             .enumerate()
-            .map(|(i, change)| pm_mcp::media_tools::PictureCompare {
-                change,
-                shift: Some(picture_shift(&small[2 * i], &small[2 * i + 1])),
-                faces: [
-                    crate::faces::detect(std::slice::from_ref(&big[2 * i])),
-                    crate::faces::detect(std::slice::from_ref(&big[2 * i + 1])),
-                ],
+            .map(|(i, change)| {
+                Ok(pm_mcp::media_tools::PictureCompare {
+                    change,
+                    shift: Some(picture_shift(&small[2 * i], &small[2 * i + 1])),
+                    faces: [
+                        crate::faces::detect(std::slice::from_ref(&big[2 * i])).map_err(Error::invalid)?,
+                        crate::faces::detect(std::slice::from_ref(&big[2 * i + 1])).map_err(Error::invalid)?,
+                    ],
+                })
             })
-            .collect())
+            .collect::<Result<Vec<_>>>()?;
+        Ok(pictures)
     }
     fn sample(&self, request: &FrameRequest) -> Result<Vec<Image>> {
         let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
@@ -3394,12 +3600,14 @@ impl EngineHook for EngineJobs {
         let frames = self.source_frames(&request.request, &times, (request.width, request.height))?;
         let frames_out = frames
             .iter()
-            .map(|(pixels, w, h)| pm_mcp::media_tools::FrameLayout {
-                faces: crate::faces::in_one(pixels, *w, *h),
-                bodies: crate::faces::bodies_in_one(pixels, *w, *h),
-                text: crate::overlays::text_lines(pixels, *w, *h),
+            .map(|(pixels, w, h)| {
+                Ok(pm_mcp::media_tools::FrameLayout {
+                    faces: crate::faces::in_one(pixels, *w, *h).map_err(Error::invalid)?,
+                    bodies: crate::faces::bodies_in_one(pixels, *w, *h),
+                    text: crate::overlays::text_lines(pixels, *w, *h).map_err(Error::invalid)?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         Ok(pm_mcp::media_tools::Layout { frames: frames_out, graphics: crate::overlays::graphics(&frames) })
     }
     fn luma(&self, request: &FrameRequest, regions: &[[f64; 4]]) -> Result<Vec<Vec<[f64; 4]>>> {
@@ -3411,7 +3619,7 @@ impl EngineHook for EngineJobs {
     fn faces(&self, request: &FrameRequest) -> Result<Vec<[f64; 4]>> {
         let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
         let frames = self.source_frames(&request.request, &times, (request.width, request.height))?;
-        Ok(crate::faces::detect(&frames))
+        crate::faces::detect(&frames).map_err(Error::invalid)
     }
     fn sheet(&self, request: &SheetRequest) -> Result<Image> {
         let times: Vec<f64> = request.cells.iter().map(|c| c.source).collect();
@@ -4539,7 +4747,8 @@ mod relink_tests {
                 PathBuf::from(std::env::var("HOME").unwrap())
                     .join("Library/Caches/powermove-engine/ffmpeg/out")
             })
-            .join("bin/ffmpeg")
+            .join("bin")
+            .join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX))
     }
 
     /// A one-second clip with a picture and one mono PCM stream per click.
@@ -4900,5 +5109,78 @@ mod relink_tests {
             .as_f64()
             .unwrap();
         assert!((dur - 1.2).abs() < 1e-3, "{dur}");
+    }
+
+    /// The Windows sound export encodes stereo AAC from the mix graph, not a
+    /// wav copy, and keeps audible signal through the end of the file.
+    #[cfg(windows)]
+    #[test]
+    fn m4a_export_decodes_stereo_aac() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("tone.wav");
+        let frames = 48_000usize;
+        let tone: Vec<f32> = (0..frames)
+            .flat_map(|i| {
+                let s = (i as f32 * 440.0 * 2.0 * std::f32::consts::PI / 48_000.0).sin() * 0.25;
+                [s, s]
+            })
+            .collect();
+        let mut wav = pm_audio::offline::WavWriter::new(
+            std::io::BufWriter::new(std::fs::File::create(&source).unwrap()),
+            pm_audio::offline::PcmFormat::S24,
+            2,
+            48_000,
+        )
+        .unwrap();
+        wav.write(0, &tone).unwrap();
+        wav.finish().unwrap();
+
+        let doc = Arc::new(pm_model::Document::new(
+            Some(
+                pm_model::json::parse(
+                    r#"{"id":"P","compId":"C","fps":30,"dur":1,"layers":[{"id":"a","type":"audio","from":0,"dur":1,"on":true,"d":{"asset":"s","gain":1,"trim":0,"fadeIn":0,"fadeOut":0,"speed":1}}],"comps":{}}"#,
+                )
+                .unwrap(),
+            ),
+            1,
+        ));
+        let cache = pm_audio::SourceCache::new(64 << 20, 0);
+        let resolved = source.clone();
+        let resolver = move |_: &str| Some(resolved.clone());
+        let graph = pm_audio::MixGraph::build(&doc, "C", &mut pm_eval::Evaluator::new(), &cache, &resolver)
+            .unwrap();
+        let mut mixer = pm_audio::Mixer::new(
+            pm_audio::MixFormat::stereo(48_000),
+            doc,
+            Arc::new(graph),
+            pm_eval::Evaluator::new(),
+            cache.clone(),
+        );
+        let out = root.join("tone.m4a");
+        std::fs::write(&out, b"old").unwrap();
+        assert_eq!(
+            write_m4a(&mut mixer, 0, frames as i64, &out, 128, true).unwrap(),
+            0
+        );
+        assert_ne!(std::fs::read(&out).unwrap().as_slice(), b"old");
+        cache.shutdown();
+
+        let mut decoder = pm_media::audio::AudioDecoder::open(&out, None).unwrap();
+        assert_eq!(decoder.info().codec, "aac");
+        assert_eq!(decoder.info().sample_rate, 48_000);
+        assert_eq!(decoder.info().channels(), 2);
+        let mut decoded = vec![Vec::<f32>::new(), Vec::new()];
+        loop {
+            if decoder.read(&mut decoded, 4096).unwrap() == 0 {
+                break;
+            }
+        }
+        assert!(decoded[0].len().abs_diff(frames) <= 1024);
+        let tail = decoded[0].len().saturating_sub(64);
+        assert!(
+            decoded[0][tail..].iter().any(|v| v.abs() > 0.01),
+            "decoded tail carries the tone"
+        );
     }
 }

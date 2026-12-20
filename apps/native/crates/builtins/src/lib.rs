@@ -4,7 +4,10 @@
 mod agent_context;
 pub mod agent_completion;
 mod agent_host;
+mod agent_media;
 mod presets;
+mod panel_header;
+pub use panel_header::HeaderPlans;
 pub use agent_host::NoticeSink;
 mod agent_tasks;
 mod chrome;
@@ -47,10 +50,12 @@ impl<T: ?Sized> LockShared<T> for std::sync::Mutex<T> {
 #[cfg(test)]
 mod agent_tests;
 mod data;
+#[cfg(test)]
+#[path = "../../../test-support/python.rs"]
+pub(crate) mod python;
 pub mod delivery;
 pub mod figma;
 pub mod media_import;
-#[cfg(target_os = "macos")]
 pub mod svg_import;
 mod models;
 mod properties;
@@ -58,7 +63,14 @@ mod publication;
 mod settings;
 pub mod speech;
 mod timeline_easing;
+
+/// The same handle pair the Easing panel shows for the current selection.
+pub fn selected_easing_curve(project: &pm_kernel::Published) -> Option<[f64; 4]> {
+    timeline_easing::selected_ease(project.snapshot.root()?, &project.selection).curve
+}
+
 mod ui_surfaces;
+mod toolbar_declaration;
 pub use ui_surfaces::{BUILTIN_SLOTS, is_protected_surface, is_valid_slot};
 pub mod virtualization;
 mod wakers;
@@ -86,6 +98,15 @@ pub(crate) fn ms(d: std::time::Duration) -> f64 {
 use data::Backend;
 use pm_kernel::KernelHandle;
 use pm_runtime_v8::*;
+
+/// Process-wide V8 bytecode cache shared across all windows and built-in panels
+/// so `BUNDLE` compiles once per process instead of once per panel per window.
+fn shared_builtin_code_cache() -> CodeCache {
+    static CACHE: std::sync::OnceLock<CodeCache> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| CodeCache::new(4 * 1024 * 1024))
+        .clone()
+}
 use pm_surface::{
     Surface, events::EventDetail, host_api::*, host_data::HostDataService, interaction::Interaction,
 };
@@ -109,6 +130,26 @@ pub struct BuiltinPanel {
     /// Shown in its own window rather than docked.
     pub window: bool,
 }
+/// Plans pm.edit's typed commands into kernel commands against a published
+/// snapshot. The app installs it (the planner lives with the agent scripts
+/// that share it), so extension panels write with everything agents can.
+pub type EditPlanner = dyn Fn(
+        &pm_kernel::Snapshot,
+        &[String],
+        &[Value],
+        f64,
+        Option<&pm_kernel::state::StateSnapshot>,
+    ) -> std::result::Result<Vec<pm_kernel::Command>, String>
+    + Send
+    + Sync;
+pub static EDIT_PLANNER: std::sync::OnceLock<Box<EditPlanner>> = std::sync::OnceLock::new();
+/// An asset's waveform peaks (`media.waveform`), read by the app's
+/// waveform cache: `Ok(None)` while being read.
+pub type WaveformReader = dyn Fn(Option<&pm_model::Node>, &str, f64, f64, usize) -> std::result::Result<Option<Vec<f32>>, String>
+    + Send
+    + Sync;
+pub static WAVEFORM_READER: std::sync::OnceLock<Box<WaveformReader>> = std::sync::OnceLock::new();
+
 pub static BUILTIN_PANELS: std::sync::LazyLock<Vec<BuiltinPanel>> =
     std::sync::LazyLock::new(|| {
         let list: Vec<Value> = serde_json::from_str(include_str!("../../../js/v4/app/panels.json"))
@@ -136,7 +177,7 @@ const SOURCES: &str = include_str!(concat!(env!("OUT_DIR"), "/builtin-sources.js
 /// The shipped built-in sources as folders under `root`, written once per build
 /// and never changed after, so forks always copy what this app runs.
 pub fn builtin_sources(root: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
     let stamp = {
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -156,7 +197,13 @@ pub fn builtin_sources(root: &std::path::Path) -> std::io::Result<std::path::Pat
             let file = scratch.join(&id).join(path);
             fs::create_dir_all(file.parent().unwrap())?;
             fs::write(&file, text)?;
-            fs::set_permissions(&file, fs::Permissions::from_mode(0o444))?;
+            // Read-only on Unix. Not on Windows, where the attribute would
+            // stop the app from removing a failed or outdated copy.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o444))?;
+            }
         }
     }
     fs::write(scratch.join(".complete"), stamp.as_bytes())?;
@@ -203,7 +250,7 @@ struct Entry {
     revoked: bool,
     backend: Arc<Mutex<Backend>>,
     router: HostRouter<HostDataService<data::Data>>,
-    surface: Surface,
+    surface: Arc<Surface>,
     transfer: surface_transfer::Transfer,
     interaction: Interaction,
     /// A v4 extension's viewer overlay (`overlays.viewer`).
@@ -350,7 +397,10 @@ struct Broker {
     platform: Mutex<Vec<PlatformRequest>>,
     drop_lookup: Mutex<Option<DropLookup>>,
     errors: Mutex<Vec<String>>,
-    facts: Mutex<Value>,
+    facts: Mutex<Arc<Value>>,
+    status_bar: Mutex<Value>,
+    panel_header_regions: Mutex<panel_header::HeaderRegions>,
+    status_bar_failed: Mutex<Option<u64>>,
     timeline_view: Arc<Mutex<Option<Arc<pm_panel_timeline::TimelineModel>>>>,
     timeline_outline: Arc<Mutex<Option<Arc<pm_panel_timeline::TimelineModel>>>>,
     platform_replies: Mutex<BTreeMap<u64, Value>>,
@@ -395,6 +445,7 @@ struct Broker {
     slots_cleared: Mutex<Vec<String>>,
     /// Layer 1: window toolbar items (`toolbar.contribute`), by panel.
     toolbar_items: ui_surfaces::Contributions,
+    toolbar_declaration: ui_surfaces::Contributions,
     toolbar_mods: ui_surfaces::Contributions,
     toolbar_add_items: ui_surfaces::Contributions,
     status_bar_items: ui_surfaces::Contributions,
@@ -454,7 +505,7 @@ impl EffectDesk {
                 let mut backend = entry.backend.shared();
                 backend.sync()?;
                 let caller = backend.caller;
-                let model = backend.model.as_ref().ok_or("No open project")?;
+                let model = backend.ensure_model()?;
                 let targets = model
                     .selected_layers()
                     .iter()
@@ -927,6 +978,217 @@ impl Builtins {
         link.touch();
         Ok(effect.is_some())
     }
+    /// Onboarding's editor mash (`firstRunInterfaceMash`): a new thread in
+    /// this window's Agent panel, with Project access, on `provider` and
+    /// `model` (the provider's default when the model is empty or this
+    /// install does not list it), asking for `prompt`. Sent at once when the
+    /// provider is signed in; otherwise the request waits in the composer,
+    /// where the panel shows how to connect. Answers whether it was sent.
+    /// Call it off the main thread.
+    pub fn send_agent_request(
+        &self,
+        prompt: &str,
+        provider: &str,
+        model: &str,
+        effort: &str,
+    ) -> std::result::Result<bool, String> {
+        use pm_agents::Provider;
+        let closed = || "Open the Agent panel to send the request.".to_owned();
+        let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
+        let provider = match provider {
+            "chatgpt" => Provider::Chatgpt,
+            "claude" => Provider::Claude,
+            "compatible" => Provider::Compatible,
+            _ => Provider::Aero,
+        };
+        let (agent, link) = {
+            let backend = self.backend("agent").map_err(|_| closed())?;
+            let backend = backend.shared();
+            let agent = backend.native.agent.clone().ok_or_else(closed)?;
+            (agent, backend.native.agent_link.clone())
+        };
+        // A window that just opened is still reading its sign-ins: wait for
+        // the answer (off the main thread), so a signed-in agent gets the
+        // request instead of a draft left waiting in its composer.
+        // (Before the accounts load, it reads as signed out too: only a
+        // connection ends the wait early.)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while !link.available(provider) && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        let run_effect = |effect: &pm_panel_agentpanel::model::Effect| {
+            agent_host::run_effect(
+                &agent,
+                &link,
+                &self.broker.kernel,
+                self.broker.application,
+                effect,
+            )
+        };
+        let now = agent_host::now_ms();
+        let thread = {
+            let mut state = agent.shared();
+            state
+                .panel
+                .new_thread(&pm_kernel::new_id("agent-thread"), now)
+                .map_err(failed)?
+        };
+        let access = agent
+            .shared()
+            .panel
+            .set_access(&thread, "project")
+            .map_err(failed)?;
+        if let Some(effect) = access {
+            run_effect(&effect)?;
+        }
+        let effect = {
+            let mut state = agent.shared();
+            let catalog = link.catalog(provider);
+            // The model asked for, else the provider's own default.
+            if state
+                .panel
+                .set_provider(&thread, provider, model.to_owned(), catalog.clone())
+                .is_err()
+            {
+                let _ = state
+                    .panel
+                    .set_provider(&thread, provider, String::new(), catalog);
+            }
+            // The reasoning level picked in onboarding's composer, when
+            // the model takes it (else the model's own default stays).
+            if !effort.is_empty() {
+                let model = state.panel.session(&thread).ok().map(|s| s.settings.model.clone());
+                if let Some(model) = model {
+                    let _ = state.panel.set_model(&thread, model, effort.to_owned());
+                }
+            }
+            let effect = if link.available(provider)
+                && agent_host::admit_send(&state, &thread).is_ok()
+            {
+                Some(
+                    state
+                        .panel
+                        .send_message(
+                            &thread,
+                            prompt,
+                            &[],
+                            &pm_kernel::new_id("run"),
+                            &pm_kernel::new_id("request"),
+                            now,
+                        )
+                        .map_err(failed)?,
+                )
+            } else {
+                state
+                    .panel
+                    .set_draft_text(&thread, prompt, now)
+                    .map_err(failed)?;
+                None
+            };
+            state
+                .panel
+                .save(
+                    &mut models::KernelStore::new(
+                        self.broker.kernel.clone(),
+                        self.broker.application,
+                    ),
+                    now,
+                )
+                .map_err(failed)?;
+            effect
+        };
+        if let Some(effect) = &effect {
+            run_effect(effect)?;
+        }
+        link.touch();
+        // Onboarding watches this thread work while its steps go on.
+        *INTERFACE_FEED.lock().unwrap_or_else(|p| p.into_inner()) = Some((agent.clone(), thread.clone()));
+        Ok(effect.is_some())
+    }
+    /// A panel's button asks the Agent (`agent.ask`): a new thread in this
+    /// window's Agent panel, with Project access, on the model the panel
+    /// runs now, sending `prompt` at once when that model can run and
+    /// leaving it in the composer otherwise. Answers whether it was sent.
+    /// Call it off the main thread.
+    pub fn ask_agent(&self, prompt: &str) -> std::result::Result<bool, String> {
+        let closed = || "Open the Agent panel to ask it.".to_owned();
+        let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
+        let (agent, link) = {
+            let backend = self.backend("agent").map_err(|_| closed())?;
+            let backend = backend.shared();
+            let agent = backend.native.agent.clone().ok_or_else(closed)?;
+            (agent, backend.native.agent_link.clone())
+        };
+        let run_effect = |effect: &pm_panel_agentpanel::model::Effect| {
+            agent_host::run_effect(
+                &agent,
+                &link,
+                &self.broker.kernel,
+                self.broker.application,
+                effect,
+            )
+        };
+        let now = agent_host::now_ms();
+        let thread = {
+            let mut state = agent.shared();
+            state
+                .panel
+                .new_thread(&pm_kernel::new_id("agent-thread"), now)
+                .map_err(failed)?
+        };
+        let access = agent
+            .shared()
+            .panel
+            .set_access(&thread, "project")
+            .map_err(failed)?;
+        if let Some(effect) = access {
+            run_effect(&effect)?;
+        }
+        let effect = {
+            let mut state = agent.shared();
+            let provider = state.panel.session(&thread).ok().map(|s| s.settings.provider);
+            let effect = if provider.is_some_and(|p| link.available(p))
+                && agent_host::admit_send(&state, &thread).is_ok()
+            {
+                Some(
+                    state
+                        .panel
+                        .send_message(
+                            &thread,
+                            prompt,
+                            &[],
+                            &pm_kernel::new_id("run"),
+                            &pm_kernel::new_id("request"),
+                            now,
+                        )
+                        .map_err(failed)?,
+                )
+            } else {
+                state
+                    .panel
+                    .set_draft_text(&thread, prompt, now)
+                    .map_err(failed)?;
+                None
+            };
+            state
+                .panel
+                .save(
+                    &mut models::KernelStore::new(
+                        self.broker.kernel.clone(),
+                        self.broker.application,
+                    ),
+                    now,
+                )
+                .map_err(failed)?;
+            effect
+        };
+        if let Some(effect) = &effect {
+            run_effect(effect)?;
+        }
+        link.touch();
+        Ok(effect.is_some())
+    }
     /// Opens a fresh Agent thread with `prompt` pre-filled in the composer
     /// (without sending), so the user can pick model, reasoning effort, and
     /// access before sending. Call it off the main thread.
@@ -1298,6 +1560,8 @@ impl Builtins {
             return backend.transition_commands(definition, layer, time, true);
         }
         let caller = backend.caller;
+        // Command-K uses the viewer even when its effect catalog hasn't loaded yet.
+        let model = backend.ensure_model()?;
         let request = if let Some(id) = definition.strip_prefix("preset:") {
             let saved = self
                 .broker
@@ -1307,17 +1571,11 @@ impl Builtins {
                 .into_iter()
                 .find(|p| p["id"] == id)
                 .ok_or("Preset not found")?;
-            backend
-                .model
-                .as_mut()
-                .ok_or("Open a project first.")?
+            model
                 .apply_preset(caller, &data::model(&saved)?, &[layer.into()], time)
                 .map_err(|e| e.to_string())?
         } else {
-            backend
-                .model
-                .as_mut()
-                .ok_or("Open a project first.")?
+            model
                 .add_effect_at(caller, layer, definition, time)
                 .map_err(|e| e.to_string())?
         };
@@ -1610,7 +1868,10 @@ impl Builtins {
             platform: Default::default(),
             drop_lookup: Default::default(),
             errors: Default::default(),
-            facts: Mutex::new(json!({})),
+            facts: Mutex::new(Arc::new(json!({}))),
+            status_bar: Mutex::new(Value::Null),
+            panel_header_regions: Default::default(),
+            status_bar_failed: Mutex::new(None),
             timeline_view: Default::default(),
             timeline_outline: Default::default(),
             platform_replies: Default::default(),
@@ -1627,6 +1888,7 @@ impl Builtins {
             overlay_interactive: Default::default(),
             slots_cleared: Default::default(),
             toolbar_items: Default::default(),
+            toolbar_declaration: Default::default(),
             toolbar_mods: Default::default(),
             toolbar_add_items: Default::default(),
             status_bar_items: Default::default(),
@@ -1650,8 +1912,8 @@ impl Builtins {
             format!("window:{project}"),
             Config {
                 limits: Limits {
-                    // A mounted built-in holds about 10 MiB.
-                    initial_heap_bytes: 16 * 1024 * 1024,
+                    // Start small and grow dynamically via near-limit callback.
+                    initial_heap_bytes: 8 * 1024 * 1024,
                     ..Limits::default()
                 },
                 watchdog: WatchdogPolicy::default(),
@@ -1659,7 +1921,7 @@ impl Builtins {
                 host: broker.clone(),
                 watchdog_hooks: broker.clone(),
                 engine: Some(broker.clone()),
-                cache: CodeCache::new(4 * 1024 * 1024),
+                cache: shared_builtin_code_cache(),
                 // The process's one cage account: each isolate (the nine
                 // built-ins and the user's v4 extensions, §3.4/§3.7) starts
                 // at a 16 MiB slice and grows toward its own ceiling only
@@ -1720,6 +1982,17 @@ impl Builtins {
         {
             return false;
         }
+        if panel == "agent" {
+            let (working, attention, _, background) = self.agent_status();
+            if working || attention || background > 0 {
+                return false;
+            }
+            if let Ok(backend) = self.backend(panel)
+                && let Some(agent) = backend.shared().native.agent.clone()
+            {
+                *self.broker.carried.shared() = Some(agent);
+            }
+        }
         self.retire(panel);
         self.broker.parked.shared().insert(panel.into());
         true
@@ -1749,10 +2022,10 @@ impl Builtins {
         }
         let realm = self
             .pool
-            .builtin_panel_realm(panel, self.broker.wake.clone())?;
-        self.start_in(
+            .shared_builtin_panel_realm(panel, self.broker.wake.clone())?;
+        self.start_in_bundle(
             panel,
-            format!("{BUNDLE}\n__pmBuiltin.mount({})", json!(panel)),
+            format!("__pmBuiltin.mount({})", json!(panel)),
             realm,
         )
     }
@@ -1807,6 +2080,24 @@ impl Builtins {
         realms.insert(panel.into(), realm);
         Ok(ticket)
     }
+    /// Evaluates the shared `BUNDLE` separately from the panel mount call so
+    /// every built-in panel and window hits one V8 `CodeCache` entry instead
+    /// of recompiling the entire bundle per panel.
+    fn start_in_bundle(
+        &self,
+        panel: &str,
+        mount_source: String,
+        realm: Realm,
+    ) -> Result<Ticket<Evaluation>> {
+        if matches!(panel, "agent" | "settings") {
+            self.broker.agent.add_realm(realm.clone());
+        }
+        let mut realms = self.realms.shared();
+        let _bundle = realm.eval(BUNDLE)?;
+        let ticket = realm.eval(mount_source)?;
+        realms.insert(panel.into(), realm);
+        Ok(ticket)
+    }
     /// Retire a built-in panel's realm, its writer and its surface, so the next
     /// mount of that id starts from its own first commit.
     /// Waits (bounded) for the old isolate to go, so its heap reservation is
@@ -1847,6 +2138,9 @@ impl Builtins {
         self.forks
             .shared()
             .insert(panel.into(), (fork.into(), graph.clone()));
+        // The fork runs now: a parked built-in's first show must not start
+        // it a second time (`unpark` would, under the same identity).
+        self.broker.parked.shared().remove(panel);
         self.start(panel, fork_source(fork, graph, panel))
     }
     /// The fork went away: the shipped panel comes back.
@@ -1887,6 +2181,9 @@ impl Builtins {
     pub fn agent_accounts(&self) -> Option<std::sync::Arc<pm_agents::account::Accounts>> {
         self.broker.agent.accounts()
     }
+    pub fn set_agent_media_preview(&self, preview: std::sync::Arc<agent_media::Preview>) {
+        self.broker.agent.files.shared().preview = Some(preview);
+    }
     pub fn set_agent_capture(&self, capture: std::sync::Arc<agent_context::FrameCapture>) {
         self.broker.agent.set_capture(capture);
     }
@@ -1915,9 +2212,12 @@ impl Builtins {
             return Err(Error::Invalid("extension panel id is taken"));
         }
         self.broker.extensions.shared().insert(id.into());
-        let realm = self.pool.realm(RealmKind::V4Extension(id.into()))?;
+        let realm = self
+            .pool
+            .shared_builtin_panel_realm(id, self.broker.wake.clone())?;
+        let _bundle = realm.eval(BUNDLE)?;
         let ticket = realm.eval(format!(
-            "{BUNDLE}\n__pmBuiltin.mountExtension({},{},undefined,{})",
+            "__pmBuiltin.mountExtension({},{},undefined,{})",
             json!(id),
             json!(graph.to_string()),
             hot.map_or(Value::Null, |h| json!(h)),
@@ -1991,6 +2291,9 @@ impl Builtins {
     /// Extension toolbar items since `seen`. Each descriptor includes its owning realm as `panel`.
     pub fn toolbar_items_since(&self, seen: u64) -> Option<(u64, Vec<Value>)> {
         self.broker.toolbar_items.since(seen, "panel")
+    }
+    pub fn toolbar_declaration_since(&self, seen: u64) -> Option<(u64, Vec<Value>)> {
+        self.broker.toolbar_declaration.since(seen, "panel")
     }
     /// Extension toolbar patches since `seen`. Each descriptor includes its owning realm as `panel`.
     pub fn toolbar_mods_since(&self, seen: u64) -> Option<(u64, Vec<Value>)> {
@@ -2301,16 +2604,17 @@ impl Builtins {
     ) -> Option<Result<Ticket<Evaluation>>> {
         let realm = self.realms.shared().get(panel).cloned()?;
         let entry = self.broker.entry(panel)?;
-        {
+        let updated_facts = {
             let mut facts = self.broker.facts.shared();
-            facts["time"] = json!(time);
-            facts["playing"] = json!(playing);
-        }
+            let map = Arc::make_mut(&mut *facts);
+            map["time"] = json!(time);
+            map["playing"] = json!(playing);
+            facts.clone()
+        };
         let backend = entry.shared().backend.clone();
         {
             let mut backend = backend.shared();
-            backend.native.facts["time"] = json!(time);
-            backend.native.facts["playing"] = json!(playing);
+            backend.native.facts = updated_facts;
         }
         if !self.forks.shared().contains_key(panel) && !self.needs_publication(panel) {
             return None;
@@ -2385,7 +2689,29 @@ impl Builtins {
     pub fn timeline_published(&self, p: Arc<pm_kernel::Published>) -> Arc<pm_kernel::Published> {
         self.broker.chrome.published(p)
     }
+    /// The window's own timeline columns and column headers (an interface
+    /// mod's, Settings' or an agent's `chrome.timeline`), shown over the
+    /// stored workspace as an extension's `timeline.chrome` shows: the panel
+    /// reads them from this window at once, never from a workspace write
+    /// another write may land over. `columns` absent drops them.
+    pub fn set_window_timeline_chrome(&self, chrome: &Value) {
+        const WINDOW: &str = "window";
+        let patch = timeline_patch(chrome);
+        let mut changed = self.broker.chrome.forget(WINDOW, None);
+        if patch.as_object().is_some_and(|p| !p.is_empty()) {
+            changed |= self.broker.chrome.set(WINDOW, 0, &patch);
+        }
+        if changed {
+            (self.broker.wake)();
+        }
+    }
+    /// Realms contributing timeline chrome, whether or not their manifest
+    /// declared that optional service.
+    pub fn timeline_chrome_owners(&self) -> std::collections::BTreeSet<String> {
+        self.broker.chrome.owners()
+    }
     pub fn update_facts(&self, facts: Value) {
+        let facts = Arc::new(facts);
         *self.broker.facts.shared() = facts.clone();
         for entry in self.broker.all_entries() {
             entry.shared().backend.shared().native.facts = facts.clone();
@@ -2515,6 +2841,55 @@ impl Builtins {
             "runtime.engine('export.destinationObserve',{});__pmBuiltin.publish()", destination
         ))
     }
+    /// Native shell facts, scoped to this window. Changes wake only the chrome realm.
+    pub fn update_status_bar(&self, state: Value) {
+        {
+            let mut previous = self.broker.status_bar.shared();
+            if *previous == state {
+                return;
+            }
+            *previous = state;
+        }
+        if let Some(realm) = self.realms.shared().get("status-bar").cloned() {
+            let _ = realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()");
+        }
+    }
+
+    /// Publish the full set of window chrome regions, retiring removed roots.
+    pub fn update_panel_header_regions(&self, facts: Vec<Value>) {
+        if self.broker.panel_header_regions.shared().update(facts)
+            && let Some(realm) = self.realms.shared().get("panel-header").cloned()
+        {
+            let _ = realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()");
+        }
+    }
+
+    pub fn panel_header_plans(&self, generation: u64) -> HeaderPlans {
+        if !self.is_panel_generation("panel-header", generation) {
+            return BTreeMap::new();
+        }
+        let plans = self.broker.panel_header_regions.shared().plans(generation);
+        if self.is_panel_generation("panel-header", generation) { plans } else { BTreeMap::new() }
+    }
+
+    /// Current UI source IDs and status facts for read-only window inspection.
+    pub fn interface_sources(&self) -> BTreeMap<String, String> {
+        self.forks.shared().iter().map(|(panel, (fork, _))| (panel.clone(), fork.clone())).collect()
+    }
+
+    pub fn status_bar_facts(&self) -> Value {
+        self.broker.status_bar.shared().clone()
+    }
+
+    pub fn status_bar_is_forked(&self) -> bool {
+        self.forks.shared().contains_key("status-bar")
+    }
+
+    pub fn status_bar_healthy(&self, generation: u64) -> bool {
+        self.is_panel_generation("status-bar", generation)
+            && *self.broker.status_bar_failed.shared() != Some(generation)
+    }
+
     /// A disk inventory prepared by the app worker for this Export sheet.
     pub fn set_export_extensions(&self, extensions: Value) {
         if let Some(entry) = self.broker.entry("export") {
@@ -2847,7 +3222,7 @@ impl Builtins {
         let mut event = entry
             .interaction
             .drive(
-                &mut entry.surface,
+                Arc::make_mut(&mut entry.surface),
                 generation,
                 entry.generation,
                 revision,
@@ -3370,7 +3745,7 @@ impl EngineProxy for Broker {
                     revoked: false,
                     backend,
                     router,
-                    surface: Surface::default(),
+                    surface: Arc::new(Surface::default()),
                     transfer: Default::default(),
                     overlay: Surface::default(),
                     overlay_interaction: Interaction::default(),
@@ -3448,13 +3823,30 @@ impl EngineProxy for Broker {
                     backend.tick().map_err(Error::Host)?;
                     self.forward_platform(&mut backend, panel, generation.number);
                 }
-                serde_json::to_value(
-                    entry
-                        .router
-                        .poll(input.as_u64().ok_or(Error::Invalid("request id"))?)
-                        .map_err(Error::Host)?,
-                )
-                .map_err(|e| Error::Host(e.to_string()))
+                Ok(match entry
+                    .router
+                    .poll(input.as_u64().ok_or(Error::Invalid("request id"))?)
+                    .map_err(Error::Host)?
+                {
+                    None => Value::Null,
+                    Some(ack) => {
+                        let mut m = serde_json::Map::with_capacity(10);
+                        m.insert("version".into(), ack.version.into());
+                        m.insert("realm".into(), ack.realm.into());
+                        m.insert("generation".into(), ack.generation.into());
+                        m.insert("project".into(), ack.project.into());
+                        m.insert("requestId".into(), ack.request_id.into());
+                        m.insert("revision".into(), ack.revision.into());
+                        m.insert("accepted".into(), ack.accepted.into());
+                        m.insert(
+                            "stateRevision".into(),
+                            ack.state_revision.map_or(Value::Null, Into::into),
+                        );
+                        m.insert("value".into(), ack.value.unwrap_or(Value::Null));
+                        m.insert("error".into(), ack.error.map_or(Value::Null, Into::into));
+                        Value::Object(m)
+                    }
+                })
             }
             "host.publications" => {
                 let before = {
@@ -3472,7 +3864,23 @@ impl EngineProxy for Broker {
                 // sheet asks the viewer to measure again); it goes now, not
                 // at the panel's next command.
                 self.forward_platform(&mut entry.backend.shared(), panel, generation.number);
-                serde_json::to_value(publications).map_err(|e| Error::Host(e.to_string()))
+                Ok(Value::Array(
+                    publications
+                        .into_iter()
+                        .map(|p| {
+                            let mut m = serde_json::Map::with_capacity(8);
+                            m.insert("version".into(), p.version.into());
+                            m.insert("realm".into(), p.realm.into());
+                            m.insert("generation".into(), p.generation.into());
+                            m.insert("project".into(), p.project.into());
+                            m.insert("subscription".into(), p.subscription.into());
+                            m.insert("revision".into(), p.revision.into());
+                            m.insert("sequence".into(), p.sequence.into());
+                            m.insert("value".into(), p.value);
+                            Value::Object(m)
+                        })
+                        .collect(),
+                ))
             }
             "host.retire" => {
                 entry.router.retire().map_err(Error::Host)?;
@@ -3575,6 +3983,28 @@ impl EngineProxy for Broker {
                 Ok(Value::Null)
             }
             "ui.surfaces" => Ok(ui_surfaces::surfaces()),
+            "toolbar.requireDeclaration" => {
+                if panel == "toolbar" && self.toolbar_declaration.since(u64::MAX, "panel")
+                    .is_none_or(|(_, list)| list.is_empty()) {
+                    return Err(Error::Invalid("toolbar fork did not publish a declaration"));
+                }
+                Ok(Value::Null)
+            }
+            "toolbar.declare" => {
+                if panel != "toolbar" {
+                    return Err(Error::Invalid("only the toolbar built-in or its fork can declare the toolbar"));
+                }
+                match toolbar_declaration::validate(input) {
+                    Ok(items) => self.toolbar_declaration.set(panel, vec![json!({"items": items})]),
+                    Err(error) => {
+                        self.toolbar_declaration.clear_owner(panel);
+                        self.report(format!("toolbar: {error}"));
+                        return Err(Error::Invalid(error));
+                    }
+                }
+                (self.wake)();
+                Ok(Value::Null)
+            }
             "toolbar.set" | "toolbar.modify.set" | "toolbar.addMenu.set" | "statusBar.set"
             | "statusBar.modify.set" | "panelHeader.modify.set" => {
                 let list = ui_surfaces::validate(operation, input)?;
@@ -3784,7 +4214,7 @@ impl EngineProxy for Broker {
                 let started = std::time::Instant::now();
                 let commit = serde_json::from_value(input.clone())
                     .map_err(|e| Error::Host(e.to_string()))?;
-                match entry.surface.apply(commit) {
+                match Arc::make_mut(&mut entry.surface).apply(commit) {
                     Ok(_) => {
                         let applied = started.elapsed();
                         entry.interaction.reconcile(&entry.surface);
@@ -3800,7 +4230,7 @@ impl EngineProxy for Broker {
                         // nothing. Its revision still counts, and the view's
                         // events stay valid (nothing in them changed).
                         if entry.surface.last_commit_changed() {
-                            let surface = Arc::new(entry.surface.clone());
+                            let surface = Arc::clone(&entry.surface);
                             self.publications.shared().insert(
                                 panel.into(),
                                 Publication {
@@ -3965,7 +4395,7 @@ impl EngineProxy for Broker {
             "presets.choices" => {
                 let mut b = entry.backend.shared();
                 b.sync().map_err(Error::Host)?;
-                let m = b.model.as_mut().ok_or(Error::Invalid("No open project"))?;
+                let m = b.ensure_model().map_err(|_| Error::Invalid("No open project"))?;
                 let layer = input["layer"]
                     .as_str()
                     .map(str::to_owned)
@@ -3979,7 +4409,7 @@ impl EngineProxy for Broker {
                 let mut b = entry.backend.shared();
                 b.sync().map_err(Error::Host)?;
                 let time = b.native.facts["time"].as_f64().unwrap_or(0.);
-                let m = b.model.as_mut().ok_or(Error::Invalid("No open project"))?;
+                let m = b.ensure_model().map_err(|_| Error::Invalid("No open project"))?;
                 let layer = input["layer"]
                     .as_str()
                     .map(str::to_owned)
@@ -4025,7 +4455,24 @@ impl EngineProxy for Broker {
                 Ok(registry)
             }
             "effects.target" => entry.backend.shared().target().map_err(Error::Host),
+            "chrome.panelHeaders" if panel == "panel-header" => {
+                Ok(self.panel_header_regions.shared().facts())
+            }
+            "chrome.panelHeader.commit" if panel == "panel-header" => {
+                let result = self.panel_header_regions.shared().commit(generation.number, input);
+                (self.wake)();
+                Ok(result)
+            }
+            "chrome.statusBar" if panel == "status-bar" => {
+                Ok(self.status_bar.shared().clone())
+            }
             "report" => {
+                if panel == "panel-header" {
+                    self.panel_header_regions.shared().failed = Some(generation.number);
+                }
+                if panel == "status-bar" {
+                    *self.status_bar_failed.shared() = Some(generation.number);
+                }
                 self.report(format!("{panel}: {input}"));
                 Ok(Value::Null)
             }
@@ -4123,6 +4570,9 @@ impl KernelHooks for Broker {
             return;
         }
         entry.revoked = true;
+        if panel == "panel-header" {
+            self.panel_header_regions.shared().retire(generation.number);
+        }
         {
             let mut generations = self.panel_generations.shared();
             if generations.get(panel).copied() == Some(generation.number) {
@@ -4167,6 +4617,9 @@ impl Broker {
         if let Some(entry) = entry {
             let mut entry = entry.shared();
             entry.revoked = true;
+            if panel == "panel-header" {
+                self.panel_header_regions.shared().retire(entry.generation);
+            }
             self.clear_ui_owner(panel, &mut entry);
         }
     }
@@ -4213,6 +4666,7 @@ impl Broker {
         }
         for registry in [
             &self.toolbar_items,
+            &self.toolbar_declaration,
             &self.toolbar_mods,
             &self.toolbar_add_items,
             &self.status_bar_items,
@@ -4336,6 +4790,34 @@ fn timeline_patch(input: &Value) -> Value {
             out.insert(key.into(), json!(v));
         }
     }
+    if input["linkedAudio"] == json!(true) {
+        out.insert("linkedAudio".into(), json!(true));
+    }
+    if input["rulerTimecode"] == json!(true) {
+        out.insert("rulerTimecode".into(), json!(true));
+    }
+    if input["trackHeaders"] == json!("detailed") {
+        out.insert("trackHeaders".into(), json!("detailed"));
+    }
+    // Beat and bar lines (seconds), at most 4000 of each.
+    if input["beatGrid"].is_object() {
+        let times = |key: &str| -> Vec<f64> {
+            input["beatGrid"][key]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_f64)
+                        .filter(|t| t.is_finite() && *t >= 0.)
+                        .take(4000)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        out.insert(
+            "beatGrid".into(),
+            json!({"beats": times("beats"), "downbeats": times("downbeats")}),
+        );
+    }
     if let Some(arr) = input["columns"].as_array() {
         let allowed = [
             "visibility",
@@ -4375,8 +4857,13 @@ pub mod linked_folders;
 impl Builtins {
     pub fn update_folder_sync(&self, mut folders: BTreeMap<String, pm_panel_media::FolderSync>) {
         if let Some(p) = self.broker.kernel.published(&self.broker.project) {
-            if let Some(value) = p.snapshot.document.to_value() {
-                let (all, roots) = linked_folders::linked(&crate::data::wire(&value));
+            if let Some(asset_folders) = p
+                .snapshot
+                .root()
+                .and_then(|root| root.get("assetFolders"))
+            {
+                let stub = json!({ "assetFolders": crate::data::wire(&asset_folders.to_value()) });
+                let (all, roots) = linked_folders::linked(&stub);
                 for f in all.values() {
                     for root in &roots {
                         if f.path.starts_with(&all[root].path) {
@@ -4398,4 +4885,69 @@ impl Builtins {
         }
         (self.broker.wake)();
     }
+}
+
+/// The thread onboarding's request started (`send_agent_request`), and the
+/// agent state that holds it: onboarding shows it working.
+static INTERFACE_FEED: std::sync::Mutex<Option<(agent_host::SharedAgent, String)>> =
+    std::sync::Mutex::new(None);
+/// One line of the agent's work on the person's interface: its kind
+/// (`thought`, `tool`, `answer`…), what it says, and whether it is done.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeedStep {
+    pub kind: String,
+    pub text: String,
+    pub running: bool,
+}
+/// The agent building the person's interface, as onboarding shows it: every
+/// step so far, oldest first, and whether its run is still going.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InterfaceFeed {
+    pub steps: Vec<FeedStep>,
+    pub working: bool,
+}
+/// The interface request's thread as it stands, once a window has sent it.
+pub fn interface_feed() -> Option<InterfaceFeed> {
+    let (agent, thread) = INTERFACE_FEED.lock().ok()?.clone()?;
+    let state = agent.try_shared()?;
+    let session = state.panel.session(&thread).ok()?;
+    let step = |v: &serde_json::Value| -> Option<FeedStep> {
+        let kind = v["kind"].as_str().unwrap_or_default();
+        if kind == "answer-end" {
+            return None;
+        }
+        let text = [&v["label"], &v["text"], &v["toolName"]]
+            .iter()
+            .filter_map(|t| t.as_str())
+            .map(str::trim)
+            .find(|t| !t.is_empty())?
+            .to_owned();
+        // A host target marker is the panel's, never words.
+        if text.starts_with("POWERMOVE_") {
+            return None;
+        }
+        Some(FeedStep {
+            kind: kind.to_owned(),
+            text,
+            running: v["live"] == true || v["status"] == "running",
+        })
+    };
+    let mut steps = vec![];
+    for value in session.conversation.values() {
+        match value["role"].as_str() {
+            Some("trace") => steps.extend(
+                value["steps"].as_array().into_iter().flatten().filter_map(step),
+            ),
+            Some("assistant") => steps.extend(step(&serde_json::json!({
+                "kind": "answer",
+                "text": value["text"],
+            }))),
+            _ => {}
+        }
+    }
+    steps.extend(session.trace.rows.values().filter_map(step));
+    Some(InterfaceFeed {
+        steps,
+        working: session.run.is_some(),
+    })
 }

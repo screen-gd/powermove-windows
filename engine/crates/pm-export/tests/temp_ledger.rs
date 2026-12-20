@@ -56,10 +56,26 @@ fn a_running_export_elsewhere_is_left_alone() {
     let (out, ledger) = (dir("alive"), dir("alive-ledger"));
     let partial = out.join(".Live.0123456789abcdef.partial.mov");
     fs::write(&partial, b"live").unwrap();
+    // A live process other than this one: the parent on Unix; on Windows,
+    // which has no parent id in std, a child waiting on its input.
+    #[cfg(unix)]
     let alive = std::os::unix::process::parent_id();
+    #[cfg(windows)]
+    let mut child = std::process::Command::new("cmd")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    #[cfg(windows)]
+    let alive = child.id();
     fs::write(ledger.join("x.temp"), format!("file\n{}\n{alive}\n", partial.display())).unwrap();
     assert!(clean_ledger(&ledger).is_empty());
     assert!(partial.exists());
+    #[cfg(windows)]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 fn a_finished_or_cancelled_export_leaves_no_entry() {

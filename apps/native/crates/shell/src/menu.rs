@@ -9,7 +9,13 @@ pub struct Equivalent {
     pub label: String,
 }
 pub fn equivalents() -> Vec<Equivalent> {
-    serde_json::from_str(include_str!("../data/menu-equivalents.json")).unwrap()
+    equivalents_ref().to_vec()
+}
+fn equivalents_ref() -> &'static [Equivalent] {
+    static EQUIVALENTS: std::sync::OnceLock<Vec<Equivalent>> = std::sync::OnceLock::new();
+    EQUIVALENTS.get_or_init(|| {
+        serde_json::from_str(include_str!("../data/menu-equivalents.json")).unwrap()
+    })
 }
 /// A command whose key the menu bar itself matches (Save, Undo). A key the
 /// person records for it becomes the menu item's own (`menus`).
@@ -24,10 +30,10 @@ pub fn is_fixed(command: &str) -> bool {
 /// The key a menu-bar command has when the person has not changed it.
 pub fn equivalent_accelerator(command: &str) -> Option<String> {
     let command = if command == "closeProject" { "closeTab" } else { command };
-    equivalents()
-        .into_iter()
+    equivalents_ref()
+        .iter()
         .find(|e| e.command == command)
-        .map(|e| e.accelerator)
+        .map(|e| e.accelerator.clone())
 }
 #[derive(Clone, Debug)]
 pub struct Item {
@@ -75,6 +81,9 @@ impl Item {
 }
 /// The Quit item's action, answered by the app's quit delegate.
 pub const QUIT_ACTION: &str = "pmQuit:";
+/// The Windows "command" the Quit item sends instead of `QUIT_ACTION`: the
+/// shell's `send_command` answers it with the quit hook (`run_quit_hook`).
+pub const QUIT_COMMAND: &str = "pmquit";
 /// Menus (and submenus, by their item command) whose key equivalents are shown
 /// but never matched by AppKit. Their shortcuts come from the W1 registry and are
 /// resolved only by the shell's ordered key resolver, so a declined key replays
@@ -626,6 +635,10 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 k("Slip Tool", "timeline.tool:slip", ""),
                 k("Slide Tool", "timeline.tool:slide", ""),
                 k("Timeline Snapping", "timeline.toggleSnapping", ""),
+                k("Link Clips", "timeline.toggleLink", ""),
+                k("Insert Clip", "timeline.insertClip", ""),
+                k("Overwrite Clip", "timeline.overwriteClip", ""),
+                k("Append to Storyline", "timeline.appendClip", ""),
                 k("Hide Shy Layers", "timeline.toggleShy", ""),
                 k("Value Graph", "graph.value", ""),
                 k("Speed Graph", "graph.speed", ""),

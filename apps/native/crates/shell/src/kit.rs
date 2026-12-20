@@ -828,6 +828,7 @@ impl Kit {
         apply_resolved_box(d, &resolved)
     }
     /// A header's shared face for the search and pull-down AppKit controls.
+    #[cfg(target_os = "macos")]
     pub fn header_well(&self, control: Entity<crate::native_control::NativeControl>) -> Div {
         let t = &self.t;
         let resolved = self.resolve("input", "panelHeader", "kit.headerWell");
@@ -1799,10 +1800,6 @@ impl Kit {
             return div().hidden().into_any_element();
         }
 
-        let t = &self.t;
-        let c = &t.colors;
-        let m = &t.metrics;
-        let a11y_label = spec.effective_accessibility_label();
         let state_key = effective_component_state_key(spec);
         let live_value = if spec.state_key.is_some() || spec.kind.is_interactive() {
             state_key
@@ -1812,6 +1809,42 @@ impl Kit {
             None
         }
         .or(spec.value.as_ref());
+        let show_children = match spec.kind {
+            UiComponentKind::Row
+            | UiComponentKind::Group
+            | UiComponentKind::Column
+            | UiComponentKind::Stack
+            | UiComponentKind::Card => true,
+            UiComponentKind::Section => live_value.and_then(|v| v.as_bool()).unwrap_or(true),
+            UiComponentKind::Segmented | UiComponentKind::TabBar => spec.options.is_empty(),
+            _ => false,
+        };
+        let children = if show_children {
+            spec.children
+                .iter()
+                .map(|child| self.render_component_node(child, state, interaction, depth + 1))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.render_component_body(spec, interaction, resolved, state_key, live_value, children)
+    }
+
+    /// Build one node after its children so the large GPUI temporaries never stack recursively.
+    fn render_component_body(
+        &self,
+        spec: &UiComponentSpec,
+        interaction: &ComponentInteraction,
+        resolved: ResolvedControlStyle,
+        state_key: Option<String>,
+        live_value: Option<&serde_json::Value>,
+        children: Vec<AnyElement>,
+    ) -> AnyElement {
+        let (class, surface) = component_class_surface(spec.kind);
+        let t = &self.t;
+        let c = &t.colors;
+        let m = &t.metrics;
+        let a11y_label = spec.effective_accessibility_label();
         let safe_cmd = safe_component_command(spec.command.as_deref());
         let cmd_args = spec.command_args.clone();
         let el_id = SharedString::from(format!("comp-{}", spec.id));
@@ -1823,16 +1856,14 @@ impl Kit {
 
         match spec.kind {
             UiComponentKind::Row | UiComponentKind::Group => {
-                let mut d = div()
+                let d = div()
                     .id(el_id)
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(resolved.gap.unwrap_or(t.space.xs)))
-                    .aria_label(a11y_label);
-                for child in &spec.children {
-                    d = d.child(self.render_component_node(child, state, interaction, depth + 1));
-                }
+                    .aria_label(a11y_label)
+                    .children(children);
                 if !explicit_radius && resolved.has_override {
                     let mut r = resolved;
                     r.radius = 0.;
@@ -1842,15 +1873,13 @@ impl Kit {
                 }
             }
             UiComponentKind::Column => {
-                let mut d = div()
+                let d = div()
                     .id(el_id)
                     .flex()
                     .flex_col()
                     .gap(px(resolved.gap.unwrap_or(t.space.xs)))
-                    .aria_label(a11y_label);
-                for child in &spec.children {
-                    d = d.child(self.render_component_node(child, state, interaction, depth + 1));
-                }
+                    .aria_label(a11y_label)
+                    .children(children);
                 if !explicit_radius && resolved.has_override {
                     let mut r = resolved;
                     r.radius = 0.;
@@ -1860,22 +1889,22 @@ impl Kit {
                 }
             }
             UiComponentKind::Stack => {
-                let mut d = div().id(el_id).relative().flex().aria_label(a11y_label);
-                for child in &spec.children {
-                    d = d.child(self.render_component_node(child, state, interaction, depth + 1));
-                }
+                let d = div()
+                    .id(el_id)
+                    .relative()
+                    .flex()
+                    .aria_label(a11y_label)
+                    .children(children);
                 apply_resolved_box(d, &resolved).into_any_element()
             }
             UiComponentKind::Card => {
-                let mut d = self
+                let d = self
                     .card()
                     .id(el_id)
                     .p(px(resolved.padding_x.unwrap_or(t.space.md)))
                     .gap(px(resolved.gap.unwrap_or(t.space.sm)))
-                    .aria_label(a11y_label);
-                for child in &spec.children {
-                    d = d.child(self.render_component_node(child, state, interaction, depth + 1));
-                }
+                    .aria_label(a11y_label)
+                    .children(children);
                 let mut r = resolved;
                 if !explicit_radius {
                     r.radius = t.metrics.group_radius;
@@ -1906,22 +1935,13 @@ impl Kit {
                     let on_cmd = interaction.on_command.clone();
                     hdr = hdr.on_click(move |_, _, _| on_cmd(cmd.clone(), cmd_args.clone()));
                 }
-                let mut d = div()
+                let d = div()
                     .id(el_id)
                     .flex()
                     .flex_col()
                     .gap(px(resolved.gap.unwrap_or(t.space.xs)))
-                    .child(hdr);
-                if open {
-                    for child in &spec.children {
-                        d = d.child(self.render_component_node(
-                            child,
-                            state,
-                            interaction,
-                            depth + 1,
-                        ));
-                    }
-                }
+                    .child(hdr)
+                    .children(children);
                 apply_resolved_box(d, &resolved).into_any_element()
             }
             UiComponentKind::Divider => {
@@ -2298,17 +2318,10 @@ impl Kit {
                     .gap(px(resolved.gap.unwrap_or(2.)))
                     .p(px(2.))
                     .rounded(px(m.control_radius))
-                    .bg(ink(c.text, t.translucency.hover));
+                    .bg(ink(c.text, t.translucency.hover))
+                    .children(children);
                 track = apply_resolved_box(track, &resolved);
                 if spec.options.is_empty() && !spec.children.is_empty() {
-                    for child in &spec.children {
-                        track = track.child(self.render_component_node(
-                            child,
-                            state,
-                            interaction,
-                            depth + 1,
-                        ));
-                    }
                     return track.into_any_element();
                 }
                 let seg_radius = if resolved.has_override {
@@ -3004,6 +3017,40 @@ fn empty_state_at_scale(t: &Tokens, scale: f32, symbol: &str, title: &str, detai
                 .text_color(rgb(c.muted))
                 .child(detail.to_string()),
         )
+}
+
+pub fn spinner(time: f64, tokens: &Tokens) -> impl IntoElement + use<> {
+    spinner_sized(time, tokens, tokens.typography.reading)
+}
+/// The spinner at `size` points (a row's status pill keeps it small).
+pub fn spinner_sized(time: f64, tokens: &Tokens, size: f32) -> impl IntoElement + use<> {
+    let colour = tokens.colors.secondary;
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let radius = f64::from(size) / 2. - 1.;
+            let centre = bounds.center();
+            let at = |turn: f64| {
+                let angle = turn * std::f64::consts::TAU;
+                centre
+                    + point(
+                        px((angle.cos() * radius) as f32),
+                        px((angle.sin() * radius) as f32),
+                    )
+            };
+            let mut builder = PathBuilder::stroke(px(1.5));
+            const SEGMENTS: usize = 24;
+            builder.move_to(at(time));
+            for segment in 1..=SEGMENTS {
+                builder.line_to(at(time + 0.75 * segment as f64 / SEGMENTS as f64));
+            }
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, rgb(colour));
+            }
+        },
+    )
+    .flex_none()
+    .size(px(size))
 }
 
 #[cfg(test)]

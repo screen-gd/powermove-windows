@@ -162,8 +162,30 @@ fn resolve(item: &MediaEntry, asset: Option<&pm_model::Node>, objects: &Path) ->
     {
         // Recency for eviction; a failure only makes it evicted sooner. A link
         // shares its inode with an immutable original, which stays untouched.
-        use std::os::unix::fs::MetadataExt;
-        if found.nlink() == 1
+        #[cfg(target_os = "macos")]
+        let single_link = {
+            use std::os::unix::fs::MetadataExt;
+            found.nlink() == 1
+        };
+        #[cfg(windows)]
+        let single_link = {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+            };
+            fs::File::open(&object)
+                .ok()
+                .and_then(|file| {
+                    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+                    // SAFETY: live file handle and correctly sized output storage.
+                    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+                        .ok()
+                        .map(|()| info.nNumberOfLinks)
+                })
+                .is_some_and(|links| links == 1)
+        };
+        if single_link
             && let Ok(file) = fs::File::options().append(true).open(&object)
         {
             let _ = file.set_modified(std::time::SystemTime::now());
@@ -487,6 +509,7 @@ mod tests {
         assert!(catalog.export_paths(true).paths.contains_key("a"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn reopening_reuses_one_object_per_content_instead_of_copying_the_project() {
         let directory = tempfile::tempdir().unwrap();
@@ -574,6 +597,7 @@ mod tests {
         assert!(!online(&media), "a moved folder is offline");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_retained_original_is_linked_not_copied() {
         let directory = tempfile::tempdir().unwrap();

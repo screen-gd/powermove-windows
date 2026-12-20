@@ -389,7 +389,7 @@ impl AvMeasurements {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod start_wait_tests {
     use super::*;
 
@@ -443,7 +443,7 @@ mod start_wait_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod grid_tests {
     use super::align_to_grid;
     #[test]
@@ -462,7 +462,7 @@ mod grid_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod audible_tests {
     use super::Transport;
     use pm_model::{Document, json::parse};

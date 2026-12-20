@@ -345,6 +345,82 @@ fn effects_mounts_in_a_separate_v4_isolate() {
     assert!(panels.take_errors().is_empty());
 }
 #[test]
+fn status_bar_shell_facts_and_generation_health() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    panels.update_status_bar(json!({
+        "state": "Shell state", "dimensions": "640×360", "offline": "2 files offline",
+        "workspace": "Editing", "visible": true,
+        "items": [{"id":"custom","side":"right","text":"Details","tone":"accent",
+                   "clickable":true,"command":"synthetic.status","icon":"info.circle"}]
+    }));
+    let generation = finish(panels.mount("status-bar").unwrap()).generation.number;
+    assert!(panels.status_bar_healthy(generation));
+    let texts = |p: &Publication| p.surface.nodes().values().map(|n| n.text.clone()).collect::<Vec<_>>();
+    let initial = panels.take_publications().into_iter().find(|p| p.panel == "status-bar").unwrap();
+    assert!(texts(&initial).contains(&"Shell state".to_owned()));
+    let kit = pm_surface::kit::Panel::prepare(
+        initial.surface.clone(),
+        &pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
+        &Default::default(), None, false,
+    );
+    assert!(kit.diagnostics.is_empty(), "{:?}", kit.diagnostics);
+    for (id, kind) in [
+        ("status-workspace", "workspace"),
+        ("status-alert", "offline"),
+        ("status-item.right.custom.0", "command"),
+    ] {
+        let target = initial.surface.nodes().values()
+            .find(|node| node.props.get("id").and_then(Value::as_str) == Some(id)).unwrap().id;
+        finish(panels.event("status-bar", generation, initial.surface.revision(),
+            target, "click", EventDetail::default()).unwrap());
+        let request = panels.take_platform_requests().into_iter()
+            .find(|r| r.operation == "chrome.statusBar.action").unwrap();
+        assert_eq!(request.input["kind"], kind);
+        if kind == "command" {
+            assert_eq!(request.input["command"], "synthetic.status");
+        }
+        panels.platform_reply(request.id, Ok(Value::Null));
+    }
+    panels.update_status_bar(json!({"state":"Updated shell state","items":[],"visible":true}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if panels.take_publications().iter().any(|p| texts(p).contains(&"Updated shell state".to_owned())) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "status facts never arrived");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(panels.take_errors().is_empty());
+    panels.update_status_bar(json!({
+        "state":"Replaced by mount","items":[],"visible":true,
+        "leadingMount":{"mode":"replace","component":{"id":"custom"}},
+        "slots":["statusBar.center"]
+    }));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(publication) = panels.take_publications().into_iter().find(|p| {
+            p.surface.nodes().values().any(|n| n.props.get("id").and_then(Value::as_str) == Some("statusBar.leading"))
+        }) {
+            assert!(!texts(&publication).contains(&"Replaced by mount".to_owned()));
+            assert!(publication.surface.nodes().values().any(|n| n.props.get("id").and_then(Value::as_str) == Some("statusBar.center")));
+            break;
+        }
+        assert!(Instant::now() < deadline, "native mount placeholders never arrived");
+        thread::sleep(Duration::from_millis(5));
+    }
+    finish(panels.realm_of("status-bar").unwrap()
+        .eval(r#"runtime.engine("report", "synthetic failure")"#).unwrap());
+    assert!(!panels.status_bar_healthy(generation));
+    assert!(panels.take_errors().iter().any(|e| e.contains("synthetic failure")));
+    let restored = finish(panels.restore("status-bar").unwrap()).generation.number;
+    assert_ne!(restored, generation);
+    assert!(panels.status_bar_healthy(restored));
+    panels.retire("status-bar");
+    assert!(!panels.status_bar_healthy(restored));
+}
+
+#[test]
 fn every_authored_entry_mounts_and_publishes_an_accessible_native_tree() {
     let actor = actor();
     let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
@@ -357,7 +433,7 @@ fn every_authored_entry_mounts_and_publishes_an_accessible_native_tree() {
         }
     }
     let publications = panels.take_publications();
-    assert_eq!(publications.len(), BUILTIN_PANELS.len());
+    assert_eq!(publications.len(), BUILTIN_PANELS.len() - 1); // Toolbar declares native chrome, not a surface tree.
     for p in publications {
         assert!(p.surface.nodes().len() > 1, "{} empty tree", p.panel);
         let kit = pm_surface::kit::Panel::prepare(
@@ -1623,8 +1699,14 @@ fn properties_independent_corners_seed_from_uniform_radius_in_one_actor_edit() {
         );
     }
     let publication = presenter.snapshot(&mut model, 0., false).unwrap();
+    let content = publication["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "content")
+        .unwrap();
     assert_eq!(
-        publication["sections"][0]["rows"]
+        content["rows"]
             .as_array()
             .unwrap()
             .iter()
@@ -1665,6 +1747,21 @@ fn register_synthetic_effect(kernel: &pm_kernel::KernelHandle) {
             id:"synthetic.glow".into(), definition: data::model(&json!({"label":"Synthetic Glow","version":1,"params":[{"k":"amount","label":"Amount","type":"number","def":5,"step":0.25},{"k":"tint","label":"Tint","type":"color","def":"#FF0000"},{"k":"enabled","label":"Enabled","type":"toggle","def":true},{"k":"mode","label":"Mode","type":"select","def":"a","options":[{"v":"a","label":"A"},{"v":"b","label":"B"}]},{"k":"label","label":"Label","type":"text","def":"Authored"}]})).unwrap(),
         }}],
     }).wait().unwrap().unwrap();
+}
+
+#[test]
+fn palette_effect_loads_the_viewer_catalog_on_first_use() {
+    let actor = actor();
+    let kernel = actor.handle();
+    register_synthetic_effect(&kernel);
+    let mut panels = Builtins::new(kernel, "synthetic", || {}).unwrap();
+    finish(panels.mount("viewer").unwrap());
+    // Simulate a viewer mounted without an inspector or effect catalog.
+    panels.backend("viewer").unwrap().shared().model = None;
+    let commands = panels
+        .effect_commands("viewer", "a", "synthetic.glow", 0.)
+        .unwrap();
+    assert_eq!(commands.len(), 1);
 }
 
 #[test]
@@ -1904,7 +2001,7 @@ fn viewer_repeated_publications_keep_usable_native_tickets_until_model_changes()
             .native_command("viewer.chrome.drive", &args)
             .is_err()
     );
-    backend.native.facts["stage"] = json!([800., 600.]);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["stage"] = json!([800., 600.]);
     assert_ne!(
         backend.viewer_snapshot().unwrap()["model"]["ticket"],
         updated["model"]["ticket"]
@@ -1914,7 +2011,7 @@ fn viewer_repeated_publications_keep_usable_native_tickets_until_model_changes()
         backend.viewer_snapshot().unwrap()["model"]["quality"],
         "auto"
     );
-    backend.native.facts["effectiveQuality"] = json!(0.5);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["effectiveQuality"] = json!(0.5);
     assert_eq!(
         backend.viewer_snapshot().unwrap()["model"]["effectiveQuality"],
         0.5
@@ -1935,9 +2032,9 @@ fn the_viewer_shows_transport_only_when_no_timeline_is_shown() {
     };
     let mut backend = data::Backend::new(kernel.clone(), identity, "viewer", false).unwrap();
     assert!(backend.viewer_snapshot().unwrap()["host"]["transport"].is_object());
-    backend.native.facts["timelineShown"] = json!(true);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["timelineShown"] = json!(true);
     assert!(backend.viewer_snapshot().unwrap()["host"]["transport"].is_null());
-    backend.native.facts["timelineShown"] = json!(false);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["timelineShown"] = json!(false);
     let shown = backend.viewer_snapshot().unwrap();
     assert!(shown["host"]["transport"]["timecode"].is_string());
 }
@@ -3042,7 +3139,7 @@ fn the_timeline_panel_hears_of_a_view_change_made_outside_it() {
         let mut ui = state.ui.get("view-film").cloned().unwrap_or_default();
         let mut timeline = ui.timeline.as_object().cloned().unwrap_or_default();
         timeline.insert(key, value);
-        ui.timeline = pm_model::Value::Object(timeline);
+        ui.timeline = std::sync::Arc::new(pm_model::Value::Object(timeline));
         kernel
             .state_transaction(StateTransaction {
                 expected_revision: Some(state.revision),
@@ -3178,7 +3275,7 @@ fn viewer_publishes_for_tiny_panes_and_tiny_compositions() {
     };
     let mut backend = data::Backend::new(actor.handle(), identity, "viewer", false).unwrap();
     for stage in [[20., 10.], [1., 1.], [814., 467.]] {
-        backend.native.facts["stage"] = json!(stage);
+        std::sync::Arc::make_mut(&mut backend.native.facts)["stage"] = json!(stage);
         backend.viewer_snapshot().unwrap();
     }
 }
@@ -4379,6 +4476,19 @@ fn type_settings_list_a_variable_fonts_axes_and_saved_axes_of_a_missing_font() {
             .unwrap();
     };
     let mut presenter = properties::Properties::default();
+    #[cfg(windows)]
+    {
+        presenter.set_fixture_font(
+            "Skia",
+            vec![pm_panel_inspector::content::FontAxis {
+                tag: "wght".into(),
+                default: 1.,
+                min: Some(0.5),
+                max: Some(3.2),
+            }],
+        );
+        presenter.set_fixture_font("Helvetica", vec![]);
+    }
     let section = |id: &str, presenter: &mut properties::Properties| {
         select(id);
         let mut model = pm_panel_inspector::Inspector::new(
@@ -4396,7 +4506,7 @@ fn type_settings_list_a_variable_fonts_axes_and_saved_axes_of_a_missing_font() {
     };
     // A variable font: one row per axis, Weight among them.
     let (variable, mut model) = section("skia", &mut presenter);
-    let variable = variable.expect("Skia has variation axes");
+    let variable = variable.expect("variable font has variation axes");
     let weight = variable["rows"]
         .as_array()
         .unwrap()
@@ -4934,7 +5044,7 @@ fn a_rejected_powermove_session_offers_sign_in_in_providers() {
     };
     let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
     backend.native.facts = json!({"cloud":{"revision":1,"signedIn":true,"identity":"@maker",
-        "email":"person@example.com","rememberInstalls":false}});
+        "email":"person@example.com","rememberInstalls":false}}).into();
     // No session Aero can use: what a refused (401) session reads as.
     backend.native.agent_link.set_environment(
         pm_agents::launch::Environment {
@@ -4990,7 +5100,7 @@ fn providers_are_the_powermove_account_for_aero_openai_for_codex_and_anthropic_f
     let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
     backend.native.facts = json!({"cloud":{"revision":1,"signedIn":true,"identity":"@maker",
         "email":"person@example.com","rememberInstalls":false},
-        "provider":{"revision":1,"connected":true,"url":"http://a.invalid/v1","model":"m"}});
+        "provider":{"revision":1,"connected":true,"url":"http://a.invalid/v1","model":"m"}}).into();
     backend.native.agent_link.set_environment(
         pm_agents::launch::Environment {
             aero: Some(pm_agents::aero::Launcher(std::sync::Arc::new(|_, _, _| {
@@ -5058,7 +5168,7 @@ fn powermove_account_rows_and_actions_reach_the_app_through_settings() {
     };
     let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
     backend.native.facts = json!({"cloud":{"revision":4,"signedIn":true,"identity":"@maker",
-        "email":"person@example.com","rememberInstalls":false}});
+        "email":"person@example.com","rememberInstalls":false}}).into();
     let publication = backend.settings_snapshot().unwrap();
     let rows = publication["rows"].as_array().unwrap();
     let remember = rows.iter().find(|r| r["id"] == "account.remember").unwrap();
@@ -5092,7 +5202,7 @@ fn powermove_account_rows_and_actions_reach_the_app_through_settings() {
         );
     }
     // A new account state is a new publication.
-    backend.native.facts["cloud"]["revision"] = json!(5);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["cloud"]["revision"] = json!(5);
     assert_ne!(backend.settings_snapshot().unwrap()["revision"], revision);
     // A button pressed on the older publication still lands while the newest
     // offers that row the same action; a write or a changed action does not.
@@ -5139,7 +5249,7 @@ fn add_extra_usage_reaches_the_app_only_while_a_pack_is_offered() {
         "extra":{"remaining":0,"usable":true,"paused":false},
         "extraPack":{"credits":1000,"priceCents":500,"maxQuantity":20},"waiting":null,"error":null});
     backend.native.facts = json!({"cloud":{"revision":4,"signedIn":true,"identity":"@maker",
-        "email":"person@example.com","rememberInstalls":false,"billing":billing}});
+        "email":"person@example.com","rememberInstalls":false,"billing":billing}}).into();
     let publication = backend.settings_snapshot().unwrap();
     let row = publication["rows"]
         .as_array()
@@ -5158,8 +5268,8 @@ fn add_extra_usage_reaches_the_app_only_while_a_pack_is_offered() {
         [("command".to_owned(), json!({ "name": "cloudExtraUsage" }))]
     );
     // No pack offered (a failed payment, or extra usage not sold): refused.
-    backend.native.facts["cloud"]["billing"]["extraPack"] = Value::Null;
-    backend.native.facts["cloud"]["revision"] = json!(5);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["cloud"]["billing"]["extraPack"] = Value::Null;
+    std::sync::Arc::make_mut(&mut backend.native.facts)["cloud"]["revision"] = json!(5);
     let publication = backend.settings_snapshot().unwrap();
     let press = json!({"revision":publication["revision"],
         "action":{"type":"row","id":"account.extra","action":"account.extra-usage"}});
@@ -5223,7 +5333,7 @@ fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
             .is_err()
     );
     // View ▸ Skimming turned it back on: a new publication shows it.
-    backend.native.facts["skimming"] = json!(true);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["skimming"] = json!(true);
     let menu = backend.settings_snapshot().unwrap();
     assert_ne!(menu["revision"], latest["revision"]);
     assert_eq!(skim(&menu)["value"], true);
@@ -5247,7 +5357,7 @@ fn stale_settings_presses_never_reach_a_different_account_or_provider() {
     backend.native.facts = json!({
         "cloud":{"revision":1,"signedIn":true,"identity":"@maker","email":"a@example.com"},
         "provider":provider(1, "http://a.invalid/v1"),
-    });
+    }).into();
     let seen = backend.settings_snapshot().unwrap()["revision"].clone();
     assert!(
         backend.settings_snapshot().unwrap()["rows"]
@@ -5268,7 +5378,7 @@ fn stale_settings_presses_never_reach_a_different_account_or_provider() {
         landed && !backend.native.platform.is_empty()
     };
     // An unrelated change (the same provider rechecked) keeps a stale press.
-    backend.native.facts["provider"] = provider(2, "http://a.invalid/v1");
+    std::sync::Arc::make_mut(&mut backend.native.facts)["provider"] = provider(2, "http://a.invalid/v1");
     assert!(press(
         &mut backend,
         &seen,
@@ -5277,7 +5387,7 @@ fn stale_settings_presses_never_reach_a_different_account_or_provider() {
     ));
     // Provider B replaced A: Disconnect seen on A must not disconnect B.
     let seen = backend.settings_snapshot().unwrap()["revision"].clone();
-    backend.native.facts["provider"] = provider(3, "http://b.invalid/v1");
+    std::sync::Arc::make_mut(&mut backend.native.facts)["provider"] = provider(3, "http://b.invalid/v1");
     assert!(!press(
         &mut backend,
         &seen,
@@ -5287,7 +5397,7 @@ fn stale_settings_presses_never_reach_a_different_account_or_provider() {
     // Another Powermove account signed in: Sign Out and Delete seen on the
     // first refuse; the same account, rechecked, still signs out.
     let seen = backend.settings_snapshot().unwrap()["revision"].clone();
-    backend.native.facts["cloud"] =
+    std::sync::Arc::make_mut(&mut backend.native.facts)["cloud"] =
         json!({"revision":2,"signedIn":true,"identity":"@other","email":"b@example.com"});
     assert!(!press(
         &mut backend,
@@ -5302,7 +5412,7 @@ fn stale_settings_presses_never_reach_a_different_account_or_provider() {
         "account.delete"
     ));
     let seen = backend.settings_snapshot().unwrap()["revision"].clone();
-    backend.native.facts["cloud"]["revision"] = json!(3);
+    std::sync::Arc::make_mut(&mut backend.native.facts)["cloud"]["revision"] = json!(3);
     assert!(press(
         &mut backend,
         &seen,
@@ -5317,7 +5427,7 @@ fn stale_settings_presses_never_reach_a_different_account_or_provider() {
         "account.sign-in",
         "account.sign-out"
     ));
-    backend.native.facts["cloud"] = json!({"revision":4,"signedIn":false});
+    std::sync::Arc::make_mut(&mut backend.native.facts)["cloud"] = json!({"revision":4,"signedIn":false});
     assert!(press(
         &mut backend,
         &json!(0),
@@ -5339,7 +5449,7 @@ fn media_proxy_choices_have_controls_and_write_through_the_app() {
     backend.native.facts = json!({"mediaSettings":{"rows":[
         {"id":"media.create","label":"Create Proxies","detail":"","value":"ask",
          "options":[{"v":"ask","label":"When Asked"},{"v":"import","label":"On Import"}]}],
-        "location":"/synthetic","used":null,"folders":[]}});
+        "location":"/synthetic","used":null,"folders":[]}}).into();
     let publication = backend.settings_snapshot().unwrap();
     let row = publication["rows"]
         .as_array()
@@ -5390,7 +5500,7 @@ fn media_and_playback_rows_show_without_a_project_and_follow_their_fact() {
              "section":"general","group":"Playback","control":"switch"}],
             "location":"/synthetic","used":null,"folders":[]}})
     };
-    backend.native.facts = fact(25);
+    backend.native.facts = fact(25).into();
     let publication = backend.settings_snapshot().unwrap();
     assert!(publication.get("project").is_none());
     let rows = publication["rows"].as_array().unwrap();
@@ -5415,8 +5525,8 @@ fn media_and_playback_rows_show_without_a_project_and_follow_their_fact() {
         (&json!("general"), &json!("Playback"), &json!("switch"))
     );
     let before = backend.settings_snapshot().unwrap()["revision"].clone();
-    backend.native.facts = fact(10);
-    backend.native.facts["mediaSettings"]["used"] =
+    backend.native.facts = fact(10).into();
+    std::sync::Arc::make_mut(&mut backend.native.facts)["mediaSettings"]["used"] =
         json!({"proxies":"1 GB","optimized":"256 MB","renders":"0 bytes"});
     let after = backend.settings_snapshot().unwrap();
     assert_ne!(after["revision"], before);
@@ -5449,11 +5559,11 @@ fn storage_rows_show_without_a_project_and_a_new_measurement_republishes() {
              "label":"Backups","control":"action","action":"storage.delete.backups",
              "actionLabel":"Delete…","value":"9.3 GB"}]}})
     };
-    backend.native.facts = fact("Calculating…");
+    backend.native.facts = fact("Calculating…").into();
     let before = backend.settings_snapshot().unwrap();
     let rows = before["rows"].as_array().unwrap();
     assert!(rows.iter().any(|r| r["id"] == "storage.original.backups"));
-    backend.native.facts = fact("1.2 GB");
+    backend.native.facts = fact("1.2 GB").into();
     let after = backend.settings_snapshot().unwrap();
     assert_ne!(after["revision"], before["revision"]);
     // A removal is a destructive row action: it reaches the app as itself.
@@ -6156,7 +6266,7 @@ fn the_shortcuts_page_publishes_the_apps_page_and_hands_its_actions_to_the_app()
         "presets":[{"v":"after-effects","label":"After Effects"},{"v":"premiere-pro","label":"Premiere Pro"}],
         "rows":[{"id":"rippleTrimIn","menu":"Layer","label":"Ripple Trim In Point to Playhead",
             "keys":["⌥⇧["],"chords":["alt+shift+["],"changed":false,"fixed":false,"recording":false}],
-        "conflicts":[]}});
+        "conflicts":[]}}).into();
     let publication = backend.settings_snapshot().unwrap();
     assert_eq!(publication["shortcuts"]["rows"][0]["id"], "rippleTrimIn");
     let row = |id: &str| {
@@ -7052,7 +7162,7 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
             ..Default::default()
         },
     );
-    let edited = panels.take_publications().pop().unwrap();
+    let edited = panels.take_publications().pop().unwrap_or(editor);
     fire(&edited, "easing:save", "click", Default::default());
     let stored = data::wire(&kernel.state().settings[crate::timeline_easing::STORAGE]);
     let library = &stored[pm_services::surfaces::easing::STORAGE_KEY];
@@ -8921,4 +9031,107 @@ fn main_thread_drain_helpers_never_block_on_busy_panel_locks() {
     drop(carried);
     app_panels.close();
     actor.shutdown();
+}
+
+#[test]
+fn toolbar_source_declares_native_defaults_and_a_replacement_can_reorder_remove_add() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    finish(panels.mount("toolbar").unwrap());
+    let (rev, list) = panels.toolbar_declaration_since(u64::MAX).unwrap();
+    let defaults = list[0]["items"].as_array().unwrap();
+    assert_eq!(defaults.iter().map(|i| i["kind"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["builtin:title", "flexibleSpace", "builtin:tools", "builtin:add", "flexibleSpace", "builtin:tasks", "space", "builtin:agent", "builtin:export", "space", "builtin:panelLibrary", "builtin:settings"]);
+    let graph = graph_of(r#"
+        export async function mount(env) {
+            env.native("toolbar.declare", [
+                { id: "title", kind: "builtin:title" },
+                { id: "export", kind: "builtin:export" },
+                { id: "tools", kind: "builtin:tools" },
+                { id: "snap", kind: "button", label: "Snapping", icon: "magnet", command: "timeline.toggleSnapping", args: [] }
+            ]);
+            const root = env.root();
+            return { root, dispose: () => root.dispose() };
+        }
+    "#);
+    finish(panels.replace("toolbar", "toolbar-fork", &graph).unwrap());
+    let (rev, list) = panels.toolbar_declaration_since(rev).unwrap();
+    let items = &list[0]["items"];
+    assert_eq!(items[1]["id"], "export");
+    assert_eq!(items[3]["command"], "timeline.toggleSnapping");
+    assert_eq!(items.as_array().unwrap().len(), 4);
+    assert!(panels.take_errors().is_empty());
+    finish(panels.restore("toolbar").unwrap());
+    assert_ne!(panels.toolbar_declaration_since(rev).unwrap().1[0]["items"], *items);
+    panels.close();
+    actor.shutdown();
+}
+
+#[test]
+fn toolbar_source_invalid_or_crashing_fork_clears_owned_declaration() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    finish(panels.mount("toolbar").unwrap());
+    let bad = graph_of(r#"export function activate(ctx) {
+        ctx.toolbar.declare([{kind:"button",id:"x",label:"X",command:"timeline.toggleSnapping"}]);
+        ctx.toolbar.declare([{kind:"invalid",id:"bad"}]);
+    }"#);
+    let result = toolbar_source_wait_error(panels.replace("toolbar", "toolbar-fork", &bad).unwrap());
+    assert!(result.contains("toolbar"), "{result}");
+    assert!(panels.toolbar_declaration_since(u64::MAX).unwrap().1.is_empty());
+    assert!(!panels.take_errors().is_empty());
+    let crash = graph_of(r#"export function activate(ctx) {
+        ctx.toolbar.declare([{kind:"button",id:"x",label:"X",command:"timeline.toggleSnapping"}]);
+        throw new Error("crashing toolbar");
+    }"#);
+    let result = toolbar_source_wait_error(panels.replace("toolbar", "toolbar-fork", &crash).unwrap());
+    assert!(result.contains("crashing toolbar"), "{result}");
+    assert!(panels.toolbar_declaration_since(u64::MAX).unwrap().1.is_empty());
+    panels.close();
+    actor.shutdown();
+}
+
+fn toolbar_source_wait_error(ticket: Ticket<Evaluation>) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(result) = ticket.try_take() {
+            return result.err().expect("invalid toolbar accepted").to_string();
+        }
+        assert!(Instant::now() < deadline, "toolbar fork activation timed out");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn panel_header_regions_are_keyed_and_generation_scoped() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let one = json!({"key":"one","kind":"docked","tabs":[{"id":"assets","title":"Project"},{"id":"fxbrowser","title":"Effects"}]});
+    let two = json!({"key":"two","kind":"floating","tabs":[{"id":"color","title":"Color"}]});
+    let protected = json!({"key":"protected","tabs":[{"id":"settings","title":"Settings"}]});
+    panels.update_panel_header_regions(vec![one.clone(), two.clone(), protected]);
+    let generation = finish(panels.mount("panel-header").unwrap()).generation.number;
+    let plans = panels.panel_header_plans(generation);
+    assert_eq!(plans.len(), 2, "{plans:?}, {:?}", panels.take_errors());
+    assert_eq!(plans["one"].1, [("assets".into(), "Project".into()), ("fxbrowser".into(), "Effects".into())]);
+    assert_eq!(plans["two"].1, [("color".into(), "Color".into())]);
+    // Removing a region invalidates it immediately, before JS catches up.
+    panels.update_panel_header_regions(vec![two.clone()]);
+    assert!(!panels.panel_header_plans(generation).contains_key("one"));
+    panels.update_panel_header_regions(vec![one, two]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if panels.panel_header_plans(generation).len() == 2 { break; }
+        assert!(Instant::now() < deadline, "recreated region never published: {:?}", panels.take_errors());
+        thread::sleep(Duration::from_millis(5));
+    }
+    finish(panels.realm_of("panel-header").unwrap()
+        .eval(r#"runtime.engine("report", "synthetic header failure")"#).unwrap());
+    assert!(panels.panel_header_plans(generation).is_empty());
+    let restored = finish(panels.restore("panel-header").unwrap()).generation.number;
+    assert_ne!(generation, restored);
+    assert!(panels.panel_header_plans(generation).is_empty());
+    assert_eq!(panels.panel_header_plans(restored).len(), 2);
+    panels.retire("panel-header");
+    assert!(panels.panel_header_plans(restored).is_empty());
 }

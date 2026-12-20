@@ -1,6 +1,6 @@
 [package]
 name = "pm-transcribe"
-description = "Speech to text on this Mac: the transcribe.cpp runtime, its models and main's transcript shape"
+description = "Speech to text: the transcribe.cpp runtime, its models and main's transcript shape"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,3 +13,7 @@ realfft = "3.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+libm = "=0.2.16"
+matrixmultiply = { version = "=0.3.11", features = ["threading"] }

@@ -501,7 +501,7 @@ impl TransportClock {
 /// fences, not in a render loop.
 pub const AUDIO_START_TIMEOUT_US: i64 = 1_500_000;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

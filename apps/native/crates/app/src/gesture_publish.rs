@@ -45,7 +45,7 @@ pub(crate) fn pointer_held() -> bool {
     if let Some(held) = POINTER_HELD.with(std::cell::Cell::get) {
         return held;
     }
-    objc2_app_kit::NSEvent::pressedMouseButtons() != 0
+    pm_shell::left_button_held()
 }
 #[cfg(test)]
 thread_local! {

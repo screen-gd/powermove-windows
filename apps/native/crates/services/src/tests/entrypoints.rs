@@ -3,6 +3,16 @@ use crate::error::Result;
 use crate::service_bail as bail;
 use std::path::{Path, PathBuf};
 
+/// Absolute fixture paths that never exist on the test machine.
+fn synthetic(name: &str) -> PathBuf {
+    let root = if cfg!(windows) {
+        r"C:\synthetic"
+    } else {
+        "/synthetic"
+    };
+    Path::new(root).join(name)
+}
+
 #[derive(Default)]
 struct EntryDouble {
     states: Vec<String>,
@@ -79,8 +89,8 @@ fn failed_entry_delivery_keeps_pending_files_and_links_for_retry() {
     queue
         .push_link("powermove://auth?state=synthetic&token=synthetic-callback")
         .unwrap();
-    queue.push_file("/synthetic/Project.PMV".into()).unwrap();
-    queue.push_file("/synthetic/Project.PMV".into()).unwrap();
+    queue.push_file(synthetic("Project.PMV")).unwrap();
+    queue.push_file(synthetic("Project.PMV")).unwrap();
     let mut hook = EntryDouble {
         fail: true,
         ..Default::default()
@@ -89,11 +99,11 @@ fn failed_entry_delivery_keeps_pending_files_and_links_for_retry() {
     assert_eq!(queue.pending(), (1, 1));
     hook.fail = false;
     queue.drain(&mut hook).unwrap();
-    assert_eq!(hook.files, [PathBuf::from("/synthetic/Project.PMV")]);
+    assert_eq!(hook.files, [synthetic("Project.PMV")]);
     assert!(queue.push_file("relative.pmv".into()).is_err());
     assert!(
         queue
-            .push_file("/synthetic/not-project.mov".into())
+            .push_file(synthetic("not-project.mov"))
             .is_err()
     );
 }
@@ -127,7 +137,7 @@ fn auth_failure_does_not_block_independent_project_opens() {
     queue
         .push_link("powermove://auth?state=synthetic&token=synthetic-callback")
         .unwrap();
-    queue.push_file("/synthetic/Project.pmv".into()).unwrap();
+    queue.push_file(synthetic("Project.pmv")).unwrap();
     let mut hook = AuthUnavailable { files: 0 };
     assert!(queue.drain(&mut hook).is_err());
     assert_eq!(hook.files, 1);
@@ -137,9 +147,9 @@ fn auth_failure_does_not_block_independent_project_opens() {
 #[test]
 fn failed_file_context_preserves_exact_path_and_clears_after_retry() {
     let mut queue = entrypoints::EntryQueue::default();
-    let path = PathBuf::from("/synthetic/Film 日本語.PMV");
+    let path = synthetic("Film 日本語.PMV");
     queue.push_file(path.clone()).unwrap();
-    queue.push_file("/synthetic/Later.pmv".into()).unwrap();
+    queue.push_file(synthetic("Later.pmv")).unwrap();
     assert!(queue.failed_file().is_none());
     let mut hook = EntryDouble {
         fail: true,
@@ -152,7 +162,7 @@ fn failed_file_context_preserves_exact_path_and_clears_after_retry() {
     assert_eq!(queue.pending(), (0, 2));
     hook.fail = false;
     queue.drain_files(&mut hook).unwrap();
-    assert_eq!(hook.files, [path, PathBuf::from("/synthetic/Later.pmv")]);
+    assert_eq!(hook.files, [path, synthetic("Later.pmv")]);
     assert!(queue.failed_file().is_none());
     assert_eq!(queue.pending(), (0, 0));
 }
@@ -188,8 +198,8 @@ fn file_failure_context_is_independent_of_auth_error_and_tracks_next_path() {
     queue
         .push_link("powermove://auth?state=synthetic&token=synthetic-callback")
         .unwrap();
-    let first = PathBuf::from("/synthetic/First.pmv");
-    let next = PathBuf::from("/synthetic/Next.pmv");
+    let first = synthetic("First.pmv");
+    let next = synthetic("Next.pmv");
     queue.push_file(first.clone()).unwrap();
     queue.push_file(next.clone()).unwrap();
     let mut hook = Failures {

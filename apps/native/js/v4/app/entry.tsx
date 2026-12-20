@@ -13,6 +13,7 @@ import * as hostApi from "../src/host-api";
 import * as components from "../src/components";
 import * as memo from "../src/memo";
 import * as renderer from "../src/renderer";
+import * as builtin from "../src/builtin";
 import {
   HostClient,
   type HostIdentity,
@@ -42,6 +43,8 @@ import type {
   PanelHeaderAction,
   PanelHeaderPatch,
   Shell,
+  Viewer,
+  Messages,
   SlotId,
   Slots,
   StatusBar,
@@ -74,6 +77,9 @@ import { mount as agent } from "../panels/agent/mount";
 import { mount as settings } from "../panels/settings/mount";
 import { mount as exportPanel } from "../panels/export/mount";
 import { mount as color } from "../panels/color/mount";
+import { mount as panelHeader } from "../panels/panel-header/mount";
+import { mount as statusBar } from "../panels/status-bar/mount";
+import { mount as toolbar } from "../panels/toolbar/mount";
 import { mount as easing } from "../panels/easing/mount";
 declare const runtime: { engine(operation: string, input?: Json): Json };
 const native = (operation: string, input: unknown = null): any =>
@@ -90,6 +96,7 @@ const CAPABILITIES: readonly Capability[] = [
   "transitions",
   "layers",
   "toolbar",
+  "toolbar.declare",
   "toolbar.modify",
   "toolbar.contributeAddItem",
   "panelHeader",
@@ -122,6 +129,7 @@ const apiInfo: ApiInfo = {
 
 /** Each built-in panel (`panels.json`) to the module that mounts it. */
 const MOUNTS: Record<string, Mount> = {
+  toolbar,
   "layer-effects": layerEffects,
   fxbrowser,
   timeline,
@@ -133,6 +141,8 @@ const MOUNTS: Record<string, Mount> = {
   export: exportPanel,
   color,
   easing,
+  "status-bar": statusBar,
+  "panel-header": panelHeader,
 };
 let mounted: Mounted | undefined;
 let host: HostClient;
@@ -197,7 +207,9 @@ const RUNTIME: Record<string, any> = {
   "powermove/components": components,
   "powermove/memo": memo,
   "powermove/renderer": renderer,
-  "powermove/builtin": {},
+  // The same module namespace the shipped panels import. The linker exposes
+  // every runtime export automatically, including helpers added in the future.
+  "powermove/builtin": builtin,
 };
 
 const hot = {
@@ -435,7 +447,7 @@ function lowerToolbarItem({ onClick, menu, ...descriptor }: ToolbarItem) {
     descriptor: {
       ...descriptor,
       icon: descriptor.icon ?? null,
-      tooltip: descriptor.tooltip ?? descriptor.label,
+      tooltip: descriptor.tooltip ?? descriptor.label ?? descriptor.id,
       active: !!descriptor.active,
       badge: descriptor.badge ?? null,
       menu: menu?.map(lower),
@@ -446,6 +458,7 @@ function lowerToolbarItem({ onClick, menu, ...descriptor }: ToolbarItem) {
 }
 
 const toolbarApi: Toolbar = {
+  declare(items) { native("toolbar.declare", items); },
   contribute(item) {
     if (typeof item?.onClick !== "function" && !Array.isArray(item?.menu))
       throw new Error("A toolbar item needs an onClick handler or a menu");
@@ -850,6 +863,20 @@ const shellApi: Shell = {
     platform("ext.shell.exec", { program, args, ...opts }),
 };
 
+const messagesApi: Messages = {
+  send: (channel, data = null) => platform("ext.messages.send", { channel, data }),
+  on: (channel, handler) =>
+    eventsApi.on(`message:${channel}` as EditorEventName, (payload: any) =>
+      handler(payload?.data ?? null, String(payload?.from ?? "")),
+    ),
+};
+const viewerApi: Viewer = {
+  skim: (time) => platform("ext.viewer.skim", { time: time ?? null }),
+  skimming: () =>
+    platform("ext.viewer.skimming", {}) as Promise<{ skimming: boolean; audioSkimming: boolean }>,
+  setSkimming: (state) => platform("ext.viewer.setSkimming", (state ?? {}) as Json),
+};
+
 // ---- Timeline Chrome & Clip Painter ------------------------------------------
 
 let clipPainter: ((clips: Json[]) => unknown) | null = null;
@@ -921,6 +948,8 @@ async function mountExtension(
     clipboard: clipboardApi,
     media: mediaApi,
     shell: shellApi,
+    viewer: viewerApi,
+    messages: messagesApi,
   };
   (globalThis as any).__powermove_runtime = RUNTIME;
   const graph = JSON.parse(text);
@@ -958,6 +987,7 @@ async function mountExtension(
   await done;
   if (typeof namespace.mount === "function") {
     mounted = await namespace.mount(env);
+    if (replaces === "toolbar") native("toolbar.requireDeclaration");
     return true;
   }
   if (
@@ -996,6 +1026,8 @@ async function mountExtension(
     clipboard: clipboardApi,
     media: mediaApi,
     shell: shellApi,
+    viewer: viewerApi,
+    messages: messagesApi,
   });
   if (typeof namespace.view === "function") {
     const View = namespace.view;
@@ -1003,6 +1035,7 @@ async function mountExtension(
     await root.flush();
   }
   mounted = { root, dispose: () => root.dispose() };
+  if (replaces === "toolbar") native("toolbar.requireDeclaration");
   return true;
 }
 
@@ -1028,9 +1061,14 @@ async function mountExtension(
   async publish(refresh = false) {
     for (const p of native("host.publications") as HostPublication[])
       host.publish(p);
-    mounted?.publish?.();
-    if (refresh) await mounted?.refresh?.();
-    await settle();
+    try {
+      mounted?.publish?.();
+      if (refresh) await mounted?.refresh?.();
+      await settle();
+    } catch (error) {
+      report(error);
+      throw error;
+    }
     return true;
   },
   async event(event: NativeEvent) {

@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 //! The bench's scrub settle waits for the quality it was asked to run at.
 
 #[test]

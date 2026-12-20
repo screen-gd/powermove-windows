@@ -88,18 +88,133 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
                 .unwrap_or_default();
             assert!(!required.contains(&Value::from("compositionId")), "{name}");
         }
-        if name == "apply_commands" {
-            let base = tool["description"].as_str().unwrap()
-                .strip_suffix(" Use add_marker only when requested or when a few sparse structural cues would help.")
-                .expect("native marker guidance");
-            tool["description"] = json!(base);
+        // Check each additive native option before comparing the rest of the frozen contract.
+        let additions: &[(&str, &str)] = match name {
+            "sample_media_frames" => &[
+                ("compare", "array"),
+                ("faces", "boolean"),
+                ("insets", "boolean"),
+                ("layout", "boolean"),
+                ("luma", "array"),
+                ("structure", "boolean"),
+                ("measure", "object"),
+                ("path", "string"),
+            ],
+            "probe_media" | "media_contact_sheet" => &[("path", "string")],
+            "media_waveform" => &[
+                ("spans", "array"),
+                ("align", "object"),
+                ("path", "string"),
+            ],
+            "generate_captions" => &[
+                ("maxWords", "integer"),
+                ("replace", "object"),
+                ("fromEdit", "boolean"),
+                ("into", "string"),
+            ],
+            "render_frames" => &[("measure", "object")],
+            "export_video" => &[
+                ("stems", "boolean"),
+                ("bitrateKbps", "number"),
+                ("targetMegabytes", "number"),
+                ("at", "number"),
+            ],
+            "export_captions" => &[
+                ("sentences", "boolean"),
+                ("translate", "array"),
+                ("rules", "object"),
+                ("path", "string"),
+                ("replace", "boolean"),
+                ("returnCues", "boolean"),
+            ],
+            _ => &[],
+        };
+        for &(key, kind) in additions {
+            let schema = tool["inputSchema"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key)
+                .unwrap_or_else(|| panic!("{name}.{key}"));
+            assert_eq!(schema["type"], kind, "{name}.{key}");
+        }
+        if name == "media_waveform" {
+            let beats = tool["inputSchema"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("beats")
+                .unwrap();
+            assert_eq!(beats["type"], json!(["boolean", "object"]));
         }
         if name == "generate_captions" {
-            // Reels' cue length and misheard-word fixes (w221, additive).
-            for key in ["maxWords", "replace"] {
-                let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
-                assert!(properties.remove(key).is_some(), "generate_captions.{key}");
+            let styles = &mut tool["inputSchema"]["properties"]["style"]["enum"];
+            assert_eq!(
+                *styles,
+                json!([
+                    "classic",
+                    "boxed",
+                    "whisper",
+                    "spotlight",
+                    "pop",
+                    "cinematic",
+                    "documentary",
+                    "paper"
+                ])
+            );
+            styles.as_array_mut().unwrap().drain(5..7);
+        }
+        if name == "export_video" {
+            let format = &mut tool["inputSchema"]["properties"]["format"];
+            assert_eq!(
+                format["enum"],
+                json!(["mp4", "prores", "webm", "wav", "m4a", "mp3", "png", "jpeg"])
+            );
+            assert_eq!(format["type"], "string");
+            assert!(
+                format["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("mp3 is refused")
+            );
+            *format = source["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap()["inputSchema"]["properties"]["format"]
+                .clone();
+        }
+        if name == "computer_use_panel" {
+            let actions = tool["inputSchema"]["properties"]["action"]["enum"]
+                .as_array_mut()
+                .unwrap();
+            assert_eq!(actions.remove(1), "doubleClick");
+            let base = tool["description"]
+                .as_str()
+                .unwrap()
+                .strip_suffix(
+                    "\n\npanelId \"toolbar\" clicks the window's native top-bar buttons (toolbar items, segmented toggles): action \"click\", one point in window points as capture_panel(\"toolbar\") shows them.",
+                )
+                .unwrap();
+            tool["description"] = json!(base);
+        }
+        if name == "apply_commands" {
+            let (base, guidance) = tool["description"]
+                .as_str()
+                .unwrap()
+                .split_once(" add_composition {")
+                .unwrap();
+            for required in [
+                "duplicate_composition",
+                "rename_composition",
+                "delete_composition",
+                "Use add_marker only when requested or when a few sparse structural cues would help.",
+                "edit_vector accepts target",
+                "Vector actions are convertShape",
+                "stable point IDs.",
+            ] {
+                assert!(guidance.contains(required), "missing {required}");
             }
+            tool["description"] = json!(base);
         }
         if name == "render_frames" {
             assert_eq!(tool["inputSchema"]["properties"]["width"]["maximum"], json!(8192));
@@ -114,11 +229,31 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
         if let Some(properties) = overlay["properties"].as_object() {
             let required = tool["inputSchema"]["required"].as_array().cloned().unwrap_or_default();
             for (key, schema) in properties {
+                let original_tool = original["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["name"] == name)
+                    .unwrap();
+                let removed = tool["inputSchema"]["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(key);
+                assert_eq!(removed.as_ref(), Some(schema), "{name}.{key}");
+                let originally_required = original_tool["inputSchema"]["required"]
+                    .as_array()
+                    .is_some_and(|r| r.contains(&json!(key)));
                 assert_eq!(
-                    tool["inputSchema"]["properties"].as_object_mut().unwrap().remove(key).as_ref(),
-                    Some(schema), "{name}.{key}"
+                    required.contains(&json!(key)),
+                    originally_required,
+                    "{name}.{key}"
                 );
-                assert!(!required.contains(&json!(key)), "{name}.{key}");
+                if originally_required {
+                    tool["inputSchema"]["properties"].as_object_mut().unwrap().insert(
+                        key.clone(),
+                        original_tool["inputSchema"]["properties"][key].clone(),
+                    );
+                }
             }
         }
         let tool = &tool;
@@ -132,8 +267,13 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
                     .find(|t| t["name"] == name)
                     .unwrap()
             );
-        } else if name == "open_project" {
-            assert_eq!(tool, &projects["tools"][0]);
+        } else if let Some(project) = projects["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+        {
+            assert_eq!(tool, project);
         } else if let Some(extension) = extensions["tools"]
             .as_array()
             .unwrap()

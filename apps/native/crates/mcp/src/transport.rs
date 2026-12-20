@@ -2,10 +2,8 @@
 //! loopback bridge ({id,method,name,arguments}, discovered by connection.json).
 use crate::{Automation, Error, McpSession, Result, failure};
 use serde_json::{Value, json};
-use std::os::unix::{
-    fs::{DirBuilderExt, OpenOptionsExt},
-    net::{UnixListener, UnixStream},
-};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -20,13 +18,16 @@ use std::{
 pub(crate) const MAX_LINE: usize = 2 * 1024 * 1024;
 
 /// macOS `sun_path` holds 104 bytes, its terminator included.
+#[cfg(unix)]
 const SUN_PATH: usize = 104;
+#[cfg(unix)]
 static WORKING_DIRECTORY: Mutex<()> = Mutex::new(());
 
 /// Binds or connects the socket at `path`. A path too long for `sun_path`
 /// (the eval runner's run folders are deep, and its sandbox allows sockets
 /// only inside them) is reached by its name from its own folder; the working
 /// directory changes only under a process-wide lock and is put back at once.
+#[cfg(unix)]
 fn at_socket<T>(path: &Path, op: impl FnOnce(&Path) -> std::io::Result<T>) -> std::io::Result<T> {
     if path.as_os_str().len() < SUN_PATH {
         return op(path);
@@ -44,11 +45,106 @@ fn at_socket<T>(path: &Path, op: impl FnOnce(&Path) -> std::io::Result<T>) -> st
 
 enum Listener {
     Tcp(TcpListener),
+    #[cfg(unix)]
     Unix(UnixListener),
+}
+
+#[cfg(unix)]
+impl Listener {
+    fn raw_fd(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd;
+        match self {
+            Self::Tcp(l) => l.as_raw_fd(),
+            Self::Unix(l) => l.as_raw_fd(),
+        }
+    }
+}
+
+/// Self-pipe used to wake `libc::poll` on shutdown or handoff with zero idle
+/// polling wakeups (replaces the old 100 Hz `park_timeout(10ms)` loop).
+#[cfg(unix)]
+struct WakePipe {
+    read_fd: std::os::unix::io::RawFd,
+    write_fd: std::os::unix::io::RawFd,
+}
+
+#[cfg(unix)]
+impl WakePipe {
+    fn new() -> std::io::Result<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for POSIX `pipe`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        for &fd in &fds {
+            // SAFETY: valid freshly opened pipe fds.
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                if fd_flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                }
+            }
+        }
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn wake(&self) {
+        let byte: u8 = 1;
+        // SAFETY: writing 1 byte to a nonblocking pipe fd is async-signal-safe and lock-free.
+        unsafe {
+            let _ = libc::write(self.write_fd, &byte as *const u8 as *const libc::c_void, 1);
+        }
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 32];
+        // SAFETY: nonblocking read from our owned pipe read end.
+        while unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+    }
+
+    fn wait_ready(&self, listener_fd: std::os::unix::io::RawFd) {
+        let mut fds = [
+            libc::pollfd {
+                fd: listener_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `fds` points to 2 valid `pollfd` structs; blocks until a
+        // client connects or `wake()` writes to the self-pipe.
+        let _ = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if fds[1].revents & libc::POLLIN != 0 {
+            self.drain();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WakePipe {
+    fn drop(&mut self) {
+        // SAFETY: we exclusively own both descriptors for the lifetime of `WakePipe`.
+        unsafe {
+            let _ = libc::close(self.read_fd);
+            let _ = libc::close(self.write_fd);
+        }
+    }
 }
 
 enum Stream {
     Tcp(TcpStream),
+    #[cfg(unix)]
     Unix(UnixStream),
 }
 
@@ -56,6 +152,7 @@ macro_rules! socket {
     ($socket:expr, $stream:ident => $call:expr) => {
         match $socket {
             Stream::Tcp($stream) => $call,
+            #[cfg(unix)]
             Stream::Unix($stream) => $call,
         }
     };
@@ -65,6 +162,7 @@ impl Stream {
     fn try_clone(&self) -> std::io::Result<Self> {
         match self {
             Self::Tcp(stream) => stream.try_clone().map(Self::Tcp),
+            #[cfg(unix)]
             Self::Unix(stream) => stream.try_clone().map(Self::Unix),
         }
     }
@@ -85,9 +183,102 @@ impl Stream {
         socket!(self, stream => stream.shutdown(how))
     }
 
-    fn fd(&self) -> std::os::fd::RawFd {
-        use std::os::fd::AsRawFd;
-        socket!(self, stream => stream.as_raw_fd())
+    /// The numeric socket the client watch polls. Unix file descriptors and
+    /// Windows SOCKETs both fit losslessly in `usize`.
+    fn raw_socket(&self) -> usize {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            socket!(self, stream => stream.as_raw_fd() as usize)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            match self {
+                Self::Tcp(stream) => stream.as_raw_socket() as usize,
+            }
+        }
+    }
+}
+
+/// One client-watch wait: no socket event yet, bytes arrived, or the socket
+/// is gone or broken.
+enum ClientPoll {
+    Wait,
+    Data,
+    Lost,
+}
+
+/// Waits up to 200 ms for the client socket, then peeks without consuming.
+#[cfg(unix)]
+fn poll_client(fd: usize) -> ClientPoll {
+    let mut poll = libc::pollfd {
+        fd: fd as _,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd for an fd the connection holds open.
+    let ready = unsafe { libc::poll(&mut poll, 1, 200) };
+    if ready <= 0 {
+        return ClientPoll::Wait;
+    }
+    let mut byte = 0u8;
+    // SAFETY: peeks at most one byte into a local; nothing is consumed.
+    let n = unsafe {
+        libc::recv(
+            fd as _,
+            (&raw mut byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if n > 0 {
+        return ClientPoll::Data;
+    }
+    let would_block = n < 0
+        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
+    if n == 0 || (n < 0 && !would_block) {
+        ClientPoll::Lost
+    } else {
+        ClientPoll::Wait
+    }
+}
+
+/// See the Unix variant. Winsock `select` supplies the same wait; `recv`
+/// with `MSG_PEEK` leaves any request bytes for the connection reader.
+#[cfg(windows)]
+fn poll_client(socket: usize) -> ClientPoll {
+    use windows::Win32::Networking::WinSock::{
+        FD_SET, MSG_PEEK, SOCKET, TIMEVAL, WSAEWOULDBLOCK, WSAGetLastError, recv, select,
+    };
+    let socket = SOCKET(socket);
+    let mut set = FD_SET::default();
+    set.fd_count = 1;
+    set.fd_array[0] = socket;
+    let timeout = TIMEVAL {
+        tv_sec: 0,
+        tv_usec: 200_000,
+    };
+    // SAFETY: `set` and `timeout` are live for the synchronous call, and the
+    // connection owns the socket for longer than the watch.
+    let ready = unsafe { select(0, Some(&raw mut set), None, None, Some(&raw const timeout)) };
+    if ready <= 0 {
+        return ClientPoll::Wait;
+    }
+    let mut byte = [0u8; 1];
+    // SAFETY: one byte of live output storage; `MSG_PEEK` consumes nothing.
+    let n = unsafe { recv(socket, &mut byte, MSG_PEEK) };
+    if n > 0 {
+        return ClientPoll::Data;
+    }
+    if n == 0 {
+        return ClientPoll::Lost;
+    }
+    // SAFETY: called immediately after the failing Winsock call on this thread.
+    if unsafe { WSAGetLastError() } == WSAEWOULDBLOCK {
+        ClientPoll::Wait
+    } else {
+        ClientPoll::Lost
     }
 }
 
@@ -102,36 +293,21 @@ struct ClientWatch {
 impl ClientWatch {
     fn start(stream: &Stream, lost: Arc<AtomicBool>) -> Self {
         let done = Arc::new(AtomicBool::new(false));
-        let fd = stream.fd();
+        let socket = stream.raw_socket();
         let watching = done.clone();
-        // The fd outlives the watch: the connection keeps its stream until
+        // The socket outlives the watch: the connection keeps its stream until
         // after the call this watch belongs to returns and joins it.
         let worker = thread::Builder::new()
             .name("mcp-client-watch".into())
             .spawn(move || {
                 while !watching.load(Ordering::Acquire) {
-                    let mut poll = libc::pollfd {
-                        fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    // SAFETY: one valid pollfd for an fd the connection holds open.
-                    let ready = unsafe { libc::poll(&mut poll, 1, 200) };
-                    if ready <= 0 {
-                        continue;
-                    }
-                    let mut byte = 0u8;
-                    // SAFETY: peeks at most one byte into a local; nothing is consumed.
-                    let n = unsafe {
-                        libc::recv(fd, (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT)
-                    };
-                    let would_block = n < 0
-                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
-                    if n == 0 || (n < 0 && !would_block) {
-                        lost.store(true, Ordering::Release);
-                    }
-                    if !would_block {
-                        return;
+                    match poll_client(socket) {
+                        ClientPoll::Wait => {}
+                        ClientPoll::Data => return,
+                        ClientPoll::Lost => {
+                            lost.store(true, Ordering::Release);
+                            return;
+                        }
                     }
                 }
             })
@@ -168,31 +344,52 @@ impl Listener {
     fn accept(&self) -> std::io::Result<Stream> {
         match self {
             Self::Tcp(listener) => listener.accept().map(|(stream, _)| Stream::Tcp(stream)),
+            #[cfg(unix)]
             Self::Unix(listener) => listener.accept().map(|(stream, _)| Stream::Unix(stream)),
         }
     }
 }
 
+/// How long a starter waits for the descriptor publication lock. A live
+/// holder finishes in milliseconds; a holder that cannot release promptly is
+/// a deadlocked process, and waiting for it forever stalls the whole launch
+/// before any window opens.
+const PUBLICATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn descriptor_lock(directory: &Path) -> std::io::Result<std::fs::File> {
-    let lock = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(directory.join("connection.lock"))?;
+    descriptor_lock_within(directory, PUBLICATION_LOCK_TIMEOUT)
+}
+
+fn descriptor_lock_within(
+    directory: &Path,
+    timeout: Duration,
+) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    crate::platform::private_file(&mut options);
+    let lock = options.open(directory.join("connection.lock"))?;
     // Serialize recovery and publication across processes. The OS releases this
     // lock on a crash; leave the lock file in place so all starters lock one inode.
-    lock.lock()?;
-    Ok(lock)
+    let deadline = Instant::now() + timeout;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the MCP descriptor lock is held by an unresponsive process",
+            ));
+        }
+        std::thread::sleep(left.min(Duration::from_millis(25)));
+    }
 }
 
 fn pid_is_dead(pid: i32) -> bool {
-    unsafe extern "C" {
-        fn kill(pid: i32, signal: i32) -> i32;
-    }
-    // SAFETY: a positive pid and signal zero only probe existence. ESRCH is 3
-    // on both supported hosts (Darwin and Linux). EPERM/unknown errors are live.
-    unsafe { kill(pid, 0) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(3) }
+    crate::platform::pid_is_dead(pid)
 }
 
 fn descriptor_is_stale(bytes: &[u8]) -> bool {
@@ -214,7 +411,13 @@ fn descriptor_is_stale(bytes: &[u8]) -> bool {
         let address = (std::net::Ipv4Addr::LOCALHOST, port).into();
         // N3/N7: only an explicit refusal proves a recorded endpoint is gone.
         // Timeouts and other uncertain failures must not evict a possible owner.
-        return TcpStream::connect_timeout(&address, Duration::from_millis(250))
+        // Winsock retries a refused connect before surfacing ConnectionRefused.
+        let timeout = if cfg!(windows) {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_millis(250)
+        };
+        return TcpStream::connect_timeout(&address, timeout)
             .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused);
     }
     // An unusable record with neither owner nor endpoint cannot serve clients.
@@ -248,7 +451,7 @@ fn recover_descriptor(file: &Path) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
-    std::fs::File::open(directory)?.sync_all()?;
+    crate::platform::open_dir(directory)?.sync_all()?;
     std::fs::remove_file(file)?;
     Ok(())
 }
@@ -482,9 +685,25 @@ pub fn serve_stdio<T: ToolConnection>(
     }
     rpc.close()
 }
+#[cfg(unix)]
 fn random_hex() -> Result<String> {
     let mut bytes = [0u8; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+/// See the unix variant; the token is a credential, so a weak stand-in
+/// (clock, counters) is never acceptable.
+#[cfg(windows)]
+fn random_hex() -> Result<String> {
+    use windows::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    let mut bytes = [0u8; 32];
+    // SAFETY: system-preferred CSPRNG writes into a live, correctly sized buffer.
+    let status = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    if !status.is_ok() {
+        return Err(std::io::Error::from_raw_os_error(status.0).into());
+    }
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 fn constant_eq(a: &str, b: &str) -> bool {
@@ -550,6 +769,8 @@ struct ServerHandoff {
     handler: Arc<dyn HandoffHandler>,
     gate: Mutex<bool>,
     stop: Arc<AtomicBool>,
+    #[cfg(unix)]
+    wake_pipe: Arc<WakePipe>,
     handoff_client: Arc<AtomicU64>,
     accept_thread: Arc<OnceLock<thread::Thread>>,
     accept_done: Arc<(Mutex<bool>, Condvar)>,
@@ -572,6 +793,8 @@ impl ServerHandoff {
         self.handler.check()?;
         self.handoff_client.store(client_id, Ordering::Release);
         self.stop.store(true, Ordering::Release);
+        #[cfg(unix)]
+        self.wake_pipe.wake();
         if let Some(thread) = self.accept_thread.get() {
             thread.unpark();
         }
@@ -758,6 +981,8 @@ fn connection_with_handoff<T: ToolConnection>(
 /// and removes only this instance's descriptor. It never logs the credential.
 pub struct LoopbackServer {
     stop: Arc<AtomicBool>,
+    #[cfg(unix)]
+    wake_pipe: Arc<WakePipe>,
     clients: Arc<Mutex<std::collections::HashMap<u64, Stream>>>,
     socket: Option<PathBuf>,
     worker: Option<thread::JoinHandle<()>>,
@@ -814,10 +1039,10 @@ impl LoopbackServer {
         let token = random_hex()?;
         let instance = pm_kernel::new_id("mcp-instance");
         let directory = profile.join("mcp");
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&directory)?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        crate::platform::private_dir(&mut builder);
+        builder.create(&directory)?;
         let file = directory.join("connection.json");
         let _publication = descriptor_lock(&directory)?;
         recover_descriptor(&file)?;
@@ -828,6 +1053,7 @@ impl LoopbackServer {
             "pid": std::process::id(),
             "token": token,
         });
+        #[cfg(unix)]
         let (listener, socket) = if unix {
             // A distinct name leaves a crashed instance's socket inert and
             // prevents shutdown from unlinking a replacement listener.
@@ -847,12 +1073,21 @@ impl LoopbackServer {
             descriptor["port"] = json!(listener.local_addr()?.port());
             (Listener::Tcp(listener), None)
         };
+        // Windows has no AF_UNIX listener in std: `start_unix*` falls back to
+        // the same authenticated IPv4 loopback every client already supports.
+        #[cfg(not(unix))]
+        let (listener, socket) = {
+            let _ = unix;
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+            listener.set_nonblocking(true)?;
+            descriptor["port"] = json!(listener.local_addr()?.port());
+            (Listener::Tcp(listener), None)
+        };
         let temp = directory.join(format!("connection-{instance}.tmp"));
-        let mut fd = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        crate::platform::private_file(&mut options);
+        let mut fd = options.open(&temp)?;
         fd.write_all(descriptor.to_string().as_bytes())?;
         fd.sync_all()?;
         // hard_link atomically refuses an existing descriptor (two starters).
@@ -863,6 +1098,10 @@ impl LoopbackServer {
         std::fs::remove_file(temp)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
+        #[cfg(unix)]
+        let wake_pipe = Arc::new(WakePipe::new()?);
+        #[cfg(unix)]
+        let worker_wake_pipe = wake_pipe.clone();
         let clients = Arc::new(Mutex::new(std::collections::HashMap::<u64, Stream>::new()));
         let sockets = clients.clone();
         let handoff_client = Arc::new(AtomicU64::new(0));
@@ -874,6 +1113,8 @@ impl LoopbackServer {
                 handler,
                 gate: Mutex::new(false),
                 stop: stop.clone(),
+                #[cfg(unix)]
+                wake_pipe: wake_pipe.clone(),
                 handoff_client: handoff_client.clone(),
                 accept_thread: accept_thread.clone(),
                 accept_done: accept_done.clone(),
@@ -927,7 +1168,10 @@ impl LoopbackServer {
                         }));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::park_timeout(Duration::from_millis(10))
+                        #[cfg(unix)]
+                        worker_wake_pipe.wait_ready(listener.raw_fd());
+                        #[cfg(not(unix))]
+                        thread::park_timeout(Duration::from_millis(50));
                     }
                     Err(e) => {
                         eprintln!("MCP listener: {e}");
@@ -953,6 +1197,8 @@ impl LoopbackServer {
         });
         Ok(Self {
             stop,
+            #[cfg(unix)]
+            wake_pipe,
             clients,
             socket,
             worker: Some(worker),
@@ -965,6 +1211,8 @@ impl LoopbackServer {
     }
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
+        #[cfg(unix)]
+        self.wake_pipe.wake();
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
             let _ = worker.join();
@@ -981,6 +1229,7 @@ impl Drop for LoopbackServer {
         self.shutdown();
     }
 }
+#[cfg(unix)]
 fn is_legacy_headless_mcp_process(pid: i32) -> bool {
     if pid <= 0 || pid == std::process::id() as i32 {
         return false;
@@ -1009,6 +1258,7 @@ fn is_legacy_headless_mcp_process(pid: i32) -> bool {
     uid == my_uid && parts.any(|arg| arg == "--powermove-mcp")
 }
 
+#[cfg(unix)]
 fn pid_is_zombie(pid: i32) -> bool {
     let Ok(output) = std::process::Command::new("ps")
         .args(["-o", "state=", "-p", &pid.to_string()])
@@ -1022,10 +1272,12 @@ fn pid_is_zombie(pid: i32) -> bool {
             .starts_with('Z')
 }
 
+#[cfg(unix)]
 fn pid_has_exited(pid: i32) -> bool {
     pid_is_dead(pid) || pid_is_zombie(pid)
 }
 
+#[cfg(unix)]
 fn terminate_legacy_headless_mcp(pid: i32, timeout: Duration) -> bool {
     if !is_legacy_headless_mcp_process(pid) {
         return false;
@@ -1045,10 +1297,17 @@ fn terminate_legacy_headless_mcp(pid: i32, timeout: Duration) -> bool {
     pid_has_exited(pid)
 }
 
+/// Windows has no legacy pre-handoff headless install to recognize. Its
+/// current headless host carries a role and uses the normal handoff protocol.
+#[cfg(windows)]
+fn terminate_legacy_headless_mcp(_pid: i32, _timeout: Duration) -> bool {
+    false
+}
+
 /// Fallback when `store/library.lock` is held by a legacy pre-handoff
 /// `--powermove-mcp` process whose descriptor is missing or lacks `"role"`.
-/// Never touches a GUI app process (only same-UID processes with
-/// `--powermove-mcp` in argv).
+/// Never touches a GUI app process: Unix verifies a same-UID
+/// `--powermove-mcp` argv; Windows has no legacy install to match.
 pub fn stop_legacy_headless_lock_holder(profile: &Path, timeout: Duration) -> Result<bool> {
     let Ok(bytes) = std::fs::read(profile.join("store/library.lock")) else {
         return Ok(false);
@@ -1133,6 +1392,7 @@ pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<Han
     if descriptor["version"] != 1 {
         return Err(Error::invalid("Invalid MCP descriptor version"));
     }
+    #[cfg(unix)]
     let mut stream = if let Some(socket) = descriptor["socket"].as_str() {
         let valid = socket
             .strip_suffix(".sock")
@@ -1154,6 +1414,27 @@ pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<Han
             Err(e) => return Err(e.into()),
         }
     } else {
+        let port = descriptor["port"]
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= 65535)
+            .ok_or_else(|| Error::invalid("Invalid MCP port"))? as u16;
+        let addr = (std::net::Ipv4Addr::LOCALHOST, port).into();
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => Stream::Tcp(stream),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                let _ = has_running_host(profile);
+                return Ok(HandoffOutcome::HandedOff);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    #[cfg(not(unix))]
+    let mut stream = {
+        if descriptor["socket"].is_string() {
+            return Err(Error::invalid(
+                "Unix-socket MCP endpoints are unsupported on this platform",
+            ));
+        }
         let port = descriptor["port"]
             .as_u64()
             .filter(|n| *n > 0 && *n <= 65535)
@@ -1226,6 +1507,7 @@ fn bridge_channel(profile: &Path, agent_run: Option<&str>) -> Result<(Stream, Bu
     if descriptor["version"] != 1 {
         return Err(Error::invalid("Invalid MCP descriptor version"));
     }
+    #[cfg(unix)]
     let mut stream = if let Some(socket) = descriptor["socket"].as_str() {
         let valid = socket
             .strip_suffix(".sock")
@@ -1237,6 +1519,19 @@ fn bridge_channel(profile: &Path, agent_run: Option<&str>) -> Result<(Stream, Bu
             UnixStream::connect(path)
         })?)
     } else {
+        let port = descriptor["port"]
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= 65535)
+            .ok_or_else(|| Error::invalid("Invalid MCP port"))? as u16;
+        Stream::Tcp(TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?)
+    };
+    #[cfg(not(unix))]
+    let mut stream = {
+        if descriptor["socket"].is_string() {
+            return Err(Error::invalid(
+                "Unix-socket MCP endpoints are unsupported on this platform",
+            ));
+        }
         let port = descriptor["port"]
             .as_u64()
             .filter(|n| *n > 0 && *n <= 65535)
@@ -1498,5 +1793,62 @@ mod teardown_tests {
         assert!(bridge.channel.is_some());
         assert_eq!(bridge.list().unwrap(), json!({"ok":true}));
         worker.join().unwrap();
+    }
+
+    /// A crashed host's descriptor is archived and removed, then the profile
+    /// reports no running host. On Windows this regressed through a plain
+    /// `File::open` on the directory (Access is denied), which left every
+    /// relaunch after a kill treating the stale record as live.
+    #[test]
+    fn dead_host_descriptor_is_recovered() {
+        let profile = tempfile::tempdir().unwrap();
+        let directory = profile.path().join("mcp");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("connection.json"),
+            json!({
+                "version": 1,
+                "role": HostRole::App.as_str(),
+                "instanceId": "mcp-instancesynthetic",
+                "token": "0000000000000000000000000000000000000000000000000000000000000000",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!has_running_host(profile.path()).unwrap());
+        assert!(!directory.join("connection.json").exists());
+        assert_eq!(
+            std::fs::read_dir(&directory)
+                .unwrap()
+                .filter(|e| e
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("connection.stale-"))
+                .count(),
+            1
+        );
+        // And the recovered profile accepts a fresh publication.
+        let server = LoopbackServer::start_with(profile.path(), || Failing {
+            closed: Arc::new(AtomicUsize::new(0)),
+        });
+        assert!(server.is_ok());
+    }
+
+    /// A wedged process holding `connection.lock` must not park a launch
+    /// forever: the publication lock waits briefly, then times out so the
+    /// launch can surface a failure instead of sitting windowless.
+    #[test]
+    fn held_publication_lock_times_out_instead_of_stalling() {
+        let profile = tempfile::tempdir().unwrap();
+        let directory = profile.path().join("mcp");
+        std::fs::create_dir_all(&directory).unwrap();
+        let _held = descriptor_lock(&directory).unwrap();
+        let start = Instant::now();
+        let error = descriptor_lock_within(&directory, Duration::from_millis(200))
+            .expect_err("a held lock must not be taken");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 }

@@ -675,6 +675,7 @@ fn video_probe(path: &Path, input: &Input, v: usize) -> Result<(VideoProbe, Fram
 
 /// HEVC with alpha: VideoToolbox's `AlphaChannelMode` format extension
 /// (derived from the bitstream's alpha channel information SEI).
+#[cfg(target_os = "macos")]
 fn hevc_alpha_mode(info: &CodecInfo, idx: &FrameIndex) -> Option<AlphaMode> {
     use crate::apple::cf::*;
     if info.codec != "hevc" {
@@ -800,7 +801,11 @@ fn decode_cost(info: &CodecInfo, idx: &FrameIndex, intra_only: bool) -> DecodeCo
                 "av1" => crate::apple::cf::fcc(b"av01"),
                 _ => 0,
             });
-        f != 0 && unsafe { crate::apple::cf::VTIsHardwareDecodeSupported(f) } != 0
+        #[cfg(target_os = "macos")]
+        let supported = f != 0 && unsafe { crate::apple::cf::VTIsHardwareDecodeSupported(f) } != 0;
+        #[cfg(not(target_os = "macos"))]
+        let supported = f != 0 && false;
+        supported
     };
     let syncs: Vec<usize> = (0..idx.samples.len())
         .filter(|&k| idx.samples[k].key)
@@ -931,5 +936,109 @@ mod tests {
             FieldOrder::BottomFirst
         );
         assert_eq!(field_info(&info(0), None).order, FieldOrder::Unknown);
+    }
+}
+
+/// HEVC alpha without VideoToolbox: the alpha channel information SEI in
+/// the `hvcC` record (HEVC video with alpha interoperability profile).
+/// FFmpeg's software HEVC decoder outputs the base layer only, but the
+/// record still carries the alpha mode the reading needs.
+#[cfg(not(target_os = "macos"))]
+fn hevc_alpha_mode(info: &CodecInfo, idx: &FrameIndex) -> Option<AlphaMode> {
+    if info.codec != "hevc" {
+        return None;
+    }
+    alpha_mode_from_hvcc(idx.config.atom(b"hvcC")?)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn alpha_mode_from_hvcc(hvcc: &[u8]) -> Option<AlphaMode> {
+    if hvcc.len() < 24 {
+        return None;
+    }
+    let mut pos = 23;
+    for _ in 0..hvcc[22] {
+        let nal_type = *hvcc.get(pos)? & 0x3f;
+        let count = usize::from(u16::from_be_bytes([*hvcc.get(pos + 1)?, *hvcc.get(pos + 2)?]));
+        pos += 3;
+        for _ in 0..count {
+            let len = usize::from(u16::from_be_bytes([*hvcc.get(pos)?, *hvcc.get(pos + 1)?]));
+            pos += 2;
+            let nal = hvcc.get(pos..pos + len)?;
+            pos += len;
+            if nal_type == 39
+                && let Some(mode) = alpha_mode_from_sei(nal)
+            {
+                return Some(mode);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn alpha_mode_from_sei(nal: &[u8]) -> Option<AlphaMode> {
+    if nal.len() < 3 || (nal[0] >> 1) & 0x3f != 39 {
+        return None;
+    }
+    // Emulation prevention: 00 00 03 → 00 00.
+    let mut rbsp = Vec::with_capacity(nal.len());
+    let mut zeros = 0;
+    for &b in &nal[2..] {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        rbsp.push(b);
+    }
+    let mut pos = 0;
+    while pos < rbsp.len() {
+        let mut payload_type = 0usize;
+        while rbsp.get(pos) == Some(&0xff) {
+            payload_type += 0xff;
+            pos += 1;
+        }
+        payload_type += usize::from(*rbsp.get(pos)?);
+        pos += 1;
+        let mut payload_size = 0usize;
+        while rbsp.get(pos) == Some(&0xff) {
+            payload_size += 0xff;
+            pos += 1;
+        }
+        payload_size += usize::from(*rbsp.get(pos)?);
+        pos += 1;
+        let payload = rbsp.get(pos..pos + payload_size)?;
+        pos += payload_size;
+        if payload_type != 165 || payload.is_empty() {
+            continue;
+        }
+        let bit = |i: usize| (payload[i / 8] >> (7 - i % 8)) & 1;
+        if bit(0) == 1 {
+            continue;
+        }
+        let use_idc = (bit(1) << 2) | (bit(2) << 1) | bit(3);
+        return match use_idc {
+            0 => Some(AlphaMode::Straight),
+            1 => Some(AlphaMode::Premultiplied),
+            _ => None,
+        };
+    }
+    None
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod alpha_sei_tests {
+    use super::*;
+
+    #[test]
+    fn hevc_alpha_mode_reads_the_hvcc_sei() {
+        // Prefix SEI, payload type 165, size 4: cancel false, use idc 1
+        // (premultiplied), 8-bit alpha, transparent 0, opaque 255.
+        let sei = [0x4e, 0x01, 0xa5, 0x04, 0x10, 0x00, 0x7f, 0x90, 0x80];
+        assert_eq!(alpha_mode_from_sei(&sei), Some(AlphaMode::Premultiplied));
+        let mut straight = sei;
+        straight[4] = 0x00;
+        assert_eq!(alpha_mode_from_sei(&straight), Some(AlphaMode::Straight));
     }
 }

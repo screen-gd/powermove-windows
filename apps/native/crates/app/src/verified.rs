@@ -695,12 +695,12 @@ pub fn check(path: &Path, plan: &Plan, size: (u32, u32), fps: f64, burned: bool)
     let mut caption_findings: Vec<Value> = if heard_error.is_none() { judge_cue_timing(&plan.cues, &timed, fps) } else { vec![] };
     let mut frames_read = 0;
     let mut seen = 0;
-    if let Some((read, _)) = read {
+    if let Some((Ok(read), _)) = &read {
         frames_read = read.len();
         // A cue is missing when most of its frames read don't show it: text
         // recognition misses a styled word on one frame now and then.
         let mut misses: HashMap<usize, (usize, usize, Option<Value>)> = HashMap::new();
-        for ((at, cue, want), lines) in frames.iter().zip(&read) {
+        for ((at, cue, want), lines) in frames.iter().zip(read) {
             let f = judge_frame(&plan.cues, *at, *cue, want, lines);
             if let Some(k) = cue {
                 let e = misses.entry(*k).or_default();
@@ -719,6 +719,20 @@ pub fn check(path: &Path, plan: &Plan, size: (u32, u32), fps: f64, burned: bool)
         let mut missing: Vec<(usize, Value)> = misses.into_iter().filter_map(|(k, (read, missed, f))| (missed * 2 > read).then_some((k, f?))).collect();
         missing.sort_by_key(|(k, _)| *k);
         caption_findings.extend(missing.into_iter().map(|(_, f)| f));
+    }
+    #[cfg(windows)]
+    if !frames.is_empty() {
+        let reason = match &read {
+            Some((Err(reason), _)) => Some(reason.clone()),
+            Some((Ok(lines), _)) if lines.len() != frames.len() => {
+                Some(format!("only {} of {} planned caption frames were read", lines.len(), frames.len()))
+            }
+            None => Some("the caption reading worker panicked".into()),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            caption_findings.push(crate::captions_seen::unavailable(&reason));
+        }
     }
     // One finding per cue and kind: the earliest.
     let mut kept: Vec<Value> = vec![];

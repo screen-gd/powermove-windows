@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 use pm_engine_service::{MediaCatalog, jobs::*};
 use pm_protocol::{
     color::{OutputColor, Precision},
@@ -1221,6 +1222,7 @@ fn an_export_whose_extensions_stop_fails_with_the_reason() {
 }
 /// A job that never starts, or whose child ends without saying how the
 /// export went, lets go of what its session pinned.
+#[cfg(unix)]
 #[test]
 fn a_job_that_fails_to_start_or_loses_its_child_lets_go_of_its_pin() {
     use std::sync::atomic::Ordering;
@@ -1240,6 +1242,7 @@ fn a_job_that_fails_to_start_or_loses_its_child_lets_go_of_its_pin() {
 /// an error, once (nothing starts it again behind the person's back), and
 /// each try lets go of what it pinned (its extensions' realm and its isolate
 /// room), so tries never pile up.
+#[cfg(unix)]
 #[test]
 fn a_job_whose_child_keeps_dying_ends_each_try_with_an_error() {
     use std::sync::atomic::Ordering;
@@ -1277,7 +1280,34 @@ fn a_job_whose_child_keeps_dying_ends_each_try_with_an_error() {
         assert_eq!(runs, attempt, "one child per try, never restarted");
     }
 }
+
+/// Applies the permission shape a test needs; see the kernel test helper.
+#[cfg(unix)]
+fn chmod(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// See the Unix variant; a read deny is the unreadable-file shape.
+#[cfg(windows)]
+fn chmod(path: &Path, mode: u32) {
+    fn acl(path: &Path, args: &[&str]) {
+        let status = std::process::Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls {} failed", path.display());
+    }
+    if mode & 0o444 == 0 {
+        acl(path, &["/deny", "*S-1-1-0:(R)"]);
+    } else {
+        acl(path, &["/remove:d", "*S-1-1-0"]);
+    }
+}
+
 /// A stand-in child: reads its request, then runs `script`.
+#[cfg(unix)]
 fn fake_child(dir: &Path, script: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("child.sh");
@@ -1288,6 +1318,7 @@ fn fake_child(dir: &Path, script: &str) -> std::path::PathBuf {
 /// A child line the parent can't use (unknown, malformed, or about another
 /// job) fails the export now, with the reason, and the child is stopped:
 /// nothing waits for a timeout.
+#[cfg(unix)]
 #[test]
 fn a_child_message_the_parent_cannot_use_fails_the_export_at_once() {
     let mut another = serde_json::to_value(pm_protocol::priority::JobStatus {
@@ -1582,19 +1613,18 @@ fn an_existing_file_is_replaced_only_when_told_and_the_old_one_is_kept() {
 /// what happened and what to do, and publishes nothing.
 #[test]
 fn an_unreadable_file_of_an_image_sequence_says_why_it_could_not_be_read() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let frames = dir.path().join("frames");
     std::fs::create_dir(&frames).unwrap();
     let (project, media) = with_sequence(&frames);
     let locked = frames.join("shot.0004.png");
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    chmod(&locked, 0o000);
     let destination = dir.path().join("locked.mov");
     let mut request = request_for(&project, destination.clone(), 1);
     request.originals = media.originals.clone();
     as_prores(&mut request);
     let status = finish(request);
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    chmod(&locked, 0o644);
     assert_eq!(status.state, JobState::Failed, "{status:?}");
     let message = status.error.unwrap().message;
     for part in ["couldn't be exported", "shot.0004.png", "permission"] {

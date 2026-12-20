@@ -411,7 +411,33 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<(), Error> {
         }
         Err(Error::Io(format!("atomic no-replace move: {error}")))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    // MoveFileExW without MOVEFILE_REPLACE_EXISTING never replaces the
+    // destination: it fails with ERROR_ALREADY_EXISTS or ERROR_FILE_EXISTS,
+    // which std maps to `AlreadyExists` like EEXIST on Unix.
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+        let wide = |p: &Path| -> Vec<u16> {
+            p.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let (source, target) = (wide(from), wide(to));
+        // SAFETY: both pointers are NUL-terminated UTF-16 strings alive for the call.
+        let moved =
+            unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if moved != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            return Err(Error::Exists(to.to_path_buf()));
+        }
+        Err(Error::Io(format!("atomic no-replace move: {error}")))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = from;
         Err(Error::Io(format!(
@@ -490,9 +516,33 @@ fn forget(entry: Option<&Path>) {
     }
 }
 
+#[cfg(unix)]
 fn alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
     pid > 0 && unsafe { libc::kill(pid, 0) } == 0
+}
+
+/// Whether process `pid` is still running (it has no exit code yet).
+#[cfg(windows)]
+fn alive(pid: i32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: a process handle opened and closed here, and a valid out pointer.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+        if process.is_null() {
+            return false;
+        }
+        let mut code = 0;
+        let running = GetExitCodeProcess(process, &mut code) != 0 && code == STILL_ACTIVE as u32;
+        CloseHandle(process);
+        running
+    }
 }
 
 /// At launch, before any export runs: removes each temporary an earlier

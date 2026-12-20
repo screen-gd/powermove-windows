@@ -1,4 +1,6 @@
 //! Opt-in, disposable-profile measurement seam. No listener or polling in normal runs.
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use crate::session::Controller;
 use gpui::{App, Entity};
 use pm_protocol::{clock::TransportCommand, common::PlaybackRate};
@@ -22,6 +24,14 @@ fn temporary(path: &std::path::Path) -> bool {
         .any(|root| path.starts_with(&root) && path != root)
 }
 
+#[cfg(windows)]
+pub fn install(_entity: &Entity<Controller>, _cx: &mut App) {
+    if std::env::var("PM_PERF_GATE").as_deref() == Ok("1") {
+        pm_shell::pending("perf gate");
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     if std::env::var("PM_PERF_GATE").as_deref() != Ok("1") {
         return;

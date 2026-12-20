@@ -58,7 +58,7 @@ pub(crate) struct Models {
     project_catalog: Option<(u64, Catalog)>,
     transition_registry:
         Option<std::sync::Arc<BTreeMap<String, Vec<pm_kernel::state::Registration>>>>,
-    pub facts: Value,
+    pub facts: std::sync::Arc<Value>,
     pub fields: BTreeMap<String, String>,
     pub platform: Vec<(String, Value)>,
     /// The export the viewer last measured a 3D estimate for (size, length,
@@ -94,10 +94,6 @@ pub(crate) struct Models {
     /// The checks' worker reports here: the stamp last asked for, and the
     /// last finished check with its stamp.
     pub export_probe: std::sync::Arc<std::sync::Mutex<Probe>>,
-    /// The open composition as a value, for the sheet's 3D quality, by
-    /// document, revision and composition: converting a real project's
-    /// composition took 0.2 to 0.3 s, twice on every plan.
-    pub export_comp: Option<(String, std::sync::Arc<Value>)>,
     /// The Export sheet is open (PM-376): only then does its subscription
     /// plan the export and check the encoders, which opened audio decoders
     /// and held the panels' thread half a second on every edit and undo.
@@ -196,7 +192,7 @@ impl Models {
             project: ProjectBridge::default(),
             project_catalog: None,
             transition_registry: None,
-            facts: json!({"time":0.,"playing":false,"stage":[640.,360.],"light":false}),
+            facts: std::sync::Arc::new(json!({"time":0.,"playing":false,"stage":[640.,360.],"light":false})),
             fields: BTreeMap::new(),
             platform: vec![],
             export_estimate_key: None,
@@ -219,7 +215,6 @@ impl Models {
             originals: Default::default(),
             export_probe_stamp: String::new(),
             export_probe: Default::default(),
-            export_comp: None,
             export_open: false,
         })
     }
@@ -301,7 +296,6 @@ impl Backend {
         self.native.properties.failures = self.native.facts["layerFailures"].clone();
         self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
         self.native.properties.vector_ghosts = self.native.facts["vectorGhosts"].clone();
-        self.native.properties.svg_changed = self.native.facts["svgChanged"].clone();
         self.native
             .properties
             .focus_part(&self.native.facts["focusPart"]);
@@ -319,6 +313,7 @@ impl Backend {
             self.native.properties.originals = self.native.originals.clone();
         }
         let started = std::time::Instant::now();
+        self.ensure_model()?;
         let model = self.model.as_mut().ok_or("No open project")?;
         model.begin_readout();
         let snapshot = self.native.properties.snapshot(model, time, playing);
@@ -362,6 +357,15 @@ impl Backend {
                     client.model.editing_property = editing;
                     client.model.rebuild_rows();
                 }
+                // The canvas shows the mode the person sees: the outline
+                // beside it never lists tracks over a layers canvas (or the
+                // reverse) while this model catches up with its publication.
+                if let Some(canvas) = outline.as_deref()
+                    && canvas.mode != client.model.mode
+                {
+                    client.model.mode = canvas.mode;
+                    client.model.rebuild_rows();
+                }
                 &client.model
             };
         // Retain modest outlines across scrolls. Only the native host mounts rows;
@@ -376,6 +380,16 @@ impl Backend {
         let mut frame = pm_panel_timeline::v4::project_window(timeline, first, visible)
             .map_err(|e| e.to_string())?;
         frame["composition"] = json!(timeline.index.comp_id);
+        // Send the immutable layer descriptors once per document revision,
+        // rather than serializing the full timeline on every row-window change.
+        let known = &request["knownLayers"];
+        if known["document"] != frame["document"] || known["composition"] != frame["composition"]
+            || known["revision"] != frame["revision"] {
+            frame["layers"] = json!(timeline.index.layers.iter().map(|layer| json!({
+                "id": layer.id, "kind": layer.kind, "name": layer.name.to_string_lossy(),
+                "labelColor": layer.label_color,
+            })).collect::<Vec<_>>());
+        }
         let fps = timeline.index.fps;
         let numbers = layer_numbers(&p);
         let mut display = vec![];
@@ -431,8 +445,12 @@ impl Backend {
                     );
                     let state = self
                         .model
-                        .as_mut()
-                        .ok_or("No open project")?
+                        .get_or_insert_with(|| {
+                            pm_panel_inspector::Inspector::new(
+                                p.clone(),
+                                pm_panel_inspector::EffectClipboard::default(),
+                            )
+                        })
                         .binding_state(&binding, time)
                         .map_err(|e| format!("{e:?}"))?;
                     let value = wire(&state.value);
@@ -844,23 +862,10 @@ impl Backend {
         let mut snapshot = window
             .snapshot(panel, range, crate::agent_host::now_ms())
             .map_err(|e| format!("{e:?}"))?;
-        // The images, videos and sounds each reply names, for its cards.
-        let home = reply_home();
-        for item in snapshot["rows"]["items"]
-            .as_array_mut()
-            .into_iter()
-            .flatten()
-        {
-            let value = &mut item["value"];
-            let media: Vec<Value> = reply_media(value, &home)
-                .iter()
-                .map(
-                    |m| json!({"kind":m.kind_name(),"path":m.path,"name":m.name,"remote":m.remote}),
-                )
-                .collect();
-            if !media.is_empty() {
-                value["media"] = json!(media);
-            }
+        // A preview completing during this read must get a newer publication.
+        let sequence = link.sequence();
+        if let Some(rows) = snapshot["rows"]["items"].as_array_mut() {
+            crate::agent_media::decorate(link, active, rows, &reply_home());
         }
         // A step's media or layer, by its name in this project (v1 settles
         // "Sampling interview.mov…"): the row says what it worked on.
@@ -892,6 +897,13 @@ impl Backend {
                     item["value"]["subjectName"] = json!(found);
                 }
             }
+        }
+        // The page's own starting suggestions (`agentStarters` on the
+        // active workspace), set by an agent that shaped the interface.
+        if let Some(starters) = self.native.facts["agentStarters"].as_array()
+            && !starters.is_empty()
+        {
+            snapshot["starters"] = json!(starters);
         }
         // The cuts still waiting for review, for the Review Cuts card.
         if let Some(published) = self.published() {
@@ -974,7 +986,7 @@ impl Backend {
             "docked"
         };
         Ok(
-            json!({"generation":self.identity.generation,"sequence":self.native.agent_link.sequence(),"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":false,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
+            json!({"generation":self.identity.generation,"sequence":sequence,"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":false,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
         )
     }
     pub(crate) fn settings_snapshot(&mut self) -> Result<Value, String> {
@@ -1057,7 +1069,14 @@ impl Backend {
                     // A D11 Stop turns it off for this run, not in the saved choice.
                     "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":includes,
                     "isFork":is_fork,"replaces":replaces,
-                    "attention":attention,"author":author.filter(|name| name != "agent"),
+                    "attention":attention,
+                    "attentionError":(attention == Some("error")).then(|| host
+                        .and_then(|h| h.get("health"))
+                        .and_then(|h| h.get("error"))
+                        .and_then(pm_model::Value::as_str)
+                        // `Host("…")`: the host's own wrapper, not the reason.
+                        .map(|e| e.strip_prefix("Host(\"").and_then(|e| e.strip_suffix("\")")).unwrap_or(e)))
+                        .flatten(),"author":author.filter(|name| name != "agent"),
                     "shortcuts":[],"files":[],"variables":[],"canArchive":can_archive})
             })
             .collect::<Vec<_>>();
@@ -1285,7 +1304,8 @@ impl Backend {
         let id = Self::node_str(layer.get("id")).unwrap_or_default();
         let name = Self::node_str(layer.get("name")).unwrap_or_default();
         let kind = Self::node_str(layer.get("type")).unwrap_or_default();
-        let start = Self::node_num(layer.get("start"))
+        let start = Self::node_num(layer.get("from"))
+            .or_else(|| Self::node_num(layer.get("start")))
             .or_else(|| Self::node_num(layer.get("s")))
             .unwrap_or(0.0);
         let duration = Self::node_num(layer.get("dur"))
@@ -1341,6 +1361,9 @@ impl Backend {
                             .or_else(|| Self::node_str(fx.get("type")))
                             .unwrap_or_default(),
                         "enabled": Self::node_bool(fx.get("on"), true),
+                        // Its settings as stored: each parameter's value
+                        // (`v`) and keyframes (`kf`).
+                        "params": fx.get("p").map(|p| crate::data::wire(&p.to_value())),
                     })
                 })
                 .collect(),
@@ -1380,6 +1403,14 @@ impl Backend {
             },
             "content": content,
             "effects": effects,
+            // Where its media plays from, its track (Tracks: 0 is the first
+            // video track) and the mods' own data (`ext.<mod id>`).
+            "sourceIn": d
+                .and_then(|d| d.get("trim"))
+                .and_then(|t| Self::node_num(Some(t)).or_else(|| Self::node_num(t.get("v")))),
+            "speed": Self::node_num(d.and_then(|d| d.get("speed"))),
+            "track": Self::node_num(layer.get("track")),
+            "ext": layer.get("ext").map(|n| crate::data::wire(&n.to_value())),
         })
     }
 
@@ -1504,6 +1535,7 @@ impl Backend {
                     "fps": Self::node_num(asset.get("fps")),
                     "duration": Self::node_num(asset.get("dur")).or_else(|| Self::node_num(asset.get("duration"))),
                     "folderId": Self::node_str(asset.get("folder")),
+                    "ext": asset.get("ext").map(|n| crate::data::wire(&n.to_value())),
                 })
             })
             .collect()
@@ -2072,23 +2104,48 @@ impl Backend {
             .and_then(|w| crate::settings::work_span(&wire(&w.to_value())));
         self.native.export["project"] = json!({"id":p.project,"name":name,"width":width,"height":height,"hasAudio":plan.has_audio,"captionLayers":plan.captions,"hasWorkArea":comp.get("work").is_some(),"workArea":work_area.map(|(a, b)| [a, b]),"duration":n("dur", 0.),"hdr":pm_kernel::model::project_output(root).hdr(),"summary":plan.summary,"note":plan.note});
         // A composition with 3D layers offers a per-export 3D quality; the sheet
-        // names the composition's own preset as the default choice.
-        let comp_key = format!(
-            "{}:{}:{:?}",
-            p.snapshot.doc_id,
-            p.revision(),
-            p.snapshot.open_comp()
-        );
-        if self
-            .native
-            .export_comp
+        // names the composition's own preset as the default choice. Inspect the
+        // revisioned tree directly instead of materializing and caching a full
+        // serde_json::Value copy of a multi-thousand-layer composition (~250 MB).
+        let has_3d = comp
+            .get("layers")
+            .and_then(|n| match n.kind() {
+                pm_model::NodeKind::Array(layers) => Some(layers),
+                _ => None,
+            })
+            .is_some_and(|layers| {
+                layers.iter().any(|l| {
+                    l.get("d")
+                        .and_then(|d| d.get("definition"))
+                        .and_then(|v| match v.kind() {
+                            pm_model::NodeKind::String(s) => s.as_str(),
+                            _ => None,
+                        })
+                        .is_some_and(|def| {
+                            matches!(
+                                def,
+                                "powermove.3d.object"
+                                    | "powermove.3d.light"
+                                    | "powermove.3d.camera"
+                            )
+                        })
+                })
+            });
+        let comp_stub = has_3d.then(|| {
+            let mut stub = serde_json::Map::new();
+            stub.insert(
+                "layers".into(),
+                json!([{ "d": { "definition": "powermove.3d.object" } }]),
+            );
+            if let Some(q) = comp.get("studioQuality") {
+                stub.insert("studioQuality".into(), wire(&q.to_value()));
+            }
+            Value::Object(stub)
+        });
+        if let Some((_, label)) = comp_stub
             .as_ref()
-            .is_none_or(|(key, _)| *key != comp_key)
+            .and_then(|c| pm_panel_studio3d::properties::export_quality(c, None))
         {
-            self.native.export_comp = Some((comp_key, std::sync::Arc::new(wire(&comp.to_value()))));
-        }
-        let comp_value = self.native.export_comp.as_ref().unwrap().1.clone();
-        if let Some((_, label)) = pm_panel_studio3d::properties::export_quality(&comp_value, None) {
             self.native.export["project"]["studio"] = json!({ "saved": label });
             // Which filter cleans the frames: a build without Open Image
             // Denoise uses the engine's own, and the sheet says so.
@@ -2102,7 +2159,9 @@ impl Backend {
         let choice = options.opaque.get("studioQuality").and_then(Value::as_str);
         if let (Some(settings), Some((policy, label))) = (
             plan.settings.as_ref(),
-            pm_panel_studio3d::properties::export_quality(&comp_value, choice),
+            comp_stub
+                .as_ref()
+                .and_then(|c| pm_panel_studio3d::properties::export_quality(c, choice)),
         ) {
             let (w, h, frames) = (
                 settings.size.width,
@@ -2197,7 +2256,6 @@ impl Backend {
             }
         }
         self.native.export["presets"] = self.export_presets();
-        #[cfg(target_os = "macos")]
         {
             // Each format's check sets its own format, so the chosen one is
             // not part of what they depend on: switching kind checks nothing.
@@ -2252,11 +2310,6 @@ impl Backend {
                         json!({"available":false,"reason":"Checking…"});
                 }
             }
-        }
-        #[cfg(not(target_os = "macos"))]
-        for format in ["prores", "mp4", "webm", "png", "still"] {
-            self.native.export["capabilities"][format] =
-                json!({"available":false,"reason":"Native encoder probes require macOS."});
         }
         self.native.export["capabilities"]["json"] =
             crate::delivery::portable_capability(&p.snapshot, &self.native.originals);
@@ -2381,7 +2434,7 @@ impl Backend {
                 if layer.effectively_locked {
                     continue;
                 }
-                for channel in &layer.channels {
+                for channel in layer.channels() {
                     let sel: Vec<bool> = channel
                         .keys
                         .iter()
@@ -2578,6 +2631,7 @@ impl Backend {
         let value = match command {
             "panel.inspector" => {
                 self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
+                self.ensure_model()?;
                 let request = self.native.properties.intent(
                     self.model.as_mut().ok_or("No open project")?,
                     self.caller,
@@ -2611,6 +2665,7 @@ impl Backend {
                         .parameter_write(handle, &args["value"], time)
                         .map(NativeCommand::Kernel);
                 }
+                self.ensure_model()?;
                 let request = self.native.properties.write(
                     self.model.as_mut().ok_or("No open project")?,
                     self.caller,
@@ -2793,14 +2848,12 @@ impl Backend {
                             .values()
                             .flat_map(prose_rows)
                             .chain(session.trace.rows.values())
-                            .flat_map(|row| reply_media(row, &home))
-                            .find(|m| m.path == path)
+                            .find_map(|row| crate::agent_media::action(
+                                row, &home, path, action["reveal"] == true, &link.files,
+                            ))
                             .ok_or("This file can't be opened from here.")?;
                         drop(state);
-                        self.native.platform.push((
-                            "agent.media".into(),
-                            json!({"path":media.path,"remote":media.remote,"reveal":action["reveal"] == true}),
-                        ));
+                        self.native.platform.push(("agent.media".into(), media));
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
                     if action["type"] == "openResultPanel" {
@@ -3439,19 +3492,21 @@ pub(crate) fn layer_numbers(p: &Published) -> bool {
 
 /// The home folder `~/` paths in replies resolve against.
 fn reply_home() -> std::path::PathBuf {
-    std::env::var_os("HOME").map(Into::into).unwrap_or_default()
-}
-/// The media an agent's prose names: an assistant message, or a text step of
-/// a run's trace (one row each in the panel); none for anything else.
-fn reply_media(
-    row: &Value,
-    home: &std::path::Path,
-) -> Vec<pm_services::surfaces::agent_reply::ReplyMedia> {
-    let prose = (row["role"] == "assistant" && row["error"] != true) || row["kind"] == "text";
-    if !prose {
-        return Vec::new();
+    #[cfg(windows)]
+    {
+        return std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .or_else(|| {
+                let mut combined = std::env::var_os("HOMEDRIVE")?;
+                combined.push(std::env::var_os("HOMEPATH")?);
+                Some(combined)
+            })
+            .filter(|home| !home.is_empty())
+            .map(Into::into)
+            .unwrap_or_default();
     }
-    pm_services::surfaces::agent_reply::reply_media(row["text"].as_str().unwrap_or_default(), home)
+    #[cfg(not(windows))]
+    std::env::var_os("HOME").map(Into::into).unwrap_or_default()
 }
 /// Every row of a stored message that can carry agent prose.
 fn prose_rows(message: &Value) -> Vec<&Value> {

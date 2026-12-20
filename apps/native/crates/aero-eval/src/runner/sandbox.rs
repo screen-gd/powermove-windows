@@ -1,6 +1,12 @@
 //! The OS boundary for runs that must fail closed (replays and the `none`
-//! harness): every component runs under a Seatbelt profile (macOS
-//! `sandbox-exec`, the mechanism `pm-runtime-v8`'s Store sandbox uses through
+//! harness). On Windows a fresh AppContainer without network capabilities
+//! can reach only its own package's loopback listeners. The runner creates
+//! the replay listener under that identity. Normal users' private files are
+//! outside the container; the run gets modify access, binaries read/execute.
+//! Windows system resources shared with all application packages remain
+//! accessible, as does the package's own private storage.
+//! On macOS every component runs under a Seatbelt profile (`sandbox-exec`,
+//! the mechanism `pm-runtime-v8`'s Store sandbox uses through
 //! `sandbox_init`) whose only outbound network is TCP to the replay's port
 //! (none at all without a replay). Seatbelt's one host filter, `localhost`,
 //! matches loopback and this Mac's own addresses alike, so that port is held
@@ -14,9 +20,17 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(windows)]
+#[path = "appcontainer.rs"]
+mod appcontainer;
+#[cfg(windows)]
+pub use appcontainer::{inside, launch};
+
+#[cfg(not(windows))]
 pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 /// Keychain and credential services a confined run may not look up.
+#[cfg(not(windows))]
 const DENIED_SERVICES: [&str; 6] = [
     "com.apple.SecurityServer",
     "com.apple.securityd",
@@ -28,6 +42,8 @@ const DENIED_SERVICES: [&str; 6] = [
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Confinement {
+    #[cfg(windows)]
+    container: std::sync::Arc<appcontainer::Container>,
     /// The run folder: writable and readable.
     pub root: PathBuf,
     /// Files or folders that stay readable under a protected root (the host
@@ -38,6 +54,7 @@ pub struct Confinement {
     pub protected: Vec<PathBuf>,
     /// The one TCP port the run may connect to (the replay's, held on every
     /// interface); None allows no outbound connection at all.
+    #[cfg(not(windows))]
     pub tcp_port: Option<u16>,
 }
 
@@ -45,6 +62,14 @@ pub struct Confinement {
 /// refusing anything a profile string cannot carry.
 fn real(p: &Path) -> Result<PathBuf, String> {
     let r = std::fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    #[cfg(not(windows))]
+    validate_seatbelt_path(&r)?;
+    Ok(r)
+}
+
+/// Reject characters that cannot be embedded in the Seatbelt profile.
+#[cfg(not(windows))]
+fn validate_seatbelt_path(r: &Path) -> Result<(), String> {
     let s = r
         .to_str()
         .ok_or_else(|| format!("{} is not UTF-8", r.display()))?;
@@ -53,9 +78,10 @@ fn real(p: &Path) -> Result<PathBuf, String> {
             "{s}: a confined path cannot contain quotes or backslashes"
         ));
     }
-    Ok(r)
+    Ok(())
 }
 
+#[cfg(not(windows))]
 fn quoted(p: &Path) -> String {
     format!("\"{}\"", p.display())
 }
@@ -68,36 +94,53 @@ impl Confinement {
         binaries: &[&Path],
         extra_protected: &[PathBuf],
     ) -> Result<Self, String> {
+        #[cfg(not(windows))]
         if !cfg!(target_os = "macos") {
             return Err(
                 "replay runs fail closed under an OS sandbox, and only macOS (Seatbelt) has one here: refusing"
                     .into(),
             );
         }
+        #[cfg(not(windows))]
         if !Path::new(SANDBOX_EXEC).exists() {
             return Err(format!(
                 "{SANDBOX_EXEC} is missing: refusing to run unconfined"
             ));
         }
+        #[cfg(not(windows))]
         let mut protected = vec![PathBuf::from("/Users")];
+        #[cfg(windows)]
+        let mut protected: Vec<PathBuf> = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .into_iter()
+            .collect();
         if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
             protected.push(PathBuf::from(h));
         }
         protected.extend(extra_protected.iter().cloned());
+        let root = real(root)?;
+        let read = binaries
+            .iter()
+            .map(|b| real(b))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
-            root: real(root)?,
-            read: binaries.iter().map(|b| real(b)).collect::<Result<_, _>>()?,
+            #[cfg(windows)]
+            container: appcontainer::Container::new(&root, &read)?.into(),
+            root,
+            read,
             protected: protected
                 .iter()
                 .filter(|p| p.exists())
                 .map(|p| real(p))
                 .collect::<Result<_, _>>()?,
+            #[cfg(not(windows))]
             tcp_port: None,
         })
     }
 
     /// Allow outbound TCP to this one port (the caller holds it on every
     /// interface).
+    #[cfg(not(windows))]
     pub fn allow_tcp(mut self, port: u16) -> Self {
         self.tcp_port = Some(port);
         self
@@ -105,6 +148,7 @@ impl Confinement {
 
     /// Prove the profile applies here: a trivial program must run under it.
     /// A boundary that cannot be set up refuses the run.
+    #[cfg(not(windows))]
     pub fn verify(&self) -> Result<(), String> {
         let out = self
             .command(Path::new("/usr/bin/true"))
@@ -123,6 +167,7 @@ impl Confinement {
 
     /// The Seatbelt profile. Later rules win, so each deny is followed by the
     /// narrow allows it keeps.
+    #[cfg(not(windows))]
     pub fn profile(&self) -> String {
         let root = quoted(&self.root);
         let reads: Vec<String> = self
@@ -196,6 +241,7 @@ impl Confinement {
 
     /// `sandbox-exec -p <profile> <program>`: add the program's arguments to
     /// the returned command. Children inherit the profile.
+    #[cfg(not(windows))]
     pub fn command(&self, program: &Path) -> Command {
         let mut c = Command::new(SANDBOX_EXEC);
         c.arg("-p").arg(self.profile()).arg(program);

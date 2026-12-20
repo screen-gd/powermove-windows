@@ -22,9 +22,9 @@ struct Temp(PathBuf);
 impl Temp {
     fn new(name: &str) -> Temp {
         let dir = std::env::temp_dir().join(format!(
-            "pm-kernel-fault-{name}-{}-{:?}",
+            "pm-kernel-fault-{name}-{}-{}",
             std::process::id(),
-            Instant::now()
+            crate::new_id("t")
         ));
         std::fs::create_dir_all(&dir).unwrap();
         Temp(dir)

@@ -43,6 +43,12 @@ pub trait Session: Send {
         approve: &mut dyn FnMut(&str) -> bool,
     ) -> Result<ToolResult, String>;
     fn failures(&mut self) -> Vec<Failure>;
+    /// Whether this turn changed the visible interface (layout, chrome,
+    /// controls, theme, published extensions): the gate then holds the
+    /// reply to [`crate::ui_gate`].
+    fn ui_changed(&self) -> bool {
+        false
+    }
     fn finish(&mut self) -> Result<(), String>;
     /// The flag Stop sets: the session starts no new mutation once it is set.
     fn halt(&mut self, _flag: Arc<AtomicBool>) {}
@@ -83,6 +89,8 @@ pub enum Failing {
     PlanCheck,
     Drafts,
     Extension,
+    UiUnverified,
+    UiShortfall,
     Unchecked,
 }
 
@@ -95,6 +103,14 @@ impl Failing {
             Failing::PlanCheck => ("plan check", "plan checks"),
             Failing::Drafts => ("unpublished draft", "unpublished drafts"),
             Failing::Extension => ("extension that didn't load", "extensions that didn't load"),
+            Failing::UiUnverified => (
+                "interface change not checked in the window",
+                "interface changes not checked in the window",
+            ),
+            Failing::UiShortfall => (
+                "requested interface part still missing",
+                "requested interface parts still missing",
+            ),
             Failing::Unchecked => ("check that couldn't run", "checks that couldn't run"),
         };
         if count == 1 { one } else { many }
@@ -584,7 +600,8 @@ type WorkerAnswer = (
 
 enum Work {
     Tool(ToolLease),
-    Check,
+    /// The completion check, with the reply the turn is about to end on.
+    Check(String),
     Begin,
 }
 
@@ -807,6 +824,14 @@ fn checkpoint_session(runtime: &mut Runtime, writer: &JournalWriter, deadline: I
     }
 }
 
+/// Windows: the core has no readiness descriptor there; the caller's loop
+/// polls again after the same 4 ms.
+#[cfg(windows)]
+fn wait_ready(_: &Runtime) {
+    std::thread::sleep(std::time::Duration::from_millis(4));
+}
+
+#[cfg(unix)]
 fn wait_ready(runtime: &Runtime) {
     use std::os::fd::AsRawFd;
     let Some(fd) = runtime.ready_fd() else {
@@ -989,15 +1014,22 @@ fn drive(
                     budget.reset();
                     continue;
                 }
-                Work::Check => {
-                    if checks_tx
-                        .send(if skip_gate {
-                            Vec::new()
-                        } else {
-                            session.failures()
-                        })
-                        .is_err()
-                    {
+                Work::Check(reply) => {
+                    let failures = if skip_gate {
+                        Vec::new()
+                    } else {
+                        let mut failures = session.failures();
+                        if session.ui_changed()
+                            && crate::ui_gate::shortfall(&reply).is_some()
+                        {
+                            failures.push(Failure {
+                                kind: Failing::UiShortfall,
+                                detail: crate::ui_gate::SHORTFALL.into(),
+                            });
+                        }
+                        failures
+                    };
+                    if checks_tx.send(failures).is_err() {
                         break;
                     }
                     continue;
@@ -1008,7 +1040,7 @@ fn drive(
             let (view, input) = if coding::is_coding_tool(name) {
                 (false, tool.input_json().to_owned())
             } else {
-                images::wants_view(tool.input_json())
+                images::view_choice(name, tool.input_json())
             };
             let input = input.as_str();
             let routed = if coding::is_coding_tool(name) {
@@ -1360,7 +1392,7 @@ fn drive(
                     } else {
                         stop_hook = Some(question);
                         tool_tx
-                            .send(Work::Check)
+                            .send(Work::Check(text.clone()))
                             .map_err(|_| "Aero's completion check worker stopped.")?;
                     }
                 }
@@ -3054,6 +3086,14 @@ mod limits_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
+        // cmd.exe treats a semicolon as echo text, so use its command separator.
+        #[cfg(windows)]
+        let sleep_command = |marker: &str| {
+            format!("echo {marker} & powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 30")
+        };
+        #[cfg(unix)]
+        let sleep_command = |marker: &str| format!("echo {marker}; sleep 30");
+
         // 1. Stop kills `sleep 30` promptly.
         let step = Arc::new(AtomicUsize::new(0));
         let handle = start(
@@ -3065,7 +3105,7 @@ mod limits_tests {
                     if step.fetch_add(1, Ordering::SeqCst) == 0 {
                         Reply::Tool {
                             name: "shell".into(),
-                            args: json!({"command":"echo STARTED_STOP; sleep 30"}),
+                            args: json!({"command":sleep_command("STARTED_STOP")}),
                         }
                     } else {
                         Reply::Text("done".into())
@@ -3110,7 +3150,7 @@ mod limits_tests {
                     if step2.fetch_add(1, Ordering::SeqCst) == 0 {
                         Reply::Tool {
                             name: "shell".into(),
-                            args: json!({"command":"echo STARTED_PAUSE; sleep 30"}),
+                            args: json!({"command":sleep_command("STARTED_PAUSE")}),
                         }
                     } else {
                         if String::from_utf8_lossy(body).contains("paused") {

@@ -24,6 +24,9 @@ serde_json = "1"
 sha1 = "0.10"
 zeroize = "1"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_SystemServices"] }
+
 [dev-dependencies]
 crc32c = "0.6"
 tempfile = "3"

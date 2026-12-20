@@ -408,7 +408,7 @@ pub struct StoreWindow {
     just_published: Option<String>,
     owner_forks: Option<Load<Vec<Listing>>>,
     fork_changes: Option<(String, Load<Vec<SourceChange>>)>,
-    owner: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+    owner: Option<crate::platform::Native>,
     /// The extension or repository an install, update or uninstall is running for.
     pub busy: Option<String>,
     pub message: Option<String>,
@@ -555,11 +555,12 @@ impl StoreWindow {
     /// The native search field; only a real AppKit window can host one.
     pub fn attach_search(&mut self, window: &Window, cx: &mut Context<Self>) {
         let field = cx.new(|cx| {
+            let shortcut = crate::shortcuts::platform_label("⌘K");
             NativeControl::header_search_with_shortcut(
                 "Search extensions",
                 "store-search",
                 &self.query,
-                "⌘K",
+                &shortcut,
                 &self.tokens,
                 window,
                 cx,
@@ -2631,7 +2632,11 @@ impl StoreWindow {
                                 c.muted,
                             ))
                             .child(div().flex_1().truncate().child("Search extensions"))
-                            .child(div().text_color(rgb(c.faint)).child("⌘K")),
+                            .child(
+                                div()
+                                    .text_color(rgb(c.faint))
+                                    .child(crate::shortcuts::platform_label("⌘K")),
+                            ),
                     )
                 },
             ))

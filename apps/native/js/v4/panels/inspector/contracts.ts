@@ -213,8 +213,6 @@ export interface Section {
   /** The imported-model part a viewer double-click picked. */
   focused?: boolean;
   parts?: PartsSectionData;
-  /** The source link for an editable SVG group. */
-  vectorSource?: { fileName: string; changed: boolean };
   vectorActions?: VectorAction[];
   vectorAnimators?: VectorAnimator[];
   vectorMenu?: AnimatorAddItem[];
@@ -275,6 +273,7 @@ export type Intent =
   | { type: "collapse"; section: string; collapsed: boolean }
   | { type: "section-action"; section: string; action: SectionAction }
   | { type: "drop-effect"; effect: Json; target: string }
+  | { type: "stagger-curve"; row: string; handle: string; curve: number[] }
   | { type: "add-animator"; preset: string }
   | { type: "remove-animator"; animator: string }
   | { type: "add-animator-property"; animator: string; item: string }

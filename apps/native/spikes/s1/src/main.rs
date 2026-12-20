@@ -1,6 +1,9 @@
 //! Synthetic architecture probes, not a production extension runtime.
+#[cfg(target_os = "macos")]
 use serde_json::{Value, json};
+#[cfg(target_os = "macos")]
 use sha2::{Digest, Sha256};
+#[cfg(target_os = "macos")]
 use std::{
     ffi::{CString, c_void},
     io::{Read, Write},
@@ -17,24 +20,32 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn v8__V8__IsSandboxEnabled() -> bool;
 }
+#[cfg(target_os = "macos")]
 const MIB: usize = 1024 * 1024;
+#[cfg(target_os = "macos")]
 const FLAGS: &str = "--random-seed=42 --allow-natives-syntax";
+#[cfg(target_os = "macos")]
 fn emit(v: Value) {
     println!("{v}");
 }
+#[cfg(target_os = "macos")]
 fn elapsed(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
+#[cfg(target_os = "macos")]
 fn quantile(v: &mut [f64], p: f64) -> f64 {
     v.sort_by(f64::total_cmp);
     v[((v.len() as f64 * p).ceil() as usize).saturating_sub(1)]
 }
+#[cfg(target_os = "macos")]
 fn stats(v: &[f64]) -> Value {
     json!({"n":v.len(),"p50_ms":quantile(&mut v.to_vec(),0.5),"p95_ms":quantile(&mut v.to_vec(),0.95),"max_ms":quantile(&mut v.to_vec(),1.0)})
 }
+#[cfg(target_os = "macos")]
 fn footprint(pid: u32) -> u64 {
     let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
     let rc =
@@ -42,14 +53,17 @@ fn footprint(pid: u32) -> u64 {
     assert_eq!(rc, 0, "proc_pid_rusage");
     info.ri_phys_footprint
 }
+#[cfg(target_os = "macos")]
 fn heap(i: &mut v8::Isolate) -> Value {
     let h = i.get_heap_statistics();
     json!({"used":h.used_heap_size(),"physical":h.total_physical_size(),"limit":h.heap_size_limit(),"external":h.external_memory()})
 }
+#[cfg(target_os = "macos")]
 fn eval<'s>(s: &mut v8::PinScope<'s, '_>, code: &str) -> Option<v8::Local<'s, v8::Value>> {
     let text = v8::String::new(s, code).unwrap();
     v8::Script::compile(s, text, None)?.run(s)
 }
+#[cfg(target_os = "macos")]
 fn eval_text(i: &mut v8::Isolate, c: &v8::Global<v8::Context>, code: &str) -> Option<String> {
     v8::scope!(let hs,i);
     let ctx = v8::Local::new(hs, c);
@@ -72,15 +86,18 @@ fn eval_text(i: &mut v8::Isolate, c: &v8::Global<v8::Context>, code: &str) -> Op
     }
     out
 }
+#[cfg(target_os = "macos")]
 fn now_callback(_s: &mut v8::PinScope, _a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     rv.set_double(START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0);
 }
 #[derive(Clone)]
+#[cfg(target_os = "macos")]
 struct HostIo {
     address: std::net::SocketAddr,
     path: std::path::PathBuf,
 }
+#[cfg(target_os = "macos")]
 fn io_callback(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let kind = a.get(0).to_rust_string_lossy(s);
     let host = s.get_slot::<HostIo>().cloned();
@@ -106,6 +123,7 @@ fn io_callback(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v
     })();
     rv.set_bool(result.unwrap_or(false));
 }
+#[cfg(target_os = "macos")]
 fn effects() {
     let root = std::env::temp_dir().join(format!(
         "pm-s1-effects-{}-{}",
@@ -166,12 +184,15 @@ fn effects() {
     drop(c);
     drop(i);
 }
+#[cfg(target_os = "macos")]
 struct ExternalTaskLimit(usize);
 #[derive(Default)]
+#[cfg(target_os = "macos")]
 struct ExternalQuota {
     used: usize,
     limit: usize,
 }
+#[cfg(target_os = "macos")]
 impl ExternalQuota {
     fn allocate(
         &mut self,
@@ -189,6 +210,7 @@ impl ExternalQuota {
         Ok(v8::ArrayBuffer::new_backing_store(i, bytes))
     }
 }
+#[cfg(target_os = "macos")]
 fn external_quota(blob: &[u8]) {
     let mut i = isolate(blob, 32 * MIB);
     let mut quota = ExternalQuota {
@@ -214,8 +236,11 @@ fn external_quota(blob: &[u8]) {
         json!({"probe":"external-quota","limit":2*MIB,"reserved":quota.used,"v8_external_bytes":measured,"over_limit_rejected_before_allocation":true,"js_task_boundary_limit_terminated":true,"scope":"host buffers; JS external usage sampled after tasks"}),
     );
 }
+#[cfg(target_os = "macos")]
 static CAGE_USED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_os = "macos")]
 struct CageReservation(usize);
+#[cfg(target_os = "macos")]
 impl CageReservation {
     fn new(bytes: usize) -> Result<Self, &'static str> {
         CAGE_USED
@@ -226,11 +251,13 @@ impl CageReservation {
         Ok(Self(bytes))
     }
 }
+#[cfg(target_os = "macos")]
 impl Drop for CageReservation {
     fn drop(&mut self) {
         CAGE_USED.fetch_sub(self.0, Ordering::SeqCst);
     }
 }
+#[cfg(target_os = "macos")]
 fn context(i: &mut v8::Isolate) -> v8::Global<v8::Context> {
     v8::scope!(let s,i);
     let c = v8::Context::new(s, Default::default());
@@ -245,9 +272,11 @@ fn context(i: &mut v8::Isolate) -> v8::Global<v8::Context> {
     }
     v8::Global::new(s, c)
 }
+#[cfg(target_os = "macos")]
 fn snapshot(kind: &str) -> Vec<u8> {
     snapshot_bootstrap(kind, None)
 }
+#[cfg(target_os = "macos")]
 fn snapshot_bootstrap(kind: &str, bootstrap: Option<&str>) -> Vec<u8> {
     let mut i = v8::Isolate::snapshot_creator(
         None,
@@ -269,6 +298,7 @@ fn snapshot_bootstrap(kind: &str, bootstrap: Option<&str>) -> Vec<u8> {
         .unwrap()
         .to_vec()
 }
+#[cfg(target_os = "macos")]
 fn isolate(blob: &[u8], cap: usize) -> v8::OwnedIsolate {
     let mut i = v8::Isolate::new(
         v8::CreateParams::default()
@@ -279,6 +309,7 @@ fn isolate(blob: &[u8], cap: usize) -> v8::OwnedIsolate {
     i.set_slot(ExternalTaskLimit(16 * MIB));
     i
 }
+#[cfg(target_os = "macos")]
 fn snapshot_cache_buffers() -> Vec<u8> {
     let mut chosen = Vec::new();
     for kind in [
@@ -461,6 +492,7 @@ fn snapshot_cache_buffers() -> Vec<u8> {
     }
     chosen
 }
+#[cfg(target_os = "macos")]
 fn watchdog(blob: Vec<u8>) {
     let (tx, rx) = mpsc::channel();
     let (stop_tx, stop_rx) = mpsc::channel();
@@ -505,16 +537,19 @@ fn watchdog(blob: Vec<u8>) {
         json!({"probe":"watchdog","stop_dispose_recreate_ms":elapsed(t),"owner_thread_disposal":true,"storage_rehydrated":true,"microtasks_drained":true,"trusted_policy":"explicit-test-Stop"}),
     );
 }
+#[cfg(target_os = "macos")]
 struct QuotaState {
     handle: v8::IsolateHandle,
     calls: AtomicUsize,
 }
+#[cfg(target_os = "macos")]
 unsafe extern "C" fn near_limit(data: *mut c_void, current: usize, _initial: usize) -> usize {
     let q = unsafe { &*(data as *const QuotaState) };
     q.calls.fetch_add(1, Ordering::SeqCst);
     q.handle.terminate_execution();
     current + 8 * MIB
 }
+#[cfg(target_os = "macos")]
 fn quota() {
     let mut i = v8::Isolate::new(v8::CreateParams::default().heap_limits(0, 16 * MIB));
     let state = Box::new(QuotaState {
@@ -541,6 +576,7 @@ fn quota() {
         json!({"probe":"heap-quota","callback_calls":calls,"configured_bytes":16*MIB,"emergency_bytes":8*MIB,"terminated":true}),
     );
 }
+#[cfg(target_os = "macos")]
 fn parking(blob: &[u8]) {
     let mut i = isolate(blob, 64 * MIB);
     let c = context(&mut i);
@@ -575,12 +611,14 @@ fn parking(blob: &[u8]) {
         json!({"probe":"parking","handoffs":8,"spawn_lock_execute_join":stats(&times),"decision":"release idle worker thread using SharedIsolate/Locker"}),
     );
 }
+#[cfg(target_os = "macos")]
 struct Generation {
     id: usize,
     context: v8::Global<v8::Context>,
     isolate: v8::SharedIsolate,
     _cage: CageReservation,
 }
+#[cfg(target_os = "macos")]
 impl Generation {
     fn new(blob: &[u8], id: usize, hot: u32) -> Self {
         let cage = CageReservation::new(64 * MIB).unwrap();
@@ -602,6 +640,7 @@ impl Generation {
 }
 // Field order drops the Global first; SharedIsolate then drains deferred resets
 // under its final lock before disposing. No V8 references cross a lock boundary.
+#[cfg(target_os = "macos")]
 fn reload(blob: &[u8]) {
     let base = footprint(std::process::id());
     let mut generations = Vec::new();
@@ -661,6 +700,7 @@ fn reload(blob: &[u8]) {
         json!({"probe":"cluster-reload","timings":stats(&times),"staged_service_identity":true,"failed_activation_recovered":true,"decision":"staged module replacement within a sync cluster"}),
     );
 }
+#[cfg(target_os = "macos")]
 fn compiler_snapshot(path: &str) {
     let code = std::fs::read_to_string(path).unwrap();
     let t = Instant::now();
@@ -686,6 +726,7 @@ fn compiler_snapshot(path: &str) {
         json!({"probe":"svelte-compiler-snapshot","version":"5.56.10","bytes":blob.len(),"build_ms":build_ms,"restore":stats(&restore),"compile_after_restore":stats(&compile),"heap":last,"bundle_sha256":format!("{:x}",Sha256::digest(code.as_bytes()))}),
     );
 }
+#[cfg(target_os = "macos")]
 fn run_js_file(blob: &[u8], path: &str) {
     let mut i = isolate(blob, 192 * MIB);
     let c = context(&mut i);
@@ -700,10 +741,12 @@ fn run_js_file(blob: &[u8], path: &str) {
 }
 
 #[link(name = "sandbox")]
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn sandbox_init(profile: *const i8, flags: u64, error: *mut *mut i8) -> i32;
     fn sandbox_free_error(error: *mut i8);
 }
+#[cfg(target_os = "macos")]
 fn seatbelt() {
     let profile = CString::new(include_str!("../store.sb")).unwrap();
     let mut error = std::ptr::null_mut();
@@ -722,6 +765,7 @@ fn seatbelt() {
         panic!("seatbelt refused: {reason}");
     }
 }
+#[cfg(target_os = "macos")]
 fn helper(mode: &str, fd: i32) {
     // All runtime startup code is trusted; no extension runs before confinement.
     let blob = snapshot("store");
@@ -774,6 +818,7 @@ fn helper(mode: &str, fd: i32) {
     drop(c);
     drop(i);
 }
+#[cfg(target_os = "macos")]
 fn child_test(mode: &str) -> Value {
     let (mut parent, child) = UnixStream::pair().unwrap();
     parent
@@ -843,6 +888,7 @@ fn child_test(mode: &str) -> Value {
     }
     json!({"probe":mode,"ready":ready,"exit_signal":output.status.signal(),"parent_survived":true,"v8_fatal_oom":mode=="--fatal-oom"})
 }
+#[cfg(target_os = "macos")]
 fn main() {
     // No more than 3 GiB of the shared 4-GiB compression cage is admitted.
     // Include compiler + active and retained generations in this same ledger.
@@ -923,4 +969,11 @@ fn main() {
     if mode == "--all" {
         emit(json!({"probe":"platform-disposed","footprint":footprint(std::process::id())}));
     }
+}
+
+/// A macOS spike (AppKit, Metal, WebKit or Seatbelt): elsewhere it only
+/// says so.
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("{} runs on macOS only", env!("CARGO_BIN_NAME"));
 }

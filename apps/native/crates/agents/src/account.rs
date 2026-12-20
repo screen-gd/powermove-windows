@@ -141,9 +141,13 @@ struct Slot {
 pub type Opener = dyn Fn(&str) -> Result<(), String> + Send + Sync;
 /// The browser hop, a parameter because it is the one step a test must not take.
 pub fn open_in_browser(url: &str) -> Result<(), String> {
-    // A development or lane build never opens the person's browser (a
-    // provider's sign-in page included): it says what it would have opened.
-    if cfg!(debug_assertions) || std::env::var_os("PM_NATIVE_NO_ORIGINAL").is_some() {
+    // A development or lane build never opens the person's browser unless
+    // explicitly opted in for interactive local testing (`PM_NATIVE_ALLOW_BROWSER=1`).
+    let allow_browser =
+        std::env::var_os("PM_NATIVE_ALLOW_BROWSER").as_deref() == Some(std::ffi::OsStr::new("1"));
+    if !allow_browser
+        && (cfg!(debug_assertions) || std::env::var_os("PM_NATIVE_NO_ORIGINAL").is_some())
+    {
         eprintln!("Powermove (development build) would open: {url}");
         return Ok(());
     }
@@ -1262,6 +1266,33 @@ mod tests {
         assert!(!claude_key_fallback(&Err("Claude Code did not return an account status.".into())));
     }
     use super::*;
+
+    /// Writes a Python stand-in as something this platform can execute: the
+    /// script itself with its execute bit on Unix, a cmd shim on Windows.
+    fn python_executable(dir: &std::path::Path, name: &str, script: &str) -> PathBuf {
+        let python = dir.join(format!("{name}.py"));
+        std::fs::write(&python, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o700)).unwrap();
+            python
+        }
+        #[cfg(windows)]
+        {
+            let runtime = dir.join(format!("{name}.cmd"));
+            std::fs::write(
+                &runtime,
+                format!(
+                    "@echo off\r\n\"{}\" \"%~dp0{name}.py\" %*\r\n",
+                    crate::platform::test_python().display()
+                ),
+            )
+            .unwrap();
+            runtime
+        }
+    }
+
     #[test]
     fn a_plan_reads_as_words() {
         assert_eq!(plan_name("plus"), "Plus");
@@ -1385,34 +1416,35 @@ mod tests {
     struct FakeClaude(PathBuf);
     impl FakeClaude {
         fn new() -> Self {
-            use std::os::unix::fs::PermissionsExt;
-
             let root = std::env::temp_dir().join(format!("pm-claude-{}", crate::runtime::unique()));
             std::fs::create_dir(&root).unwrap();
-            let binary = root.join("claude");
-            std::fs::write(
-                &binary,
-                r#"#!/bin/sh
-if [ "$*" = "auth status" ]; then
-    if [ -n "$STATUS" ]; then printf '%s\n' "$STATUS"; exit; fi
-    printf '%s\n' '{"loggedIn":true,"subscriptionType":"pro"}'
-    exit
-fi
-IFS= read -r request
-case "$request" in *'"request_id":"models"'*'"subtype":"initialize"'*) ;; *) exit 2 ;; esac
-case "$DISCOVERY" in
-    slow) exec /bin/sleep 10 ;;
-    exit) exit 1 ;;
-    *) printf '%s\n' "$DISCOVERY" ;;
-esac
+            python_executable(
+                &root,
+                "claude",
+                r#"#!/usr/bin/python3
+import os, sys, time
+if sys.argv[1:] == ['auth', 'status']:
+    print(os.environ.get('STATUS') or '{"loggedIn":true,"subscriptionType":"pro"}')
+    sys.exit()
+request = sys.stdin.readline()
+if '"request_id":"models"' not in request or '"subtype":"initialize"' not in request:
+    sys.exit(2)
+mode = os.environ.get('DISCOVERY', '')
+if mode == 'slow':
+    time.sleep(10)
+elif mode == 'exit':
+    sys.exit(1)
+else:
+    print(mode)
 "#,
-            )
-            .unwrap();
-            std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             Self(root)
         }
         fn binary(&self) -> PathBuf {
-            self.0.join("claude")
+            #[cfg(unix)]
+            return self.0.join("claude.py");
+            #[cfg(windows)]
+            return self.0.join("claude.cmd");
         }
         fn vars(&self, answer: &str) -> BTreeMap<String, String> {
             [("DISCOVERY".into(), answer.into())].into()
@@ -1595,9 +1627,7 @@ for line in sys.stdin:
 "#;
     #[test]
     fn chatgpt_discovery_keeps_the_installed_codex_catalog_across_failure() {
-        use std::os::unix::fs::PermissionsExt;
         let fake = FakeClaude::new();
-        let codex = fake.0.join("codex");
         let script = r#"#!/usr/bin/python3
 import json, os, sys
 for line in sys.stdin:
@@ -1626,8 +1656,7 @@ for line in sys.stdin:
             ]}
     print(json.dumps(answer), flush=True)
 "#;
-        std::fs::write(&codex, script).unwrap();
-        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let codex = python_executable(&fake.0, "codex", script);
         let mut accounts = Accounts::new(
             Environment {
                 profile: fake.0.join("profile"),
@@ -1663,12 +1692,9 @@ for line in sys.stdin:
     }
     #[test]
     fn a_sign_in_during_a_refresh_runs_after_it_and_a_missing_model_list_still_connects() {
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("pm-account-slow-{}", std::process::id()));
         std::fs::create_dir_all(root.join("home")).unwrap();
-        let codex = root.join("codex");
-        std::fs::write(&codex, SLOW_CODEX).unwrap();
-        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let codex = python_executable(&root, "codex", SLOW_CODEX);
         let environment = Environment {
             profile: root.join("profile"),
             vars: BTreeMap::from([
@@ -1708,7 +1734,6 @@ for line in sys.stdin:
     }
     #[test]
     fn codex_keeps_its_own_file_login_and_never_reads_the_persons() {
-        use std::os::unix::fs::PermissionsExt as _;
         let root = std::env::temp_dir().join(format!("pm-account-{}", std::process::id()));
         let shared = root.join("home/.codex");
         std::fs::create_dir_all(&shared).unwrap();
@@ -1724,10 +1749,14 @@ for line in sys.stdin:
         let vars = environment.codex_vars().unwrap();
         let home = PathBuf::from(&vars["CODEX_HOME"]);
         assert_eq!(home, root.join("profile/codex-runtime"));
-        assert_eq!(
-            std::fs::metadata(&home).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&home).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
         // The person's own login is never copied in: they sign in inside Powermove.
         assert!(!home.join("auth.json").exists());
         let config = std::fs::read_to_string(home.join("config.toml")).unwrap();

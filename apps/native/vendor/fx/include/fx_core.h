@@ -465,7 +465,8 @@ fx_status fx_runtime_create(const fx_config *cfg, const fx_host *host, void *hos
 fx_status fx_runtime_destroy(fx_runtime rt);
 
 /* ANY. The read end of the runtime's readiness socket (non-blocking,
- * close-on-exec), or -1 if the handle is closed. The core owns it: the host
+ * close-on-exec), or -1 if the handle is closed or on Windows. Windows hosts
+ * poll for pending work. The core owns the descriptor: the host
  * never closes it, and unregisters it before fx_runtime_destroy. It becomes
  * readable when events wait, a fetch is published, the core retires a fetch,
  * space frees after FX_BACKPRESSURE, or the runtime stops. Wake bytes carry

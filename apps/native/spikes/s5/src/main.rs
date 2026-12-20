@@ -1,29 +1,41 @@
 //! Standalone AppKit host for S5. The timer never calls or waits on JavaScript.
+#[cfg(target_os = "macos")]
 mod kernel;
+#[cfg(target_os = "macos")]
 mod lifecycle;
+#[cfg(target_os = "macos")]
 mod pixels;
+#[cfg(target_os = "macos")]
 mod s5b;
+#[cfg(target_os = "macos")]
 mod server;
+#[cfg(target_os = "macos")]
 use block2::{DynBlock, RcBlock};
+#[cfg(target_os = "macos")]
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, ProtocolObject},
 };
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEventMask, NSImage, NSView,
     NSWindow, NSWindowStyleMask,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{
     NSData, NSDate, NSDefaultRunLoopMode, NSDictionary, NSError, NSHTTPURLResponse, NSObject,
     NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL, NSURLRequest,
     NSURLResponse,
 };
+#[cfg(target_os = "macos")]
 use objc2_web_kit::{
     WKFrameInfo, WKNavigation, WKNavigationDelegate, WKUIDelegate, WKURLSchemeHandler,
     WKURLSchemeTask, WKWebView, WKWebViewConfiguration,
 };
+#[cfg(target_os = "macos")]
 use serde_json::json;
+#[cfg(target_os = "macos")]
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -34,6 +46,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "macos")]
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -114,13 +127,16 @@ define_class!(
         }
     }
 );
+#[cfg(target_os = "macos")]
 fn scheme_reply(task: &ProtocolObject<dyn WKURLSchemeTask>, bytes: &[u8]) {
     scheme_reply_mime(task, bytes, "application/json");
 }
+#[cfg(target_os = "macos")]
 fn scheme_reply_mime(task: &ProtocolObject<dyn WKURLSchemeTask>, bytes: &[u8], mime: &str) {
     let data = NSData::with_bytes(bytes);
     scheme_reply_data(task, &[data], mime);
 }
+#[cfg(target_os = "macos")]
 fn scheme_reply_arc(
     task: &ProtocolObject<dyn WKURLSchemeTask>,
     bytes: Arc<Vec<u8>>,
@@ -153,6 +169,7 @@ fn scheme_reply_arc(
         .collect();
     scheme_reply_data(task, &data, mime);
 }
+#[cfg(target_os = "macos")]
 fn scheme_reply_data(
     task: &ProtocolObject<dyn WKURLSchemeTask>,
     data: &[Retained<NSData>],
@@ -206,6 +223,7 @@ fn scheme_reply_data(
         task.didFinish();
     }
 }
+#[cfg(target_os = "macos")]
 fn main() {
     if std::env::args().any(|arg| arg == "--kernel") {
         for row in kernel::traces() {
@@ -215,6 +233,7 @@ fn main() {
     }
     objc2::rc::autoreleasepool(|_| run());
 }
+#[cfg(target_os = "macos")]
 fn run() {
     let mtm = MainThreadMarker::new().expect("main thread");
     let state = server::start();
@@ -425,4 +444,11 @@ fn run() {
     if !success {
         std::process::exit(2);
     }
+}
+
+/// A macOS spike (AppKit, Metal, WebKit or Seatbelt): elsewhere it only
+/// says so.
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("{} runs on macOS only", env!("CARGO_BIN_NAME"));
 }

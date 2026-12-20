@@ -281,8 +281,16 @@ impl Archive {
         mime: &str,
         observed: Option<MediaEntry>,
     ) -> Result<Original, ProjectIoError> {
-        crate::journal::full_sync(&File::open(&temporary).map_err(|e| io_err(&temporary, e))?)
-            .map_err(|e| io_err(&temporary, e))?;
+        // read+write: `sync_all` needs GENERIC_WRITE on Windows
+        // (FlushFileBuffers on a read handle is denied).
+        crate::journal::full_sync(
+            &OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&temporary)
+                .map_err(|e| io_err(&temporary, e))?,
+        )
+        .map_err(|e| io_err(&temporary, e))?;
         let destination = self.root.join(&hash);
         match std::fs::hard_link(&temporary, &destination) {
             Ok(()) => {}
@@ -369,8 +377,10 @@ fn same_source(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
 fn same_source(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     a.len() == b.len() && a.modified().ok() == b.modified().ok()
 }
+/// `fsx::open_dir`, not `File::open`: a folder opens on Windows only with
+/// FILE_FLAG_BACKUP_SEMANTICS (`File::open` fails, "Access is denied").
 fn sync_directory(path: &Path) -> Result<(), ProjectIoError> {
-    File::open(path)
+    crate::fsx::open_dir(path)
         .and_then(|file| crate::journal::full_sync(&file))
         .map_err(|e| io_err(path, e))
 }

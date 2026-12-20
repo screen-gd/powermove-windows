@@ -37,7 +37,7 @@ pub fn member_stamp(path: &Path) -> MemberStamp {
     std::fs::metadata(path)
         .ok()
         .filter(|m| m.is_file())
-        .map(|m| FileVersion::read(&m))
+        .and_then(|_| FileVersion::of(path))
 }
 
 /// The member generation of `sequence`: a digest of every numbered file's
@@ -231,15 +231,21 @@ fn run(inner: std::sync::Weak<Inner>) {
             state.listeners.extend(added);
         }
         if !state.asked {
-            let (next, _) = watch.wake.wait_timeout(state, RECONCILE).unwrap();
-            drop(next);
+            if files.is_empty() {
+                // Nothing to watch: park completely instead of polling every 2 s.
+                let next = watch.wake.wait(state).unwrap();
+                drop(next);
+            } else {
+                let (next, _) = watch.wake.wait_timeout(state, RECONCILE).unwrap();
+                drop(next);
+            }
         }
     }
 }
 
 /// Tracks `manifest` for a test and waits until the global watch has
 /// published the generation its files have now.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn settle(owner: &str, manifest: &Path) {
     let sequence = Manifest::read(manifest).unwrap().unwrap();
     global().track(owner, [manifest.to_path_buf()]);
@@ -255,7 +261,7 @@ pub(crate) fn settle(owner: &str, manifest: &Path) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

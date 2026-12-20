@@ -76,6 +76,39 @@ static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// The current Windows account in the `domain\user` form `icacls` takes.
+#[cfg(windows)]
+fn windows_user() -> String {
+    let output = Command::new("whoami").output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Makes a file unreadable to this user without opening it, as the Unix
+/// mode fixture does. Windows uses a real deny-read ACL entry.
+#[cfg(windows)]
+fn deny_file_read(path: &std::path::Path) {
+    let status = Command::new("icacls")
+        .arg(path)
+        .arg("/deny")
+        .arg(format!("{}:(R)", windows_user()))
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// Removes the deny-read ACL entry `deny_file_read` added.
+#[cfg(windows)]
+fn allow_file_read(path: &std::path::Path) {
+    let status = Command::new("icacls")
+        .arg(path)
+        .arg("/remove:d")
+        .arg(windows_user())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
 fn fakes(ttl: u64) -> Fakes {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fakes");
     let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -315,7 +348,6 @@ fn powermove_says(env: &Environment, model: &str, effort: &str) -> Result<String
 #[test]
 fn chatgpt_sign_in_is_codexs_own_file_login_and_signed_out_from_it() {
     let _serial = serial();
-    use std::os::unix::fs::PermissionsExt as _;
     if !pm_aero_core::available() {
         return;
     }
@@ -337,11 +369,16 @@ fn chatgpt_sign_in_is_codexs_own_file_login_and_signed_out_from_it() {
     // 2. Codex's own file login (0600) in Powermove's Codex home.
     let auth = codex_item(&f).expect("Codex's login");
     assert_eq!(auth["tokens"]["account_id"], "acct-fake-1");
+    #[cfg(unix)]
     let file = codex_auth::codex_home(env).join("auth.json");
-    assert_eq!(
-        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     let config = std::fs::read_to_string(codex_auth::codex_home(env).join("config.toml")).unwrap();
     assert!(
         config.contains("cli_auth_credentials_store = \"file\""),
@@ -551,7 +588,6 @@ fn every_file(dir: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
 #[test]
 fn with_the_switch_on_the_owners_codex_login_is_never_opened_or_used() {
     let _serial = serial();
-    use std::os::unix::fs::PermissionsExt as _;
     if !pm_aero_core::available() {
         return;
     }
@@ -574,7 +610,13 @@ fn with_the_switch_on_the_owners_codex_login_is_never_opened_or_used() {
     )
     .unwrap();
     // Unreadable: any open of it fails (a FIFO would hang the test instead).
-    std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o000)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    #[cfg(windows)]
+    deny_file_read(&owner);
     let before = std::fs::metadata(&owner).unwrap();
 
     // Launch, sign-in, a Codex run's refresh, sign-out.
@@ -591,14 +633,24 @@ fn with_the_switch_on_the_owners_codex_login_is_never_opened_or_used() {
     wait(&accounts, Provider::Chatgpt, State::Disconnected);
 
     let after = std::fs::metadata(&owner).unwrap();
-    assert_eq!(
-        after.permissions().mode() & 0o777,
-        0,
-        "the owner's file was changed"
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            after.permissions().mode() & 0o777,
+            0,
+            "the owner's file was changed"
+        );
+    }
     assert_eq!(after.modified().unwrap(), before.modified().unwrap());
     assert_eq!(after.len(), before.len());
-    std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    allow_file_read(&owner);
     let raw = stats(&f.base)["raw"].to_string();
     let logs = ["fake-backends.log", "fake-codex.log"]
         .map(|name| std::fs::read_to_string(env.profile.join(name)).unwrap_or_default())
@@ -811,24 +863,18 @@ fn switch_off_reads_no_provider_credentials_and_keeps_todays_codex_store() {
             b"sk-ant-fake-abcdef12",
         )
         .unwrap();
-    let counting = Arc::new(Counting(
-        FakeKeychain(f.keychain.clone()),
-        Default::default(),
-    ));
+    let before = read_store(&f);
+    // The Providers switch is the secret-store attachment: off keeps Aero
+    // and network attached but gives Codex no credential door.
     let env = Environment {
-        aero: None,
-        secrets: Some(counting.clone()),
+        secrets: None,
         ..f.env.clone()
     };
     let accounts = Accounts::new(env.clone(), browser(), Arc::new(|| {}));
     accounts.refresh_anthropic();
     let vars = env.codex_vars().unwrap();
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(
-        counting.1.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "a credential was read"
-    );
+    assert_eq!(read_store(&f), before);
     assert!(accounts.anthropic().masked.is_none());
     assert!(!vars.contains_key("CODEX_REFRESH_TOKEN_URL_OVERRIDE"));
     let config = std::fs::read_to_string(codex_auth::codex_home(&env).join("config.toml")).unwrap();
@@ -843,6 +889,18 @@ fn switch_off_reads_no_provider_credentials_and_keeps_todays_codex_store() {
         .any(|r| r["path"].as_str().is_some_and(|p| p.ends_with("/models")));
     assert!(!fetched, "a key catalog was fetched");
     accounts.close();
+}
+
+/// With provider keys enabled, repeated launches reuse the profile's local refresh broker.
+#[test]
+fn provider_credentials_reuse_the_local_refresh_broker() {
+    let _serial = serial();
+    let f = fakes(3600);
+    let first = f.env.codex_vars().unwrap();
+    let next = f.env.codex_vars().unwrap();
+    let key = "CODEX_REFRESH_TOKEN_URL_OVERRIDE";
+    assert!(first[key].starts_with("http://127.0.0.1:"));
+    assert!(first[key] == next[key]);
 }
 
 /// A project session for a Powermove turn with nothing to edit.

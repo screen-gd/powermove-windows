@@ -182,7 +182,8 @@ impl DisplayLink {
             };
         }
         let link = unsafe { view.displayLinkWithTarget_selector(&target, sel!(tick:)) };
-        link.setPreferredFrameRateRange(CAFrameRateRange::new(hz as f32, hz as f32, hz as f32));
+        let hz = (hz as f32).clamp(15., 120.);
+        link.setPreferredFrameRateRange(CAFrameRateRange::new(hz, hz, hz));
         unsafe {
             link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
         }
@@ -340,7 +341,7 @@ pub(crate) fn mastering_space(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod layer_action_tests {
     use super::*;
 

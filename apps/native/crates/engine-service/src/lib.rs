@@ -10,6 +10,7 @@ mod font_warm;
 pub mod frame_codec;
 mod frame_inputs;
 pub mod jobs;
+#[cfg(target_os = "macos")]
 pub mod layers;
 pub mod media;
 pub mod memory;
@@ -61,13 +62,71 @@ use pm_protocol::{
 };
 pub use policy::{Crop, Moment, Output, Quality, Stamp};
 pub use frame_inputs::draws_studio;
-pub use render::{FrameSpec, Scene, metal_device};
+pub use render::{FrameSpec, Scene};
+#[cfg(target_os = "macos")]
+pub use render::metal_device;
+/// The native device `Shared` tracks, from `gpu`.
+#[cfg(target_os = "macos")]
+fn service_device(gpu: &pm_gpu::Gpu) -> Device {
+    metal_device(gpu)
+}
+/// See the macOS variant.
+#[cfg(windows)]
+fn service_device(gpu: &pm_gpu::Gpu) -> Device {
+    gpu.device.clone()
+}
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
     thread::JoinHandle,
     time::Duration,
 };
+
+/// Autorelease the Objective-C temporaries a block makes (Metal command
+/// buffers, drawables). Everywhere else the call is a no-op: Rust frees
+/// deterministically.
+#[cfg(target_os = "macos")]
+pub fn autoreleasepool<T>(f: impl FnOnce(()) -> T) -> T {
+    objc2::rc::autoreleasepool(|_| f(()))
+}
+/// See the macOS variant.
+#[cfg(not(target_os = "macos"))]
+pub fn autoreleasepool<T>(f: impl FnOnce(()) -> T) -> T {
+    f(())
+}
+
+/// The viewer's presentation surface. On macOS the caller-owned Metal layer
+/// the engine draws its frame into; on Windows phase 1 a marker: presented
+/// frames reach the app as CPU images (`FrameReport::presented`) the viewer
+/// element paints. Each `Layer` carries a distinct presenter identity.
+#[cfg(target_os = "macos")]
+pub type Layer = metal::MetalLayer;
+/// See the macOS alias; `id` distinguishes one presentation target from
+/// another (a viewer and its popout).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layer(pub usize);
+#[cfg(windows)]
+impl Layer {
+    /// A new, distinct presentation target.
+    pub fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+#[cfg(windows)]
+impl Default for Layer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The GPU device handle `Shared` tracks across device losses.
+#[cfg(target_os = "macos")]
+pub type Device = metal::Device;
+/// See the macOS alias.
+#[cfg(windows)]
+pub type Device = wgpu::Device;
 
 /// Geometry is normalized to the content viewport. Colours are linear P3 RGBA.
 #[repr(C)]
@@ -177,15 +236,16 @@ impl OverlayGeometry {
         p
     }
 }
+/// Runs for each picture presented while not playing, with its stamp. On
+/// macOS it runs inside the Core Animation transaction that puts the picture
+/// on screen; on Windows it runs on the UI thread only after the matching
+/// frame and overlay are installed in one GPUI update. Layers changed here
+/// reach the glass in the same display frame as the picture, never before it
+/// (the viewer's transform box over a dragged layer).
+pub type PresentSync = Arc<dyn Fn(Stamp) + Send + Sync>;
 /// GPUI supplies geometry/bindings once; this native Rust evaluator runs on
 /// the render worker against the very document and time used for the picture.
 /// It must never call GPUI, JS, or wait for the main thread.
-/// Runs on the viewer's render thread for each picture presented while not
-/// playing, with its stamp, inside the Core Animation transaction that puts
-/// the picture on screen: layers changed here reach the glass in the same
-/// display frame as the picture, never before it (the viewer's transform box
-/// over a dragged layer).
-pub type PresentSync = Arc<dyn Fn(Stamp) + Send + Sync>;
 pub type LockedOverlayProvider =
     Arc<dyn Fn(&pm_model::Document, &str, Ticks) -> Result<OverlayGeometry> + Send + Sync>;
 #[derive(Clone, Default, PartialEq)]
@@ -333,7 +393,7 @@ pub struct ViewerConfig {
     pub output: Output,
     /// Retained caller layer; configure_layer must have run on the main thread.
     /// None renders offscreen. The service never creates an NSWindow.
-    pub layer: Option<metal::MetalLayer>,
+    pub layer: Option<Layer>,
     pub rate: pm_time::Rate,
     pub end: Option<i64>,
     pub audio: bool,
@@ -360,6 +420,67 @@ pub struct FrameReport {
     /// preview (also one at the composition's own size and Full quality):
     /// whoever takes a viewer's picture for the delivered one asks this.
     pub settled: bool,
+    /// The presented frame's CPU image (the Windows presentation path; macOS
+    /// presents to its layer directly and leaves this `None`). Ready once
+    /// `completion_host_seconds` is set.
+    pub presented: Option<Arc<PresentedFrame>>,
+    /// The presented frame as shared GPU handles for GPUI to sample
+    /// (Windows only, when the adapters match and `PM_VIEWER_CPU` is unset;
+    /// `presented` stays `None` while this is `Some` — the CPU readback is
+    /// skipped). Ready once `submit` ran.
+    #[cfg(windows)]
+    pub presented_gpu: Option<Arc<SharedPresented>>,
+}
+/// One presented frame as a CPU image: premultiplied sRGB8 RGBA, tightly
+/// packed, top-down. Wrap `rgba` in a `gpui::RenderImage` to paint it.
+#[derive(Debug)]
+pub struct PresentedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+/// One presented frame as shared GPU handles (Windows): an NT handle for
+/// the premultiplied sRGB8 RGBA texture (top-down), the NT fence handle and
+/// the fence value its write completes at, and the producing adapter's
+/// packed DXGI LUID (`Gpu::registry_id`). The handles are owned by the
+/// engine: open them (`OpenSharedResource1`, `OpenSharedFence`), sample
+/// after `fence` reaches `value`, never close them.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct SharedPresented {
+    pub texture: usize,
+    pub fence: usize,
+    pub value: u64,
+    /// Unique per shared ring instance: the engine closes and recreates its
+    /// handles on resize, and Windows reuses handle numbers, so consumers
+    /// key their opened views by `(generation, handle)`, not the handle.
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub adapter_luid: u64,
+}
+/// The LUID (packed high<<32|low, as `Gpu::registry_id`) of the D3D11
+/// adapter GPUI renders with, once `prefer_gpu_present` reports it.
+/// `u64::MAX` before that: shared presentation stays off.
+#[cfg(windows)]
+static GPU_PRESENT_LUID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+/// Called by the app after checking GPUI's renderer adapter: the engine may
+/// hand that window shared textures for the viewer feed. Calling it again
+/// with a different LUID re-evaluates the gate at the next frame.
+#[cfg(windows)]
+pub fn prefer_gpu_present(adapter_luid: u64) {
+    GPU_PRESENT_LUID.store(adapter_luid, std::sync::atomic::Ordering::Release);
+}
+/// GPU presentation stays on while GPUI's reported adapter is the engine's
+/// own and `PM_VIEWER_CPU=1` doesn't force the CPU readback.
+#[cfg(windows)]
+pub(crate) fn gpu_present_wanted(engine_luid: Option<u64>) -> bool {
+    if std::env::var_os("PM_VIEWER_CPU").is_some_and(|v| v == "1") {
+        return false;
+    }
+    engine_luid
+        .is_some_and(|id| id == GPU_PRESENT_LUID.load(std::sync::atomic::Ordering::Acquire))
 }
 /// A viewer's last settled picture, copied out of the engine's surface as
 /// it was presented (the engine's output pool keeps none of it), in
@@ -371,17 +492,23 @@ pub struct Picture {
     pub time: Ticks,
     width: usize,
     height: usize,
-    row: usize,
-    bytes: Arc<[u8]>,
+    rgba: Arc<[u8]>,
 }
 impl std::fmt::Debug for Picture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Picture({}×{} at {:?})", self.width, self.height, self.time)
     }
 }
+/// Maximum width stored in a retained settled [`Picture`]. Every consumer
+/// (`poster`, `region_attach`) requests 8-bit sRGB at `<= 1280` pixels wide;
+/// storing compact 8-bit sRGB instead of the raw full-res `Rgba16Float`
+/// `IOSurface` drops retained memory from 16–66 MB to 2–3.7 MB.
+const PICTURE_MAX_STORED_WIDTH: usize = 1280;
+
 impl Picture {
-    /// A copy of `surface` (half-float RGBA; none otherwise). Its GPU work
-    /// must have completed.
+    /// A compact 8-bit sRGB copy of `surface` (half-float RGBA; none
+    /// otherwise). Its GPU work must have completed.
+    #[cfg(target_os = "macos")]
     fn copy(
         surface: &pm_gpu::bridge_out::surface::ExportedSurface,
         stamp: Stamp,
@@ -393,25 +520,92 @@ impl Picture {
         let (width, height) = (surface.size.width as usize, surface.size.height as usize);
         let row = surface.iosurface.bytes_per_row() as usize;
         let bytes = surface.iosurface.read();
-        (width > 0 && height > 0 && row >= width * 8 && bytes.len() >= row * height).then(|| Self {
-            stamp,
-            time,
+        if width == 0 || height == 0 || row < width * 8 || bytes.len() < row * height {
+            return None;
+        }
+        let (ow, oh, rgba) = srgb8(
             width,
             height,
-            row,
-            bytes: bytes.into(),
+            |x, y| {
+                let at = y * row + x * 8;
+                let c = |i: usize| {
+                    half::f16::from_le_bytes([bytes[at + i * 2], bytes[at + i * 2 + 1]]).to_f32()
+                };
+                [c(0), c(1), c(2)]
+            },
+            PICTURE_MAX_STORED_WIDTH,
+        );
+        Some(Self {
+            stamp,
+            time,
+            width: ow as usize,
+            height: oh as usize,
+            rgba: rgba.into(),
+        })
+    }
+    /// See the macOS variant: the same half-float bytes, read back through
+    /// wgpu. Blocks on the copy; callers run it off the main thread.
+    #[cfg(windows)]
+    fn copy(
+        surface: &pm_gpu::bridge_out::surface::ExportedSurface,
+        stamp: Stamp,
+        time: Ticks,
+    ) -> Option<Self> {
+        if surface.format != pm_protocol::interop::SurfaceFormat::Rgba16Float {
+            return None;
+        }
+        let (width, height) = (surface.size.width as usize, surface.size.height as usize);
+        let pixels = surface.read_f32().ok()?;
+        if width == 0 || height == 0 || pixels.len() < width * height * 4 {
+            return None;
+        }
+        let (ow, oh, rgba) = srgb8(
+            width,
+            height,
+            |x, y| {
+                let at = (y * width + x) * 4;
+                [pixels[at], pixels[at + 1], pixels[at + 2]]
+            },
+            PICTURE_MAX_STORED_WIDTH,
+        );
+        Some(Self {
+            stamp,
+            time,
+            width: ow as usize,
+            height: oh as usize,
+            rgba: rgba.into(),
         })
     }
     /// The picture as 8-bit sRGB RGBA, opaque over black, box-scaled down
     /// to at most `max_width` pixels wide, with its width and height.
     /// Blocking: call it off the main thread.
     pub fn srgb8(&self, max_width: u32) -> Option<(u32, u32, Vec<u8>)> {
-        let (w, h, row, bytes) = (self.width, self.height, self.row, &self.bytes);
-        Some(srgb8(w, h, |x, y| {
-            let at = y * row + x * 8;
-            let c = |i: usize| half::f16::from_le_bytes([bytes[at + i * 2], bytes[at + i * 2 + 1]]).to_f32();
-            [c(0), c(1), c(2)]
-        }, max_width as usize))
+        let max_w = (max_width as usize).max(1);
+        if self.width <= max_w {
+            return Some((self.width as u32, self.height as u32, self.rgba.to_vec()));
+        }
+        let step = self.width.div_ceil(max_w).max(1);
+        let (ow, oh) = ((self.width / step).max(1), (self.height / step).max(1));
+        let mut out = Vec::with_capacity(ow * oh * 4);
+        let area = (step * step) as u32;
+        for oy in 0..oh {
+            for ox in 0..ow {
+                let mut sum = [0u32; 3];
+                for y in oy * step..((oy + 1) * step).min(self.height) {
+                    for x in ox * step..((ox + 1) * step).min(self.width) {
+                        let at = (y * self.width + x) * 4;
+                        sum[0] += u32::from(self.rgba[at]);
+                        sum[1] += u32::from(self.rgba[at + 1]);
+                        sum[2] += u32::from(self.rgba[at + 2]);
+                    }
+                }
+                out.push(((sum[0] + area / 2) / area) as u8);
+                out.push(((sum[1] + area / 2) / area) as u8);
+                out.push(((sum[2] + area / 2) / area) as u8);
+                out.push(255);
+            }
+        }
+        Some((ow as u32, oh as u32, out))
     }
 }
 /// Extended linear Display P3 pixels (`at(x, y)`, premultiplied, so over
@@ -452,7 +646,7 @@ fn srgb8(w: usize, h: usize, at: impl Fn(usize, usize) -> [f32; 3], max_width: u
     }
     (ow as u32, oh as u32, out)
 }
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod picture_tests {
     /// A held picture reads as sRGB: white, black and mid grey keep their
     /// lightness, a P3-only red clips to sRGB red, and a wide picture is
@@ -470,6 +664,44 @@ mod picture_tests {
         assert_eq!(px[..3], [188, 188, 188], "a box of white and black is linear half");
     }
 }
+/// One consistent display refresh. A pause can still be draining after
+/// the user has stopped playback, so the two transport flags are distinct.
+#[derive(Default)]
+pub struct PlaybackTick {
+    pub status: ViewerStatus,
+    pub stamp: Option<Stamp>,
+    pub playing: bool,
+    pub running: bool,
+    #[cfg(windows)]
+    pending_sync: Option<PresentSync>,
+}
+
+#[cfg(windows)]
+impl PlaybackTick {
+    /// Install the finished picture and its matching overlay in one GPUI update.
+    pub fn present_synced(
+        &mut self,
+        install: impl FnOnce(&FrameReport) -> bool,
+    ) -> Option<&FrameReport> {
+        let frame = self
+            .status
+            .frame
+            .as_ref()
+            .filter(|f| {
+                f.gpu_ok
+                    && f.completion_host_seconds.is_some()
+                    && (f.presented_gpu.is_some() || f.presented.is_some())
+            })?;
+        if !install(frame) {
+            return None;
+        }
+        if let Some(sync) = self.pending_sync.take() {
+            sync(frame.stamp);
+        }
+        Some(frame)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ViewerStatus {
     pub refine_progress: Option<studio::RefineProgress>,
@@ -621,6 +853,8 @@ struct View {
     overlay_time: Option<Ticks>,
     locked_provider: Option<LockedOverlayProvider>,
     present_sync: Option<PresentSync>,
+    #[cfg(windows)]
+    pending_sync: Option<PresentSync>,
     commands: VecDeque<TransportCommand>,
     last_scrub: Option<Ticks>,
     /// When the oldest pending command was sent (host s), for the
@@ -696,6 +930,12 @@ struct View {
     /// Stamp sequence bumps that only moved the shown time (scrub seeks and
     /// their pauses, skimmer moves): PM_FIX_PRESENT_STALE.
     moves: u64,
+    /// When the last interactive scrub frame was presented, and how many
+    /// consecutive scrub frames were rejected as superseded since then.
+    /// Prevents continuous drags from starving visual feedback while still
+    /// rejecting the initial stale frame of a quick scrub burst.
+    last_scrub_present: Option<std::time::Instant>,
+    scrub_rejections: u32,
 }
 /// While dragging, a finished frame of the same content (generation,
 /// document, revision) is presented even though newer playhead moves have
@@ -773,6 +1013,17 @@ fn only_moved(
                         == v.moves.wrapping_sub(moves))))
 }
 impl View {
+    fn current_status(&self) -> ViewerStatus {
+        let mut status = self.status.clone();
+        if self.refine_progress_stamp != Some(self.stamp) {
+            status.refine_progress = None;
+        }
+        if self.export_estimate_stamp != Some(self.stamp) {
+            status.export_estimate = ExportEstimateState::Idle;
+        }
+        status
+    }
+
     /// A drag ends: the resting picture of where it ended is drawn next.
     fn set_editing(&mut self, on: bool) {
         if self.editing != on {
@@ -780,6 +1031,7 @@ impl View {
             self.edit_rested = false;
             if on {
                 self.recent_edit = false;
+                self.last_edit_at = Some(trace::now());
             }
             self.stamp.sequence += 1;
             self.dirty = true;
@@ -925,7 +1177,7 @@ type ScopeTap = (
 fn watch_owner(state: &State, id: u64) -> String {
     format!("view {:p} {id}", state as *const State)
 }
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 type CompletionHook = Arc<dyn Fn(metal::MTLCommandBufferStatus) + Send + Sync>;
 
 struct Shared {
@@ -933,7 +1185,7 @@ struct Shared {
     memory: Mutex<memory::CacheUsage>,
     /// Times a closed document's caches were released (`CacheUsage`).
     project_releases: std::sync::atomic::AtomicU64,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     project_device_renewals: std::sync::atomic::AtomicU64,
     wake: std::sync::mpsc::SyncSender<()>,
     /// Moves when a frame being drawn is superseded (a transport command, a
@@ -942,57 +1194,57 @@ struct Shared {
     superseded: Arc<std::sync::atomic::AtomicU64>,
     interactive: jobs::Activity,
     /// The worker engine's current Metal device; a GPU loss replaces it.
-    device: Mutex<metal::Device>,
+    device: Mutex<Device>,
     /// The viewer the Scopes panel analyzes, and where results go.
     scopes: Mutex<Option<(u64, ScopeTap)>>,
     disk: render_cache::DiskFrames,
     /// What the worker has to draw, as a settled picture's slices see it.
     traffic: Arc<settle::Traffic>,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     before_submit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     before_completed: Mutex<Option<CompletionHook>>,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     invalidate_next_submission: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     paused_flight_peak: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     first_picture: Mutex<Option<std::sync::mpsc::Sender<Picture>>>,
     /// Test record: each drawn frame's stamp, time and scale, in order.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     drawn: Mutex<Vec<(Stamp, Ticks, f64)>>,
     /// Every settled picture asked for: (viewer, stamp, time, scale).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     settling: Mutex<Vec<(u64, Stamp, Ticks, f64)>>,
     /// How each of them ended, in order.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     settle_ends: Mutex<Vec<&'static str>>,
     /// Test hook: runs on the settling thread before the next settled
     /// picture prepares anything (an original that takes long to decode).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     settle_hold: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     lose_device: std::sync::atomic::AtomicBool,
     /// Test hook: the worker panics once, as a bug in a frame would.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     panic_once: std::sync::atomic::AtomicBool,
     /// Test hook: the next this many frames panic while rendering (a frame
     /// already holding its capture).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     panic_frames: std::sync::atomic::AtomicU32,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     invalid_call: std::sync::atomic::AtomicBool,
     /// Every frame costs more than its refresh (Auto resolution tests).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     slow_frames: std::sync::atomic::AtomicBool,
     /// Test record: worker loop passes, and idle waits that ended by their
     /// own timeout (not a wake).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     passes: std::sync::atomic::AtomicU64,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     idle_timeouts: std::sync::atomic::AtomicU64,
     /// Test record: the engine's idle release is in effect.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     idle_released: std::sync::atomic::AtomicBool,
 }
 impl Shared {
@@ -1515,7 +1767,8 @@ impl Viewer {
         Ok(())
     }
     /// Retarget a settled raster without exposing its drawable until complete.
-    pub fn retarget(&self, layer: metal::MetalLayer, crop: Option<Crop>) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    pub fn retarget(&self, layer: Layer, crop: Option<Crop>) -> Result<()> {
         self.edit(|v| {
             if let Some(old) = &v.config.layer {
                 v.retired_presenters.push(foreign_types::ForeignType::as_ptr(old) as usize);
@@ -1527,6 +1780,23 @@ impl Viewer {
                 crop,
                 ..v.config.output
             };
+            v.config.layer = Some(layer);
+            self.interrupt_frame(v);
+            v.stamp.generation += 1;
+            v.stamp.sequence += 1;
+            v.dirty = true;
+            Ok(())
+        })
+    }
+    /// Windows: presentation is a CPU frame, not a layer with a size of its
+    /// own — a retarget keeps the configured output size and swaps the crop.
+    #[cfg(windows)]
+    pub fn retarget(&self, layer: Layer, crop: Option<Crop>) -> Result<()> {
+        self.edit(|v| {
+            if let Some(old) = &v.config.layer {
+                v.retired_presenters.push(old.0);
+            }
+            v.config.output.crop = crop;
             v.config.layer = Some(layer);
             self.interrupt_frame(v);
             v.stamp.generation += 1;
@@ -1594,6 +1864,10 @@ impl Viewer {
             .get_mut(&self.id)
             .ok_or_else(|| anyhow::anyhow!("viewer retired"))?;
         v.present_sync = sync;
+        #[cfg(windows)]
+        {
+            v.pending_sync = None;
+        }
         Ok(())
     }
     /// Safe areas are time-invariant and are drawn with every video frame.
@@ -1782,12 +2056,27 @@ impl Viewer {
 
     /// Main-thread only: change the layer label and shader policy atomically.
     /// Use explicit mastering peaks; dynamic headroom never edits authored light.
+    #[cfg(target_os = "macos")]
     pub fn mastering(&self, main: objc2::MainThreadMarker, mode: color::Mastering) -> Result<()> {
         mode.params()?;
         self.edit(|v| {
             if let Some(layer) = &v.config.layer {
                 layers::mastering_space(main, layer, mode)?;
             }
+            v.mastering = mode;
+            v.stamp.generation += 1;
+            v.stamp.sequence += 1;
+            bump_site(line!(), "");
+            v.dirty = true;
+            Ok(())
+        })
+    }
+    /// Change the shader policy atomically. Windows has no layer colorspace
+    /// to update: the mastering applies to the next presented CPU frame.
+    #[cfg(windows)]
+    pub fn mastering(&self, mode: color::Mastering) -> Result<()> {
+        mode.params()?;
+        self.edit(|v| {
             v.mastering = mode;
             v.stamp.generation += 1;
             v.stamp.sequence += 1;
@@ -1819,14 +2108,46 @@ impl Viewer {
             Ok(())
         })
     }
-    /// Applies an optional display tick and reads the viewer's status and
-    /// stamp in a single lock acquisition (the main-thread playback loop calls
-    /// this on every vsync).
+    /// The display link keeps only the latest phase. On contention the UI
+    /// can yield and retry it without waiting behind the render worker.
+    pub fn try_playback_tick(&self, tick: Option<(f64, f64)>) -> Option<PlaybackTick> {
+        let mut state = match self.shared.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::Poisoned(error)) => panic!("{error}"),
+        };
+        let Some(v) = state.views.get_mut(&self.id) else {
+            return Some(PlaybackTick::default());
+        };
+        self.apply_tick(v, tick);
+        // Captures can contain millions of pixels. Leave them with the
+        // viewer for status() callers instead of copying them every vsync.
+        let pixels = v.status.frame.as_mut().and_then(|frame| frame.pixels.take());
+        let status = v.current_status();
+        if let Some(frame) = &mut v.status.frame {
+            frame.pixels = pixels;
+        }
+        let playing = v.desired_rate.num != 0;
+        Some(PlaybackTick {
+            status,
+            stamp: Some(v.stamp),
+            playing,
+            running: playing || v.pause_requested_at.is_some(),
+            #[cfg(windows)]
+            pending_sync: v.pending_sync.take(),
+        })
+    }
+
     pub fn tick_and_status(&self, tick: Option<(f64, f64)>) -> (ViewerStatus, Option<Stamp>) {
         let mut state = self.shared.state.lock().unwrap();
         let Some(v) = state.views.get_mut(&self.id) else {
             return (ViewerStatus::default(), None);
         };
+        self.apply_tick(v, tick);
+        (v.current_status(), Some(v.stamp))
+    }
+
+    fn apply_tick(&self, v: &mut View, tick: Option<(f64, f64)>) {
         if let Some((target, interval)) = tick
             && target.is_finite()
             && interval.is_finite()
@@ -1835,15 +2156,8 @@ impl Viewer {
             v.phase = Some((target, interval));
             self.shared.wake.try_send(()).ok();
         }
-        let mut status = v.status.clone();
-        if v.refine_progress_stamp != Some(v.stamp) {
-            status.refine_progress = None;
-        }
-        if v.export_estimate_stamp != Some(v.stamp) {
-            status.export_estimate = ExportEstimateState::Idle;
-        }
-        (status, Some(v.stamp))
     }
+
     pub fn status(&self) -> ViewerStatus {
         self.shared
             .state
@@ -1851,14 +2165,7 @@ impl Viewer {
             .unwrap()
             .views
             .get(&self.id)
-            .map(|v| {
-                let mut status = v.status.clone();
-                if v.refine_progress_stamp != Some(v.stamp) { status.refine_progress = None; }
-                if v.export_estimate_stamp != Some(v.stamp) {
-                    status.export_estimate = ExportEstimateState::Idle;
-                }
-                status
-            })
+            .map(View::current_status)
             .unwrap_or_default()
     }
     pub fn identity(&self) -> u64 {
@@ -1901,7 +2208,7 @@ pub struct EngineService {
 impl EngineService {
     /// Start off the UI thread: renderer/shader initialization may take time.
     pub fn start(gpu: pm_gpu::Gpu) -> Result<Self> {
-        let device = metal_device(&gpu);
+        let device = service_device(&gpu);
         let engine = render::Engine::new(gpu)?;
         Self::start_engine(device, engine)
     }
@@ -1911,7 +2218,7 @@ impl EngineService {
         fonts: pm_render::text::host::RenderFonts,
         shader_cache: Option<std::path::PathBuf>,
     ) -> Result<Self> {
-        let device = metal_device(&gpu);
+        let device = service_device(&gpu);
         let layer_rasters = compat::LayerRasters::start(Some(fonts.clone()))?;
         // The first scene installs the pinned definitions it uses. Keep the
         // same shader cache for the viewer and its jobs (exports, cache fills).
@@ -1947,13 +2254,13 @@ impl EngineService {
             ..self.shared.memory.lock().unwrap().clone()
         }
     }
-    fn start_engine(device: metal::Device, mut engine: render::Engine) -> Result<Self> {
+    fn start_engine(device: Device, mut engine: render::Engine) -> Result<Self> {
         let (wake, wakes) = std::sync::mpsc::sync_channel(1);
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             memory: Mutex::default(),
             project_releases: Default::default(),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             project_device_renewals: Default::default(),
             wake,
             superseded: Default::default(),
@@ -1966,39 +2273,39 @@ impl EngineService {
             scopes: Mutex::new(None),
             disk: render_cache::DiskFrames::default(),
             traffic: Arc::default(),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             before_submit: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             before_completed: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             invalidate_next_submission: Default::default(),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             paused_flight_peak: Default::default(),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             first_picture: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             drawn: Mutex::new(Vec::new()),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             settling: Mutex::new(Vec::new()),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             settle_ends: Mutex::new(Vec::new()),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             settle_hold: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             lose_device: Default::default(),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             panic_once: Default::default(),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             panic_frames: Default::default(),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             invalid_call: Default::default(),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             slow_frames: Default::default(),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             passes: Default::default(),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             idle_timeouts: Default::default(),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             idle_released: Default::default(),
         });
         // A font installed or removed while a project is open: every viewer
@@ -2091,7 +2398,14 @@ impl EngineService {
     }
     /// The device viewer layers and popouts start with. On device renewal,
     /// the worker re-points layers it already draws into.
+    #[cfg(target_os = "macos")]
     pub fn metal_device(&self) -> metal::Device {
+        self.shared.device.lock().unwrap().clone()
+    }
+    /// The worker engine's wgpu device. On device renewal, presentation
+    /// follows it (a CPU-readback frame needs no re-pointing).
+    #[cfg(windows)]
+    pub fn device(&self) -> wgpu::Device {
         self.shared.device.lock().unwrap().clone()
     }
     pub fn viewer(&self, config: ViewerConfig) -> Result<Viewer> {
@@ -2146,6 +2460,7 @@ impl EngineService {
             config.snapshot.revision == config.snapshot.document.revision(),
             "snapshot revision mismatch"
         );
+        #[cfg(target_os = "macos")]
         if let Some(layer) = &config.layer {
             use foreign_types::ForeignTypeRef;
             let attached: *mut objc2::runtime::AnyObject = unsafe {
@@ -2204,6 +2519,8 @@ impl EngineService {
                 overlay_time: None,
                 locked_provider: None,
                 present_sync: None,
+                #[cfg(windows)]
+                pending_sync: None,
                 commands: VecDeque::new(),
                 last_scrub: None,
                 commands_sent: None,
@@ -2253,6 +2570,8 @@ impl EngineService {
                 paths,
                 paused_paths,
                 moves: 0,
+                last_scrub_present: None,
+                scrub_rejections: 0,
             },
         );
         // After the new view is in: the document they share stays open.
@@ -2385,7 +2704,7 @@ impl Lookahead {
 }
 /// Entry frames queued at most (a quarter second at 120 fps).
 const MAX_REFINE: usize = 30;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod lookahead_tests {
     use super::*;
     use pm_protocol::common::TICKS_PER_SECOND;
@@ -2574,7 +2893,7 @@ struct Work {
     camera_motion: bool,
     focus_group: Option<String>,
     point_edit_layer: Option<String>,
-    layer: Option<metal::MetalLayer>,
+    layer: Option<Layer>,
     overlays: OverlayGeometry,
     provider: Option<LockedOverlayProvider>,
     capture: bool,
@@ -2681,7 +3000,7 @@ fn request_settle(
         stop,
         pressing,
     );
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     let gate: pm_render::slices::Gate = {
         let hold = Mutex::new(shared.settle_hold.lock().unwrap().take());
         Arc::new(move |expected| {
@@ -2731,7 +3050,7 @@ fn settle(
     };
     match asked {
         Ok(render::Asked::Started) => {
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             shared
                 .settling
                 .lock()
@@ -2869,7 +3188,7 @@ fn supervise(engine: render::Engine, shared: Arc<Shared>, wakes: std::sync::mpsc
                 next.set_fonts(fonts.clone());
             }
             next.set_compat(compat.clone());
-            *shared.device.lock().unwrap() = next.metal().to_owned();
+            *shared.device.lock().unwrap() = next.device_handle();
             engine = Some(next);
         }
     }
@@ -2909,7 +3228,9 @@ fn resume(v: &mut View, now: f64) {
 
 /// An autorelease pool for one pass of a long-lived thread's loop, popped when
 /// the pass ends however it ends (`continue`, `break`).
+#[cfg(target_os = "macos")]
 struct LoopPool(*mut std::ffi::c_void);
+#[cfg(target_os = "macos")]
 impl LoopPool {
     fn push() -> Self {
         unsafe extern "C" {
@@ -2920,6 +3241,7 @@ impl LoopPool {
         Self(unsafe { objc_autoreleasePoolPush() })
     }
 }
+#[cfg(target_os = "macos")]
 impl Drop for LoopPool {
     fn drop(&mut self) {
         unsafe extern "C" {
@@ -2927,6 +3249,15 @@ impl Drop for LoopPool {
         }
         // SAFETY: the token from `push` on this thread.
         unsafe { objc_autoreleasePoolPop(self.0) }
+    }
+}
+/// Nothing to drain off macOS: Rust frees the pass's temporaries.
+#[cfg(windows)]
+struct LoopPool;
+#[cfg(windows)]
+impl LoopPool {
+    fn push() -> Self {
+        Self
     }
 }
 
@@ -2990,25 +3321,25 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
         // project's viewer layer, and with it the layer's drawable pool.
         let _pool = LoopPool::push();
         let mut pass = trace::Pass::start(recorder.as_ref());
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         shared
             .passes
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         if shared
             .lose_device
             .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
             engine.destroy_device();
         }
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         if shared
             .invalid_call
             .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
             engine.raise_validation_error();
         }
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         if shared
             .panic_once
             .swap(false, std::sync::atomic::Ordering::AcqRel)
@@ -3021,7 +3352,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
         // but the device's allocation is read after it, as before.
         let mut usage = engine.govern_memory();
         engine.poll();
-        usage.gpu_allocated_bytes = engine.metal().current_allocated_size();
+        usage.gpu_allocated_bytes = engine.allocated_bytes();
         project_gpu_peak = project_gpu_peak.max(usage.gpu_allocated_bytes);
         *shared.memory.lock().unwrap() = usage;
         pass.mark("memory");
@@ -3064,7 +3395,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     settling = None;
                     rebuilt_at = Some(std::time::Instant::now());
                     project_gpu_peak = 0;
-                    *shared.device.lock().unwrap() = engine.metal().to_owned();
+                    *shared.device.lock().unwrap() = engine.device_handle();
                     for (id, v) in state.views.iter_mut() {
                         v.status.device_losses += 1;
                         v.status.error = None;
@@ -3194,7 +3525,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 }
                 if t.gpu_ok && !t.cache_hit && f.spec.moment != Moment::Playing {
                     let cost = (t.completed - t.worker_start) * 1000.;
-                    #[cfg(test)]
+                    #[cfg(all(test, target_os = "macos"))]
                     let cost = if shared
                         .slow_frames
                         .load(std::sync::atomic::Ordering::Acquire)
@@ -3303,7 +3634,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     v.capture |= captured;
                     continue;
                 }
-                #[cfg(test)]
+                #[cfg(all(test, target_os = "macos"))]
                 if t.gpu_ok
                     && let Some(first) = shared.first_picture.lock().unwrap().take()
                     && let Some(picture) =
@@ -3367,7 +3698,20 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     input_host_seconds: f.input,
                     audio_host_seconds: f.audio_host,
                     pixels: readback.map(|_| f.submission.pixels()).or(kept),
+                    #[cfg(windows)]
+                    presented: f.submission.cpu_frame(),
+                    #[cfg(windows)]
+                    presented_gpu: f.submission.gpu_frame(),
+                    #[cfg(target_os = "macos")]
+                    presented: None,
                 });
+                #[cfg(windows)]
+                {
+                    v.pending_sync = v
+                        .present_sync
+                        .clone()
+                        .filter(|_| gpu_ok && f.spec.moment != Moment::Playing);
+                }
                 // A newly settled picture is copied out of the pool, once:
                 // the viewer's still (`Picture`), without pinning a surface.
                 // Only at rest: frames read from disk are settled while
@@ -3535,7 +3879,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     outcome
                 }
             };
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             shared.settle_ends.lock().unwrap().push(outcome);
             if let Some(recorder) = &recorder {
                 let held = engine.settler_held().unwrap_or_default();
@@ -3607,15 +3951,15 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 // Queues and encoders can retain their high-water storage
                 // even after the renderer's caches have emptied.
                 if last_view_closed || project_gpu_peak >= PROJECT_GPU_RENEWAL_BYTES
-                    || engine.metal().current_allocated_size() >= PROJECT_GPU_RENEWAL_BYTES
+                    || engine.allocated_bytes() >= PROJECT_GPU_RENEWAL_BYTES
                 {
-                    match objc2::rc::autoreleasepool(|_| {
+                    match crate::autoreleasepool(|_| {
                         engine.rebuild().map(|next| engine = next)
                     }) {
                         Ok(()) => {
                             project_gpu_peak = 0;
                             let mut state = shared.state.lock().unwrap();
-                            *shared.device.lock().unwrap() = engine.metal().to_owned();
+                            *shared.device.lock().unwrap() = engine.device_handle();
                             for (id, view) in &mut state.views {
                                 view.stamp.sequence += 1;
                                 bump_site(line!(), "");
@@ -3628,7 +3972,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             // The next submission retargets CAMetalLayer on
                             // this worker, just as after a GPU loss.
                             state.notify();
-                            #[cfg(test)]
+                            #[cfg(all(test, target_os = "macos"))]
                             shared.project_device_renewals.fetch_add(1, std::sync::atomic::Ordering::Release);
                         }
                         Err(error) => eprintln!("Viewer cleanup could not renew the device: {error:#}"),
@@ -3789,6 +4133,13 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     r.scrub = mode == pm_protocol::clock::SeekMode::Scrub;
                     scrub_cmd = r.scrub;
                     r.refine_at = None;
+                    if r.scrub {
+                        v.edit_rested = false;
+                    }
+                    // Clear any stale refusal/MediaPending backoff from the
+                    // previous position so scrubbing responds immediately.
+                    r.not_before = 0.;
+                    r.refusals = 0;
                 }
                 let now = (now * 1e6) as i64;
                 if cmd == TransportCommand::Pause {
@@ -3837,6 +4188,11 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             if std::mem::take(&mut v.skim_moved) {
                 // A skim draws on the drag path; leaving returns exact.
                 r.scrub = v.skim.is_some();
+                if r.scrub {
+                    v.edit_rested = false;
+                }
+                r.not_before = 0.;
+                r.refusals = 0;
                 r.refine_at = None;
                 (r.full_owed, r.settle_at, r.full_for) = (None, None, None);
                 if let Some(job) = settling.as_ref().filter(|job| job.id == id) {
@@ -4386,6 +4742,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             let armed = superseded.load(std::sync::atomic::Ordering::Acquire);
             let superseded = superseded.clone();
             let interrupted = || superseded.load(std::sync::atomic::Ordering::Acquire) != armed;
+            let drag_commit = spec.moment == Moment::Scrub
+                && !spec.exact
+                && !capture
+                && state.views.get(&id).is_some_and(|v| {
+                    v.scrub_rejections >= 1
+                        || v.last_scrub_present
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(120))
+                });
             let started = trace::now();
             drop(state);
             let trace = Arc::new(Mutex::new(trace::Trace {
@@ -4506,7 +4870,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 engine.scopes_changed();
             }
             engine.scope_frames = tap;
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             if shared
                 .panic_frames
                 .fetch_update(
@@ -4521,7 +4885,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             let picture_only = trace_pictures && spec.moment == Moment::Playing && !capture;
             // Whose frame a 3D refinement's progress belongs to.
             *progress_work.lock().unwrap() = Some((id, stamp));
-            let result = if interrupted() {
+            let result = if !drag_commit && interrupted() {
                 Err(pm_render::RenderError::Abandoned.into())
             } else {
                 provider
@@ -4535,19 +4899,28 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             render::Readback::None
                         };
                         let interrupt = (superseded.clone(), armed);
-                        if spec.moment == Moment::Playing {
+                        let interactive_unsliced =
+                            matches!(spec.moment, Moment::Playing | Moment::Scrub) && !spec.exact;
+                        if drag_commit {
+                            engine.set_playback_interrupt(None);
+                        } else if interactive_unsliced {
                             engine.set_playback_interrupt(Some(interrupt.clone()));
                         } else {
                             engine.set_frame_interrupt(&scene, Some(interrupt.clone()));
                         }
-                        if matches!(spec.moment, Moment::Playing | Moment::Scrub) && !spec.exact {
-                            MATERIAL_PLAYBACK.replace(Some(interrupt));
+                        if interactive_unsliced {
+                            let mat_interrupt = if drag_commit {
+                                (Arc::new(std::sync::atomic::AtomicU64::new(0)), 0)
+                            } else {
+                                interrupt.clone()
+                            };
+                            MATERIAL_PLAYBACK.replace(Some(mat_interrupt));
                         }
                         engine.keep_playback_loop = keep_playback_loop;
                         let frame =
                             engine.frame(&scene, spec, layer.as_ref(), &overlays, read, trace);
                         MATERIAL_PLAYBACK.replace(None);
-                        if spec.moment == Moment::Playing {
+                        if interactive_unsliced {
                             engine.set_playback_interrupt(None);
                         } else {
                             engine.set_frame_interrupt(&scene, None);
@@ -4577,7 +4950,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             } else if let Some(r) = runtime.get_mut(&id) {
                 r.lookahead = Lookahead::default();
             }
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             if let Some(hook) = shared.before_submit.lock().unwrap().take() {
                 hook();
             }
@@ -4585,6 +4958,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // short lock. Render and drawable acquisition never hold it.
             let mut request_overrides = None;
             let mut refine_overrides = false;
+            // A picture presented with other layers: run after the lock.
+            #[cfg(target_os = "macos")]
+            let mut present_after = None;
             let mut state = shared.state.lock().unwrap();
             if let Some(v) = state.views.get_mut(&id) {
                 // Input and the Metal handoff share this lock. No obsolete
@@ -4593,10 +4969,18 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     result.as_ref().err().and_then(|e| e.downcast_ref::<pm_render::RenderError>()),
                     Some(pm_render::RenderError::Abandoned)
                 );
+                let was_interrupted = interrupted();
+                let allow_moved = !abandoned
+                    && only_moved(v, stamp, moves, spec.moment, camera_motion, capture);
+                let drag_starved = spec.moment == Moment::Scrub
+                    && allow_moved
+                    && (drag_commit
+                        || v.scrub_rejections >= 1
+                        || v.last_scrub_present
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(120)));
                 if abandoned
-                    || interrupted()
-                    || (v.stamp != stamp
-                        && !only_moved(v, stamp, moves, spec.moment, camera_motion, capture))
+                    || (was_interrupted && !drag_starved)
+                    || (v.stamp != stamp && !allow_moved)
                 {
                     if let Some(recorder) = &recorder {
                         recorder.record(serde_json::json!({
@@ -4608,6 +4992,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         }));
                     }
                     v.status.stale_rejections += 1;
+                    if spec.moment == Moment::Scrub {
+                        v.scrub_rejections = v.scrub_rejections.saturating_add(1);
+                    }
                     v.capture |= capture;
                     v.dirty = true;
                     if spec.moment != Moment::Playing
@@ -4620,6 +5007,16 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         );
                     }
                     continue;
+                }
+                if spec.moment == Moment::Scrub {
+                    v.scrub_rejections = 0;
+                    v.last_scrub_present = Some(std::time::Instant::now());
+                    if was_interrupted || v.stamp != stamp {
+                        v.dirty = true;
+                    }
+                } else {
+                    v.scrub_rejections = 0;
+                    v.last_scrub_present = None;
                 }
                 if let Some(failure) = &engine.definition_failure {
                     v.status.error = Some(failure.clone());
@@ -4644,7 +5041,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 }
                 match result {
                     Ok(Some(mut s)) => {
-                        #[cfg(test)]
+                        #[cfg(all(test, target_os = "macos"))]
                         shared
                             .drawn
                             .lock()
@@ -4711,7 +5108,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                                 }
                             }
                         }
-                        #[cfg(test)]
+                        #[cfg(all(test, target_os = "macos"))]
                         {
                             s.before_completed = shared.before_completed.lock().unwrap().take();
                             if shared
@@ -4722,10 +5119,13 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             }
                         }
                         let completed = Arc::downgrade(&shared);
+                        #[cfg(target_os = "macos")]
                         let sync = v
                             .present_sync
                             .clone()
                             .filter(|_| spec.moment != Moment::Playing);
+                        #[cfg(windows)]
+                        let sync: Option<PresentSync> = None;
                         s.submit_synced(
                             plan.map(|p| p.requested),
                             Some(Arc::new(move || {
@@ -4735,8 +5135,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                                     completed.wake.try_send(()).ok();
                                 }
                             })),
-                            sync.as_ref().map(|sync| move || sync(stamp)),
+                            sync.is_some(),
                         );
+                        #[cfg(target_os = "macos")]
+                        {
+                            present_after = sync;
+                        }
                         if let Some(r) = runtime.get_mut(&id) {
                             r.last = Some((stamp, spec.time));
                         }
@@ -4769,7 +5173,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             late_layers,
                             picture_only,
                         });
-                        #[cfg(test)]
+                        #[cfg(all(test, target_os = "macos"))]
                         if spec.moment != Moment::Playing {
                             let unfinished =
                                 flights.iter().filter(|f| f.id == id && !f.gpu_done).count();
@@ -4825,11 +5229,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         if let Some(r) = runtime.get_mut(&id) {
                             let now = trace::now();
                             r.refusals = r.refusals.saturating_add(1);
-                            // A playing frame retries at once each tick: a
-                            // backoff doubled up to 1 s held playback for a
-                            // second after a few refusals (a shader compiling).
+                            // Playing and scrubbing frames retry promptly each tick:
+                            // an exponential backoff up to 1 s froze the viewer on
+                            // cold clips or compiling shaders during drags.
                             r.not_before = now
-                                + if spec.moment == policy::Moment::Playing {
+                                + if matches!(
+                                    spec.moment,
+                                    policy::Moment::Playing | policy::Moment::Scrub
+                                ) {
                                     RETRY_SECONDS
                                 } else {
                                     drawable_retry(r.refusals - 1)
@@ -4842,7 +5249,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                                 Some(pm_render::RenderError::MediaPending)
                             ) {
                                 r.stand_in = Some(landed_before);
-                                if spec.moment != policy::Moment::Playing {
+                                if spec.moment == policy::Moment::Scrub {
+                                    r.not_before = now + 0.05;
+                                } else if spec.moment != policy::Moment::Playing {
                                     r.not_before = now + 1.;
                                 }
                             }
@@ -4884,6 +5293,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             }
             state.notify();
             drop(state);
+            // Waiting for the GPU to schedule it: the main thread takes the
+            // state lock every refresh and must not wait that out.
+            #[cfg(target_os = "macos")]
+            if let Some(sync) = present_after
+                && let Some(flight) = flights.back()
+            {
+                flight.submission.present_synced(|| sync(stamp));
+            }
             pass.mark("submit");
             if !interrupted()
                 && let Some(needs) = request_overrides
@@ -5059,7 +5476,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 // What was let go is reported now, not at the next pass.
                 *shared.memory.lock().unwrap() = engine.govern_memory();
             }
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             shared.idle_released.store(
                 engine.is_idle_released(),
                 std::sync::atomic::Ordering::Release,
@@ -5081,13 +5498,13 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // The wait is not the pass's time.
             drop(pass);
             let waited = wakes.recv_timeout(timeout.min(cap));
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             if !busy && waited == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 shared
                     .idle_timeouts
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             }
-            #[cfg(not(test))]
+            #[cfg(not(all(test, target_os = "macos")))]
             let _ = waited;
         }
     }
@@ -5137,9 +5554,12 @@ impl Headless {
     }
 
     fn preview_inner(&mut self, scene: &Scene, spec: FrameSpec) -> Result<()> {
+        self.engine
+            .set_visible_playback(spec.moment == Moment::Playing);
+        self.engine.govern_memory();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
-            let rendered = objc2::rc::autoreleasepool(|_| -> Result<()> {
+            let rendered = crate::autoreleasepool(|_| -> Result<()> {
                 let Some(s) = self.engine.frame_settled(
                     scene,
                     spec,
@@ -5169,7 +5589,10 @@ impl Headless {
             });
             match rendered {
                 Ok(_) => {
-                    self.engine.poll();
+                    crate::autoreleasepool(|_| {
+                        self.engine.govern_memory();
+                        self.engine.poll();
+                    });
                     return Ok(());
                 }
                 Err(e) if render::transient(&e) && std::time::Instant::now() < deadline => {
@@ -5194,7 +5617,7 @@ impl Headless {
         self.engine.poll();
     }
     pub fn new() -> Result<Self> {
-        objc2::rc::autoreleasepool(|_| {
+        crate::autoreleasepool(|_| {
             Ok(Self {
                 engine: render::Engine::new(pm_gpu::Gpu::new("pm-headless")?)?,
             })
@@ -5294,7 +5717,7 @@ impl Headless {
 /// request more fonts at any point. Pumping only between renders deadlocks.
 fn with_pump<T: Send>(work: impl FnOnce() -> T + Send, mut pump: impl FnMut()) -> T {
     std::thread::scope(|scope| {
-        let worker = scope.spawn(|| objc2::rc::autoreleasepool(|_| work()));
+        let worker = scope.spawn(|| crate::autoreleasepool(|_| work()));
         while !worker.is_finished() {
             pump();
             std::thread::sleep(Duration::from_millis(1));
@@ -5305,7 +5728,7 @@ fn with_pump<T: Send>(work: impl FnOnce() -> T + Send, mut pump: impl FnMut()) -
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod worker_tests {
     use super::*;
     use foreign_types::ForeignTypeRef;
@@ -5406,12 +5829,7 @@ mod worker_tests {
             );
             assert_eq!(frame.time, Ticks::ZERO);
             assert!(viewer.status().layer_failures.is_empty());
-            frame
-                .bytes
-                .chunks_exact(frame.row)
-                .take(frame.height)
-                .flat_map(|row| row[..frame.width * 8].iter().copied())
-                .collect()
+            frame.rgba.to_vec()
         }
 
         let eager =
@@ -5562,13 +5980,18 @@ mod worker_tests {
         }
     }
 
-    /// A service whose engine keeps its translated shaders in a folder, as
-    /// the app's does. An engine rebuilt after a failure reads them back;
-    /// without the folder it translates every built-in shader again, which
-    /// takes longer than a test may wait for a restart (two rebuilds took
-    /// more than 20 s: a pending capture's failure was never seen).
+    /// Restart tests model a previous launch with a warm shader cache.
     fn rebuilding_service(label: &str) -> (tempfile::TempDir, EngineService) {
         let shaders = tempfile::tempdir().unwrap();
+        let cache = pm_glsl::Cache::new(
+            format!("{}; wgpu 30", std::env::consts::OS),
+            Some(shaders.path().join("glsl")),
+        );
+        for def in pm_render::builtin_definitions().definitions {
+            if let Some(glsl) = def.glsl {
+                assert!(cache.prepare_trusted(&glsl.source, glsl.body_line_offset).is_ok());
+            }
+        }
         let gpu = pm_gpu::Gpu::new(label).unwrap();
         let device = metal_device(&gpu);
         let engine =
@@ -6095,7 +6518,7 @@ mod worker_tests {
         assert_eq!(rgba.len(), (w * h * 4) as usize);
         // Not copied again while the same picture is shown.
         let again = v.status().settled_picture.unwrap();
-        assert!(Arc::ptr_eq(&again.bytes, &picture.bytes));
+        assert!(Arc::ptr_eq(&again.rgba, &picture.rgba));
     }
     /// A hidden viewer gives its settled picture up at once (a reader that
     /// took it keeps its own), and at most `SETTLED_PICTURES` viewers keep
@@ -6111,7 +6534,7 @@ mod worker_tests {
         let taken = hidden.status().settled_picture.unwrap();
         hidden.set_shown(false).unwrap();
         assert!(hidden.status().settled_picture.is_none(), "a hidden viewer kept its still");
-        assert!(!taken.bytes.is_empty(), "a reader keeps the still it took");
+        assert!(!taken.rgba.is_empty(), "a reader keeps the still it took");
         let shown: Vec<_> = (0..SETTLED_PICTURES + 2)
             .map(|_| {
                 let v = shapes_viewer(&service, None);
@@ -6221,6 +6644,31 @@ mod worker_tests {
         assert_eq!(v.status().no_drawable, 0);
     }
 
+    #[test]
+    fn playback_tick_defers_on_contention_and_leaves_captured_pixels_in_place() {
+        let service = EngineService::start(pm_gpu::Gpu::new("playback-tick").unwrap()).unwrap();
+        let viewer = shapes_viewer(&service, None);
+        let tick = Some((trace::now(), 1. / 120.));
+        {
+            let _busy = service.shared.state.lock().unwrap();
+            assert!(viewer.try_playback_tick(tick).is_none());
+        }
+        viewer.capture_next().unwrap();
+        let frame = drawn(&viewer).frame.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let sample = loop {
+            if let Some(sample) = viewer.try_playback_tick(tick) {
+                break sample;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        };
+        assert_eq!(sample.stamp, Some(frame.stamp));
+        assert!(sample.status.frame.unwrap().pixels.is_none());
+        assert!(frame.pixels.is_some());
+        assert_eq!(viewer.status().frame.unwrap().pixels, frame.pixels);
+    }
+
     /// A present sync runs with the stamp of each picture the viewer
     /// presents while paused or dragged, before that picture is reported,
     /// and the layer presents it in a Core Animation transaction (so layers
@@ -6244,8 +6692,21 @@ mod worker_tests {
         let v = service.viewer(config).unwrap();
         let seen = Arc::new(Mutex::new(Vec::<Stamp>::new()));
         let record = seen.clone();
-        v.present_sync(Some(Arc::new(move |stamp| record.lock().unwrap().push(stamp))))
-            .unwrap();
+        let shared = Arc::downgrade(&service.shared);
+        v.present_sync(Some(Arc::new(move |stamp| {
+            // The UI must still be able to read playback state while a
+            // synced present waits on Metal and updates the other layers.
+            let shared = shared.upgrade().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while shared.state.try_lock().is_err() {
+                if std::time::Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            record.lock().unwrap().push(stamp);
+        })))
+        .unwrap();
         for revision in [base.revision + 1, base.revision + 2] {
             v.snapshot(Snapshot {
                 revision,
@@ -6279,7 +6740,7 @@ mod worker_tests {
     fn a_retired_viewers_layer_is_released() {
         let service =
             EngineService::start(pm_gpu::Gpu::new("layer-release-test").unwrap()).unwrap();
-        let weak = objc2::rc::autoreleasepool(|_| {
+        let weak = crate::autoreleasepool(|_| {
             let layer = metal::MetalLayer::new();
             layer.set_device(&service.metal_device());
             layer.set_pixel_format(metal::MTLPixelFormat::RGBA16Float);
@@ -6308,7 +6769,7 @@ mod worker_tests {
             weak
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while objc2::rc::autoreleasepool(|_| weak.load().is_some()) {
+        while crate::autoreleasepool(|_| weak.load().is_some()) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the retired viewer's layer is still alive"
@@ -8625,5 +9086,140 @@ fn refusal_kind(error: &anyhow::Error) -> &'static str {
         _ if error.is::<render::DiskFramePending>() => "disk-frame",
         _ if error.is::<render::DefinitionsPending>() => "definitions",
         _ => "fonts",
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn shapes_config(layer: Option<Layer>) -> ViewerConfig {
+        let project = pm_model::json::parse(include_str!("../tests/fixtures/shapes.json")).unwrap();
+        #[cfg(feature = "kernel")]
+        let snapshot = pm_kernel::document::DocumentStore::new_untitled(project).snapshot();
+        #[cfg(not(feature = "kernel"))]
+        let snapshot = Snapshot {
+            doc_id: 98,
+            revision: 1,
+            document: Arc::new(pm_model::Document::new(
+                Some(pm_model::canonical::canonical_project(project)),
+                1,
+            )),
+        };
+        ViewerConfig {
+            composition: snapshot.open_comp().unwrap(),
+            snapshot,
+            media: Default::default(),
+            output: Output {
+                width: 160,
+                height: 90,
+                display: 1,
+                headroom: 1.,
+                crop: None,
+            },
+            layer,
+            rate: pm_time::Rate::FPS_30,
+            end: None,
+            audio: false,
+        }
+    }
+
+    fn wait_frame(v: &Viewer, stamp: Stamp) -> FrameReport {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(frame) = v.status().frame.filter(|f| {
+                f.stamp == stamp
+                    && f.gpu_ok
+                    && f.completion_host_seconds.is_some()
+                    && (f.presented.is_some() || f.presented_gpu.is_some())
+            }) {
+                return frame;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no completed frame for {stamp:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn playback_tick(v: &Viewer) -> PlaybackTick {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(tick) = v.try_playback_tick(None) {
+                return tick;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "playback tick stayed contended"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn windows_present_synced() {
+        let service = EngineService::start(pm_gpu::Gpu::new("present-sync").unwrap()).unwrap();
+        let config = shapes_config(Some(Layer::new()));
+        let base = config.snapshot.clone();
+        let v = service.viewer(config).unwrap();
+
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let reentered = Arc::new(AtomicBool::new(false));
+        let weak = Arc::downgrade(&service.shared);
+        let sync: PresentSync = {
+            let hits = hits.clone();
+            let reentered = reentered.clone();
+            Arc::new(move |stamp| {
+                hits.lock().unwrap().push(stamp);
+                if let Some(shared) = weak.upgrade() {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                    while shared.state.try_lock().is_err() {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "state lock stayed closed after the frame handoff"
+                        );
+                        std::thread::yield_now();
+                    }
+                    reentered.store(true, Ordering::Release);
+                }
+            })
+        };
+        v.present_sync(Some(sync)).unwrap();
+
+        v.capture_next().unwrap();
+        let stamp = v.stamp().unwrap();
+        let report = wait_frame(&v, stamp);
+        assert!(hits.lock().unwrap().is_empty());
+
+        let mut sample = playback_tick(&v);
+        assert_eq!(
+            sample.status.frame.as_ref().map(|f| f.stamp),
+            Some(report.stamp)
+        );
+        assert!(sample.present_synced(|_| false).is_none());
+        assert!(hits.lock().unwrap().is_empty());
+
+        let revision = base.revision + 1;
+        v.snapshot(Snapshot {
+            revision,
+            ..base.clone()
+        })
+        .unwrap();
+        assert_eq!(v.stamp().unwrap().revision, revision);
+
+        assert!(
+            sample
+                .present_synced(|frame| frame.stamp == report.stamp)
+                .is_some()
+        );
+        assert_eq!(hits.lock().unwrap().as_slice(), &[report.stamp]);
+        assert_ne!(hits.lock().unwrap()[0].revision, revision);
+        assert!(reentered.load(Ordering::Acquire));
+
+        assert!(sample.present_synced(|_| true).is_some());
+        assert_eq!(hits.lock().unwrap().len(), 1);
+        v.retire();
     }
 }

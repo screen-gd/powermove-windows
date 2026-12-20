@@ -7,6 +7,9 @@ use pm_vector::render::scene::{CoverageItem, ItemStyle};
 use std::sync::Arc;
 
 const TILE: u32 = 16;
+/// Premultiplied float32 tile. Canvas compositing is defined on unquantized
+/// colors; rounding to RGBA8 here would lose low-alpha accumulation and
+/// perturb translucent colors before the final readback.
 type Tile = Box<[[f32; 4]; 256]>;
 pub struct CpuRasterizer {
     width: u32,
@@ -32,6 +35,18 @@ impl CpuRasterizer {
         let mut data = ImageData::new(self.width, self.height)?;
         self.read_into(0, 0, &mut data);
         Ok(data)
+    }
+    /// Number of bytes currently occupied by materialized tiles.
+    pub fn tile_bytes(&self) -> usize {
+        self.tiles.iter().filter(|t| t.is_some()).count() * std::mem::size_of::<[[f32; 4]; 256]>()
+    }
+    /// Collapse materialized 16-byte/px float32 tiles into a shared 4-byte/px
+    /// RGBA8 base image, reclaiming up to 4× backing memory once read back.
+    pub fn compact_with_base(&mut self, base: Arc<ImageData>) {
+        if base.width() == self.width && base.height() == self.height {
+            self.base = Some(base);
+            self.tiles.fill(None);
+        }
     }
     pub fn replay(&mut self, commands: &[Command]) -> Result<()> {
         for command in commands {

@@ -105,6 +105,10 @@ pub struct ToolbarOverride {
     pub hidden: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "toolSegments")]
     pub tool_segments: Option<Vec<String>>,
+    /// Every tool there was when `tool_segments` was chosen: a tool added by
+    /// a later update shows beside the chosen ones (`effective_tool_segments`).
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "knownTools")]
+    pub known_tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "customItems")]
     pub custom_items: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,6 +133,162 @@ pub struct ToolbarOverride {
         alias = "mods"
     )]
     pub item_overrides: BTreeMap<String, ToolbarItemOverride>,
+    /// The Home button (the strip's first cell, left of the project name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<Box<HomeButtonOverride>>,
+    /// The project name in the bar (name, "Edited" subtitle, menu chevron).
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "projectTitle")]
+    pub project_title: Option<Box<ProjectTitleOverride>>,
+    /// The menu under the project name.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "projectMenu")]
+    pub project_menu: Option<Box<ProjectMenuOverride>>,
+    /// The Settings gear: always shown at the top right; only its glass
+    /// (the capsule behind the icon) can be turned off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Box<SettingsButtonOverride>>,
+}
+
+/// The Home button: `None` fields keep Powermove's (house, "Projects",
+/// command `projects`, shown).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HomeButtonOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    /// An SF Symbol (or Powermove glyph) name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    /// A command id the button runs instead of opening Home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+/// The project name cell: `None` fields keep the default (all shown).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectTitleOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    /// The state line under the name ("Edited", "Saving…").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_subtitle: Option<bool>,
+    /// The ⌄ glyph after the name (the menu still opens on a click).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_chevron: Option<bool>,
+}
+
+/// The project name's menu. `items: None` keeps Powermove's entries.
+/// Each item is `{ builtin: <PROJECT_MENU_BUILTINS> }`, `{ separator: true }`
+/// or `{ label, command }`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectMenuOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<Value>>,
+    /// Whether the Recent block shows (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent: Option<bool>,
+    /// How many recent projects it lists (1–10, default 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_count: Option<u8>,
+}
+
+/// The Settings gear. It can't be hidden or moved; its glass can go.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SettingsButtonOverride {
+    /// `false` draws the gear without the Liquid Glass capsule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glass: Option<bool>,
+}
+
+/// Entries a project menu item may name with `{ builtin }`.
+pub const PROJECT_MENU_BUILTINS: [&str; 10] = [
+    "home",
+    "open",
+    "newProject",
+    "newWindow",
+    "recent",
+    "rename",
+    "revealInFinder",
+    "projectSettings",
+    "export",
+    "close",
+];
+
+/// Overlays a patch object on an optional sub-setting: `null` resets it,
+/// a `null` field resets that field, other fields replace theirs. Unknown
+/// fields are an error naming the valid ones.
+fn merge_sub<T>(current: &Option<T>, patch: &Value, what: &str, keys: &[&str]) -> Result<Option<T>, String>
+where
+    T: Serialize + serde::de::DeserializeOwned + Default,
+{
+    if patch.is_null() {
+        return Ok(None);
+    }
+    let obj = patch
+        .as_object()
+        .ok_or_else(|| format!("Toolbar {what} must be an object or null"))?;
+    if let Some(bad) = obj.keys().find(|k| !keys.contains(&k.as_str())) {
+        return Err(format!(
+            "Unknown toolbar {what} field {bad:?}. Valid fields: {}",
+            keys.join(", ")
+        ));
+    }
+    let mut base = match current {
+        Some(c) => serde_json::to_value(c).map_err(|e| format!("Toolbar {what}: {e}"))?,
+        None => json!({}),
+    };
+    if let Some(map) = base.as_object_mut() {
+        for (k, v) in obj {
+            if v.is_null() {
+                map.remove(k);
+            } else {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    serde_json::from_value(base).map(Some).map_err(|e| format!("Toolbar {what}: {e}"))
+}
+
+fn validate_project_menu_item(item: &Value) -> Result<(), String> {
+    let obj = item.as_object().ok_or_else(|| {
+        "Project menu items are objects: { builtin }, { separator: true } or { label, command }".to_owned()
+    })?;
+    if obj.get("separator").and_then(Value::as_bool) == Some(true) {
+        return if obj.len() == 1 {
+            Ok(())
+        } else {
+            Err("A project menu separator takes no other fields".into())
+        };
+    }
+    if let Some(b) = obj.get("builtin") {
+        let name = b.as_str().unwrap_or_default();
+        if !PROJECT_MENU_BUILTINS.contains(&name) {
+            return Err(format!(
+                "Unknown project menu builtin {b}. Valid: {}",
+                PROJECT_MENU_BUILTINS.join(", ")
+            ));
+        }
+        if let Some(bad) = obj.keys().find(|k| !matches!(k.as_str(), "builtin" | "label")) {
+            return Err(format!("A builtin project menu item takes only builtin and label, not {bad:?}"));
+        }
+        return Ok(());
+    }
+    let label = obj.get("label").and_then(Value::as_str).unwrap_or_default().trim();
+    let command = obj.get("command").and_then(Value::as_str).unwrap_or_default().trim();
+    if label.is_empty() || command.is_empty() {
+        return Err("A custom project menu item needs a non-empty label and command".into());
+    }
+    if let Some(reason) = is_protected_command(command) {
+        return Err(format!("Project menu command {command:?} is rejected: {reason}"));
+    }
+    if let Some(bad) = obj.keys().find(|k| !matches!(k.as_str(), "label" | "command" | "id")) {
+        return Err(format!("A custom project menu item takes label, command and id, not {bad:?}"));
+    }
+    Ok(())
 }
 
 fn parse_string_list(value: &Value, field: &str) -> Result<Vec<String>, String> {
@@ -179,7 +339,35 @@ fn validate_toolbar_custom_item(item: &Value) -> Result<(), String> {
     validate_chrome_item(item, "Toolbar custom item")
 }
 
+/// The tools there were before choices recorded what they chose from: a
+/// choice saved without `known_tools` chose from these.
+const TOOLS_BEFORE_KNOWN: &[&str] = &[
+    "toolSelect", "toolAnchor", "toolShape", "toolPen", "toolText", "toolHand", "toolZoom", "toolRotate",
+];
+/// The timeline columns there were before choices recorded theirs.
+const COLUMNS_BEFORE_KNOWN: &[&str] = &[
+    "visibility", "audio", "solo", "lock", "shy", "motionBlur", "threeD", "parent", "blendMode", "inOut",
+    "duration", "label",
+];
+
+/// `chosen`, then whatever `all` has that the choice didn't know of: what an
+/// update added since shows rather than being left out of a saved choice.
+fn chosen_plus_new(chosen: &[String], known: Option<&[String]>, before: &[&str], all: &[&str]) -> Vec<String> {
+    let knew = |id: &str| match known {
+        Some(known) => known.iter().any(|k| k == id),
+        None => before.contains(&id),
+    };
+    let mut out = chosen.to_vec();
+    out.extend(all.iter().filter(|id| !knew(id) && !chosen.iter().any(|c| c == *id)).map(|id| (*id).to_owned()));
+    out
+}
+
 impl ToolbarOverride {
+    /// The tools the toolbar shows: the chosen ones and any added since.
+    pub fn effective_tool_segments(&self) -> Option<Vec<String>> {
+        let chosen = self.tool_segments.as_ref()?;
+        Some(chosen_plus_new(chosen, self.known_tools.as_deref(), TOOLS_BEFORE_KNOWN, VALID_TOOL_SEGMENTS))
+    }
     /// Returns `true` when no toolbar override fields are set.
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
@@ -228,6 +416,34 @@ impl ToolbarOverride {
                 VALID_TOOLBAR_STYLES.join(", ")
             ));
         }
+        if let Some(home) = &self.home {
+            if home.icon.as_deref().is_some_and(|i| i.trim().is_empty()) {
+                return Err("Toolbar home icon must be a non-empty symbol name".into());
+            }
+            if let Some(command) = home.command.as_deref() {
+                if command.trim().is_empty() {
+                    return Err("Toolbar home command must be a non-empty command id".into());
+                }
+                if let Some(reason) = is_protected_command(command) {
+                    return Err(format!("Toolbar home command {command:?} is rejected: {reason}"));
+                }
+            }
+        }
+        if let Some(menu) = &self.project_menu {
+            if let Some(items) = &menu.items {
+                if items.len() > 32 {
+                    return Err("A project menu holds at most 32 items".into());
+                }
+                for item in items {
+                    validate_project_menu_item(item)?;
+                }
+            }
+            if let Some(n) = menu.recent_count
+                && !(1..=10).contains(&n)
+            {
+                return Err("Project menu recentCount must be 1–10".into());
+            }
+        }
         if let Some(display_mode) = self.display_mode.as_deref()
             && !VALID_TOOLBAR_DISPLAY_MODES.contains(&display_mode)
         {
@@ -273,6 +489,10 @@ impl ToolbarOverride {
                     .collect::<Result<Vec<_>, _>>()?;
                 Some(normalized)
             };
+            next.known_tools = next
+                .tool_segments
+                .as_ref()
+                .map(|_| VALID_TOOL_SEGMENTS.iter().map(|t| (*t).to_owned()).collect());
         }
         if let Some(v) = obj
             .get("customItems")
@@ -403,6 +623,29 @@ impl ToolbarOverride {
                 return Err("Toolbar itemOverrides must be an object or null".to_owned());
             }
         }
+        if let Some(v) = obj.get("home") {
+            next.home = merge_sub(&next.home, v, "home", &["visible", "icon", "tooltip", "command"])?;
+        }
+        if let Some(v) = obj.get("projectTitle").or_else(|| obj.get("project_title")) {
+            next.project_title = merge_sub(
+                &next.project_title,
+                v,
+                "projectTitle",
+                &["visible", "showSubtitle", "showChevron"],
+            )?;
+        }
+        if let Some(v) = obj.get("projectMenu").or_else(|| obj.get("project_menu")) {
+            next.project_menu =
+                merge_sub(&next.project_menu, v, "projectMenu", &["items", "recent", "recentCount"])?;
+        }
+        if let Some(v) = obj.get("settings") {
+            if v.get("visible").is_some_and(|b| b == &Value::Bool(false))
+                || v.get("hidden").is_some_and(|b| b == &Value::Bool(true))
+            {
+                return Err("The Settings gear always shows at the top right and can't be hidden; only its glass can go: { settings: { glass: false } }".into());
+            }
+            next.settings = merge_sub(&next.settings, v, "settings", &["glass"])?;
+        }
         next.validate()?;
         *self = next;
         Ok(())
@@ -421,6 +664,10 @@ impl ToolbarOverride {
             "visible": self.visible,
             "hideExtensionItems": self.hide_extension_items,
             "itemOverrides": self.item_overrides,
+            "home": self.home,
+            "projectTitle": self.project_title,
+            "projectMenu": self.project_menu,
+            "settings": self.settings,
         })
     }
 }
@@ -538,6 +785,9 @@ pub struct TimelineChromeOverride {
     /// `None` uses Powermove's default switch set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub columns: Option<Vec<String>>,
+    /// Every column there was when `columns` was chosen (see `effective_columns`).
+    #[serde(default, alias = "knownColumns", skip_serializing_if = "Option::is_none")]
+    pub known_columns: Option<Vec<String>>,
     #[serde(default, alias = "showColumnHeaders", skip_serializing_if = "Option::is_none")]
     pub show_column_headers: Option<bool>,
     /// Show or hide the left track/layer header column (`false` collapses it to
@@ -558,6 +808,136 @@ pub struct TimelineChromeOverride {
         skip_serializing_if = "Option::is_none"
     )]
     pub magnetic_style: Option<bool>,
+    /// A beat grid drawn through every track (an interface aid, not project
+    /// content): `beats` and `downbeats` in composition seconds, as
+    /// `pm.audio.beats` finds them. Downbeats draw stronger, numbered by bar.
+    #[serde(default, alias = "beatGrid", skip_serializing_if = "Option::is_none")]
+    pub beat_grid: Option<BeatGrid>,
+    /// "detailed": track headers as a pro editor draws them (a V1/A1 badge,
+    /// the track's name, its clip count or Solo and Mute). Absent: Powermove's.
+    #[serde(default, alias = "trackHeaders", skip_serializing_if = "Option::is_none")]
+    pub track_headers: Option<String>,
+    /// A video clip's own sound shows as a linked clip on an audio track
+    /// under it (Resolve, Premiere): a view of the same clip.
+    #[serde(default, alias = "linkedAudio", skip_serializing_if = "Option::is_none")]
+    pub linked_audio: Option<bool>,
+    /// The ruler counts in timecode (00:00:05:00), as Resolve, Premiere and
+    /// Final Cut label theirs, not minutes and seconds.
+    #[serde(default, alias = "rulerTimecode", skip_serializing_if = "Option::is_none")]
+    pub ruler_timecode: Option<bool>,
+    /// Clip bar fill per layer kind (`text`, `shape`, `video`, `image`,
+    /// `audio`, `solid`, `precomp`, …) as `#rrggbb`; kinds left out keep
+    /// Powermove's type palette. Scoped to the timeline. Kinds that share a
+    /// swatch change together: video+sequence, image+captions,
+    /// solid+adjustment+effect+shader+extension; precomp and unknown kinds
+    /// share gray.
+    #[serde(default, alias = "clipColors", skip_serializing_if = "Option::is_none")]
+    pub clip_colors: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default, alias = "clipColorMode", skip_serializing_if = "Option::is_none")]
+    pub clip_color_mode: Option<String>,
+    /// The timeline's current-time readout size in points.
+    #[serde(default, alias = "timecodeSize", skip_serializing_if = "Option::is_none")]
+    pub timecode_size: Option<f64>,
+}
+
+/// Layer kinds a `clipColors` entry may name.
+pub const CLIP_COLOR_KINDS: [&str; 13] = [
+    "text", "shape", "video", "sequence", "image", "captions", "audio", "solid",
+    "adjustment", "effect", "shader", "extension", "precomp",
+];
+
+/// Parses a `#rrggbb` / `rrggbb` colour.
+pub fn parse_hex_colour(raw: &str) -> Option<u32> {
+    let hex = raw.trim().trim_start_matches('#');
+    (hex.len() == 6)
+        .then(|| u32::from_str_radix(hex, 16).ok())
+        .flatten()
+}
+
+/// Validates a timeline `columns` value: `null` resets to Powermove's
+/// default switch set; an array names columns (aliases accepted). An
+/// unknown name is an error that lists the valid ones — never silently
+/// dropped, so an agent can't mistake a typo for a missing feature.
+pub fn timeline_columns(val: &Value) -> Result<Option<Vec<String>>, String> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "timeline columns must be an array of column names or null".to_owned())?;
+    let mut cols: Vec<String> = Vec::new();
+    let mut unknown = Vec::new();
+    for item in arr {
+        match item.as_str().and_then(normalize_timeline_column) {
+            Some(s) if !cols.iter().any(|c| c == s) => cols.push(s.to_owned()),
+            Some(_) => {}
+            None => unknown.push(item.to_string()),
+        }
+    }
+    if unknown.is_empty() {
+        Ok(Some(cols))
+    } else {
+        Err(format!(
+            "Unknown timeline column {}. Valid columns: {} (aliases: mode→blendMode, 3d→threeD, mblur→motionBlur, eye→visibility). Effect (fx), track matte and other switches not listed can be added by forking the built-in timeline (fork_builtin_extension id \"timeline\").",
+            unknown.join(", "),
+            TIMELINE_COLUMNS.join(", ")
+        ))
+    }
+}
+
+/// Validates a `clipColors` value (`null` resets).
+pub fn clip_colors(
+    val: &Value,
+) -> Result<Option<std::collections::BTreeMap<String, String>>, String> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    let map = val
+        .as_object()
+        .ok_or_else(|| "clipColors must map layer kinds to \"#rrggbb\" colours".to_owned())?;
+    let mut out = std::collections::BTreeMap::new();
+    for (kind, colour) in map {
+        let kind_l = kind.to_ascii_lowercase();
+        if !CLIP_COLOR_KINDS.contains(&kind_l.as_str()) {
+            return Err(format!(
+                "Unknown clipColors kind {kind}. Valid kinds: {}.",
+                CLIP_COLOR_KINDS.join(", ")
+            ));
+        }
+        let text = colour.as_str().unwrap_or_default();
+        let rgb = parse_hex_colour(text)
+            .ok_or_else(|| format!("clipColors.{kind} must be \"#rrggbb\", got {colour}."))?;
+        out.insert(kind_l, format!("#{rgb:06x}"));
+    }
+    Ok(Some(out))
+}
+
+/// Beat and bar lines for the timeline (`chrome.timeline.beatGrid`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BeatGrid {
+    #[serde(default)]
+    pub beats: Vec<f64>,
+    #[serde(default)]
+    pub downbeats: Vec<f64>,
+}
+
+impl BeatGrid {
+    /// At most this many lines of each kind (a long song at a fast tempo).
+    pub const MOST: usize = 4000;
+    fn parse(value: &Value) -> Option<Self> {
+        let times = |key: &str| -> Vec<f64> {
+            let mut v: Vec<f64> = value[key]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_f64).filter(|t| t.is_finite() && *t >= 0.).collect())
+                .unwrap_or_default();
+            v.sort_by(f64::total_cmp);
+            v.dedup();
+            v.truncate(Self::MOST);
+            v
+        };
+        let grid = Self { beats: times("beats"), downbeats: times("downbeats") };
+        (!grid.beats.is_empty() || !grid.downbeats.is_empty()).then_some(grid)
+    }
 }
 
 pub const TIMELINE_COLUMNS: [&str; 12] = [
@@ -593,7 +973,25 @@ fn normalize_timeline_column(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// The workspace record carries its timeline chrome (`chrome.timeline`, as
+/// v1–3 stored it): the record is what the project's workspace becomes, and
+/// the timeline reads its columns, headers and metrics from there.
+fn carry_timeline_chrome(record: &mut Value, timeline: &TimelineChromeOverride) {
+    if timeline.is_empty() {
+        return;
+    }
+    if !record["chrome"].is_object() {
+        record["chrome"] = json!({});
+    }
+    record["chrome"]["timeline"] = timeline.to_camel_json();
+}
+
 impl TimelineChromeOverride {
+    /// The columns the timeline shows: the chosen ones and any added since.
+    pub fn effective_columns(&self) -> Option<Vec<String>> {
+        let chosen = self.columns.as_ref()?;
+        Some(chosen_plus_new(chosen, self.known_columns.as_deref(), COLUMNS_BEFORE_KNOWN, &TIMELINE_COLUMNS))
+    }
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
@@ -651,19 +1049,12 @@ impl TimelineChromeOverride {
         if let Some(b) = flag("showEmptyPrompt", "show_empty_prompt") {
             self.show_empty_prompt = Some(b);
         }
-        if let Some(val) = p.get("columns") {
-            if val.is_null() {
-                self.columns = None;
-            } else if let Some(arr) = val.as_array() {
-                let mut cols = Vec::new();
-                for item in arr {
-                    if let Some(s) = item.as_str().and_then(normalize_timeline_column)
-                        && !cols.iter().any(|c| c == s)
-                    {
-                        cols.push(s.to_owned());
-                    }
-                }
-                self.columns = Some(cols);
+        if let Some(val) = p.get("columns")
+            && let Ok(cols) = timeline_columns(val)
+        {
+            self.columns = cols;
+            if self.columns.is_some() {
+                self.known_columns = Some(TIMELINE_COLUMNS.iter().map(|c| (*c).to_owned()).collect());
             }
         }
         if let Some(b) = flag("showColumnHeaders", "show_column_headers") {
@@ -691,6 +1082,50 @@ impl TimelineChromeOverride {
         {
             self.magnetic_style = Some(b);
         }
+        if let Some(grid) = p.get("beatGrid").or_else(|| p.get("beat_grid")) {
+            self.beat_grid = BeatGrid::parse(grid);
+        }
+        if let Some(on) = p.get("linkedAudio").or_else(|| p.get("linked_audio")) {
+            self.linked_audio = on.as_bool().filter(|on| *on);
+        }
+        if let Some(on) = p.get("rulerTimecode").or_else(|| p.get("ruler_timecode")) {
+            self.ruler_timecode = on.as_bool().filter(|on| *on);
+        }
+        if let Some(style) = p.get("trackHeaders").or_else(|| p.get("track_headers")) {
+            self.track_headers = style.as_str().filter(|s| *s == "detailed").map(str::to_owned);
+        }
+        if let Some(val) = p.get("clipColors").or_else(|| p.get("clip_colors"))
+            && let Ok(colours) = clip_colors(val)
+        {
+            self.clip_colors = colours;
+        }
+        if let Some(val) = p.get("clipColorMode").or_else(|| p.get("clip_color_mode")) {
+            if val.is_null() { self.clip_color_mode = None; }
+            else if let Some(mode @ ("type" | "label")) = val.as_str() {
+                self.clip_color_mode = Some(mode.to_owned());
+            }
+        }
+        if let Some(n) = num("timecodeSize", "timecode_size", 9.0, 48.0) {
+            self.timecode_size = Some(n);
+        }
+    }
+
+    /// [`Self::apply_patch`] that refuses a patch with an invalid
+    /// `columns` or `clipColors` instead of quietly skipping that part.
+    pub fn apply_checked(&mut self, p: &Value) -> Result<(), String> {
+        if let Some(val) = p.get("columns") {
+            timeline_columns(val)?;
+        }
+        if let Some(val) = p.get("clipColors").or_else(|| p.get("clip_colors")) {
+            clip_colors(val)?;
+        }
+        if let Some(val) = p.get("clipColorMode").or_else(|| p.get("clip_color_mode"))
+            && !val.is_null() && !matches!(val.as_str(), Some("type" | "label"))
+        {
+            return Err("clipColorMode must be type or label".into());
+        }
+        self.apply_patch(p);
+        Ok(())
     }
 
     pub fn to_camel_json(&self) -> Value {
@@ -713,10 +1148,17 @@ impl TimelineChromeOverride {
             "showModeSwitch": self.show_mode_switch.unwrap_or(true),
             "showCompTabs": self.show_comp_tabs.unwrap_or(true),
             "showEmptyPrompt": self.show_empty_prompt.unwrap_or(true),
-            "columns": self.columns,
+            "columns": self.effective_columns(),
             "showColumnHeaders": self.show_column_headers.unwrap_or(false),
             "showHeaders": self.show_headers.unwrap_or(effective_gutter > 0.5),
             "magneticStyle": self.magnetic_style.unwrap_or(false),
+            "beatGrid": self.beat_grid,
+            "trackHeaders": self.track_headers,
+            "linkedAudio": self.linked_audio.unwrap_or(false),
+            "rulerTimecode": self.ruler_timecode.unwrap_or(false),
+            "clipColors": self.clip_colors,
+            "clipColorMode": self.clip_color_mode.as_deref().unwrap_or("type"),
+            "timecodeSize": self.timecode_size,
         })
     }
 }
@@ -746,6 +1188,20 @@ pub struct EditorChromeState {
     pub timeline: TimelineChromeOverride,
     #[serde(default, alias = "floatingPanels", skip_serializing_if = "BTreeMap::is_empty")]
     pub floating_panels: BTreeMap<String, FloatingPanelRect>,
+    /// The interface's words renamed (`pm.chrome.strings`): whole words and
+    /// phrases as shown, to what this mod calls them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub strings: BTreeMap<String, String>,
+    /// Built-in panels this mod's extension panels stand in for
+    /// (`pm.panels.replace`): built-in id to the extension panel's id, put
+    /// back in place each time that panel starts.
+    #[serde(default, alias = "panelReplacements", skip_serializing_if = "BTreeMap::is_empty")]
+    pub panel_replacements: BTreeMap<String, String>,
+    /// The extensions this mod runs (its panels and background extensions):
+    /// on while it is, off when it is turned off or a page without it is
+    /// shown.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub extensions: std::collections::BTreeSet<String>,
 }
 
 impl EditorChromeState {
@@ -848,6 +1304,8 @@ pub struct EditorControlPlane {
     #[serde(default)]
     pub workspaces: Vec<Value>,
     pub active_workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_workspace_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_trash: Vec<String>,
     #[serde(default, skip_serializing_if = "ControlStyleRegistry::is_empty")]
@@ -871,6 +1329,7 @@ impl Default for EditorControlPlane {
             keymap: Keymap::default(),
             workspaces,
             active_workspace_id,
+            default_workspace_id: None,
             workspace_trash: Vec::new(),
             controls: ControlStyleRegistry::default(),
         }
@@ -1185,13 +1644,13 @@ impl EditorControlPlane {
 
     /// Activates workspace `id` (or built-in preset if not yet stored).
     pub fn activate_workspace(&mut self, id: &str) -> Result<Value, String> {
-        let record = self
+        let mut record = self
             .get_workspace(id)
             .ok_or_else(|| format!("Unknown workspace: {id}"))?;
         if !workspace::usable(&record) {
             return Err(format!("Workspace {id} has no usable docks"));
         }
-        let resolved_id = workspace::record_id(&record).unwrap_or(id);
+        let resolved_id = workspace::record_id(&record).unwrap_or(id).to_owned();
         if let Some(mod_val) = record.get("interfaceMod").filter(|v| !v.is_null()) {
             let bundle: crate::interface_mod::PersistedInterfaceMod =
                 serde_json::from_value(mod_val.clone())
@@ -1202,18 +1661,27 @@ impl EditorControlPlane {
                 let _ = self.restore_ui_snapshot(&snap);
                 return Err(err);
             }
+            carry_timeline_chrome(&mut record, &bundle.chrome.timeline);
             if self.chrome.floating_panels.is_empty() {
                 self.chrome.floating_panels = workspace::floating_panels(&record);
             }
         } else {
             let snap = self.capture_ui_snapshot();
+            // Leaving a page whose mod set the keys: Powermove's own keys
+            // come back with Powermove's own interface.
+            let leaving_mod = self
+                .get_workspace(&self.active_workspace_id.clone())
+                .is_some_and(|r| r.get("interfaceMod").is_some_and(|m| !m.is_null()));
+            if leaving_mod {
+                self.keymap = keymap::Keymap::default();
+            }
             let reset_result = (|| -> Result<(), String> {
                 if matches!(
-                    resolved_id,
+                    resolved_id.as_str(),
                     "after-effects" | "premiere-pro" | "davinci-resolve" | "final-cut-pro"
                 ) {
                     let (theme_preset, controls, headers, toolbar, timeline) =
-                        preset_chrome_and_styles(resolved_id)?;
+                        preset_chrome_and_styles(&resolved_id)?;
                     theme::set_override(theme_preset.clone()).map_err(|e| e.0)?;
                     self.theme = theme_preset;
                     self.controls = controls;
@@ -1238,9 +1706,13 @@ impl EditorControlPlane {
                 return Err(err);
             }
         }
+        if let Some(timeline) = record.pointer("/chrome/timeline") {
+            self.chrome.timeline.apply_patch(timeline);
+        }
+        self.write_workspace_timeline(&mut record);
         self.upsert_record(record.clone());
         self.layout = workspace::layout(&record);
-        self.active_workspace_id = resolved_id.to_owned();
+        self.active_workspace_id = resolved_id;
         self.maximized_panel = None;
         Ok(record)
     }
@@ -1292,18 +1764,96 @@ impl EditorControlPlane {
         });
         let mut record = workspace::write(&l, &base);
         workspace::write_floating_panels(&mut record, &self.chrome.floating_panels);
+        // A workspace made from a customised interface keeps its look:
+        // activating it puts that look on, where a workspace with no look
+        // of its own resets to stock (an agent's mash made then saved as a
+        // workspace stays on when it switches to it).
+        self.capture_interface(&mut record)?;
         self.upsert_record(record.clone());
         Ok(record)
     }
 
-    /// Updates an existing workspace record's `name` or `layout` fields.
+    /// Puts the interface as it is now (theme, keys, chrome, control styles)
+    /// on `record`, so activating the workspace puts it back on; a stock
+    /// interface leaves the record with no look of its own.
+    fn capture_interface(&self, record: &mut Value) -> Result<(), String> {
+        let current = crate::interface_mod::PersistedInterfaceMod::from_control_plane(self);
+        let stock = current.theme.is_none()
+            && current.keymap.is_none()
+            && current.controls == ControlStyleRegistry::default()
+            && current.chrome == EditorChromeState {
+                floating_panels: current.chrome.floating_panels.clone(),
+                ..EditorChromeState::default()
+            };
+        if stock {
+            if let Some(map) = record.as_object_mut() {
+                map.remove("interfaceMod");
+            }
+        } else {
+            record["interfaceMod"] = serde_json::to_value(&current).map_err(|e| e.to_string())?;
+            carry_timeline_chrome(record, &current.chrome.timeline);
+        }
+        Ok(())
+    }
+
+    /// A page that already carries an interface of its own (a mash's page,
+    /// captured with `captureInterface`) takes the interface as it is now,
+    /// so a later change on that page (taller tracks, a key) is still there
+    /// when the person comes back to it. Built-in workspaces never change.
+    /// Answers whether the active page took it.
+    pub fn recapture_active_page(&mut self) -> bool {
+        let Some(mut record) = self.get_workspace(&self.active_workspace_id.clone()) else {
+            return false;
+        };
+        if record.get("builtin").and_then(Value::as_bool) == Some(true)
+            || record.get("interfaceMod").is_none_or(Value::is_null)
+        {
+            return false;
+        }
+        let before = record.clone();
+        if self.capture_interface(&mut record).is_err() || record == before {
+            return false;
+        }
+        self.upsert_record(record);
+        true
+    }
+
+    /// Updates an existing workspace record's `name` or `layout` fields, and
+    /// with `captureInterface: true` puts the interface as it is now on it
+    /// (a mash's pages, made before the page bar that switches between
+    /// them, all keep the mash).
     pub fn update_workspace(&mut self, id: &str, patch: &Value) -> Result<Value, String> {
         let mut record = self
             .get_workspace(id)
             .ok_or_else(|| format!("Unknown workspace: {id}"))?;
+        if patch.get("captureInterface").and_then(Value::as_bool) == Some(true) {
+            if record.get("builtin").and_then(Value::as_bool) == Some(true) {
+                return Err(format!(
+                    "{} is built in and keeps Powermove's interface: create a workspace for the page",
+                    workspace::record_name(&record)
+                ));
+            }
+            self.capture_interface(&mut record)?;
+        }
         if let Some(name) = patch.get("name").and_then(Value::as_str) {
             let valid = crate::layout::layout_name(name).map_err(|e| e.to_string())?;
             record["name"] = json!(valid);
+        }
+        if let Some(starters) = patch.get("agentStarters") {
+            if record.get("builtin").and_then(Value::as_bool) == Some(true) {
+                return Err(format!(
+                    "{} is built in and keeps Powermove's Agent suggestions: create a workspace for the page",
+                    workspace::record_name(&record)
+                ));
+            }
+            match agent_starters(starters)? {
+                Some(starters) => record["agentStarters"] = starters,
+                None => {
+                    if let Some(map) = record.as_object_mut() {
+                        map.remove("agentStarters");
+                    }
+                }
+            }
         }
         if patch.get("layout").is_some() {
             let mut l = workspace::layout(&record);
@@ -1496,7 +2046,8 @@ impl EditorControlPlane {
             self.chrome.timeline = timeline;
             self.chrome.floating_panels.clear();
             self.active_workspace_id = self.layout.workspace.clone();
-            if let Some(record) = workspace::named_preset_record(preset_id) {
+            if let Some(mut record) = workspace::named_preset_record(preset_id) {
+                self.write_workspace_timeline(&mut record);
                 self.upsert_record(record);
             }
             self.sync_active_record();
@@ -1750,6 +2301,17 @@ impl EditorControlPlane {
             } else {
                 self.workspaces.push(record);
             }
+        }
+    }
+
+    // Workspace changes commit the full record atomically. Do not rely on a
+    // second timeline-only write arriving after the new layout is activated.
+    fn write_workspace_timeline(&self, record: &mut Value) {
+        if !self.chrome.timeline.is_empty() {
+            if !record["chrome"].is_object() {
+                record["chrome"] = json!({});
+            }
+            record["chrome"]["timeline"] = self.chrome.timeline.to_camel_json();
         }
     }
 
@@ -2062,6 +2624,34 @@ fn final_cut_pro_timeline() -> TimelineChromeOverride {
     }
 }
 
+
+/// A page's own Agent suggestions: up to three `{ label, prompt }`, a short
+/// label (at most 28 characters, it is a button) and the prompt it sends.
+/// `null` or `[]` gives the page Powermove's own suggestions back.
+fn agent_starters(value: &Value) -> Result<Option<Value>, String> {
+    let shape = "agentStarters is up to three { label, prompt }: a label of at most 28 characters and the prompt it sends";
+    if value.is_null() {
+        return Ok(None);
+    }
+    let list = value.as_array().ok_or(shape)?;
+    if list.is_empty() {
+        return Ok(None);
+    }
+    if list.len() > 3 {
+        return Err(shape.into());
+    }
+    let mut out = vec![];
+    for item in list {
+        let label = item.get("label").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let prompt = item.get("prompt").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if label.is_empty() || prompt.is_empty() || label.chars().count() > 28 || prompt.chars().count() > 600 {
+            return Err(shape.into());
+        }
+        out.push(json!([label, prompt]));
+    }
+    Ok(Some(Value::Array(out)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2121,6 +2711,175 @@ mod tests {
                 .window,
             0x1D1D1D
         );
+    }
+
+    /// A mash applied before its workspace is made survives switching to
+    /// that workspace; a built-in workspace still resets to stock.
+    #[test]
+    fn a_workspace_made_from_a_customised_interface_keeps_its_look() {
+        let mut plane = EditorControlPlane::default();
+        let mut timeline = plane.chrome.timeline.clone();
+        timeline.apply_patch(&json!({ "magneticStyle": true, "clipRadius": 6 }));
+        plane.chrome.timeline = timeline.clone();
+        let mut header = PanelHeaderOverride::default();
+        header.title = Some("Libraries".into());
+        plane.chrome.panel_headers.insert("assets".into(), header);
+        let created = plane.create_workspace("AE × FCP", None).unwrap();
+        let id = workspace::record_id(&created).unwrap().to_owned();
+        assert!(created.get("interfaceMod").is_some());
+        assert_eq!(
+            created["chrome"]["timeline"]["magneticStyle"],
+            json!(true),
+            "the record the project's workspace becomes carries the timeline's chrome"
+        );
+        plane.activate_workspace(&id).unwrap();
+        assert_eq!(plane.chrome.timeline.to_camel_json(), timeline.to_camel_json());
+        assert_eq!(
+            plane.chrome.panel_headers["assets"].title.as_deref(),
+            Some("Libraries")
+        );
+        plane.activate_workspace("design").unwrap();
+        assert_eq!(plane.chrome.timeline.to_camel_json(), TimelineChromeOverride::default().to_camel_json());
+        plane.activate_workspace(&id).unwrap();
+        assert_eq!(plane.chrome.timeline.to_camel_json(), timeline.to_camel_json(), "back on it, the look returns");
+        // A stock interface makes a workspace with no look of its own.
+        let mut stock = EditorControlPlane::default();
+        let plain = stock.create_workspace("Plain", None).unwrap();
+        assert!(plain.get("interfaceMod").is_none());
+    }
+
+    /// Leaving a mod's page for a plain one leaves none of the mod running:
+    /// its words, the built-ins its extensions stand in for, the extensions
+    /// it owns and its keys; coming back brings all of them back.
+    #[test]
+    fn leaving_a_mods_page_turns_the_whole_mod_off() {
+        let mut plane = EditorControlPlane::default();
+        plane.chrome.strings.insert("Layer".into(), "Clip".into());
+        plane.chrome.panel_replacements.insert("timeline".into(), "fcp-timeline".into());
+        plane.chrome.extensions.insert("fcp-keys".into());
+        plane.keymap = keymap::Keymap { preset: "final-cut-pro".into(), bindings: vec![] };
+        let created = plane.create_workspace("Final Cut", None).unwrap();
+        let id = workspace::record_id(&created).unwrap().to_owned();
+        plane.activate_workspace(&id).unwrap();
+        plane.activate_workspace("design").unwrap();
+        assert!(plane.chrome.strings.is_empty());
+        assert!(plane.chrome.panel_replacements.is_empty());
+        assert!(plane.chrome.extensions.is_empty());
+        assert_eq!(plane.keymap, keymap::Keymap::default(), "Powermove's own keys");
+        plane.activate_workspace(&id).unwrap();
+        assert_eq!(plane.chrome.panel_replacements["timeline"], "fcp-timeline");
+        assert!(plane.chrome.extensions.contains("fcp-keys"));
+        assert_eq!(plane.chrome.strings["Layer"], "Clip");
+    }
+
+    /// A change on a page that carries its own interface stays with it; a
+    /// built-in or plain page is never rewritten.
+    #[test]
+    fn a_later_change_on_a_captured_page_stays_with_it() {
+        let mut plane = EditorControlPlane::default();
+        let page = plane.create_workspace("Edit page", None).unwrap();
+        let page = workspace::record_id(&page).unwrap().to_owned();
+        plane.activate_workspace(&page).unwrap();
+        assert!(!plane.recapture_active_page(), "a plain page has no interface to keep");
+        let mut timeline = plane.chrome.timeline.clone();
+        timeline.apply_patch(&json!({ "showColumnHeaders": true }));
+        plane.chrome.timeline = timeline;
+        plane.update_workspace(&page, &json!({ "captureInterface": true })).unwrap();
+        let mut taller = plane.chrome.timeline.clone();
+        taller.apply_patch(&json!({ "rowHeight": 48 }));
+        plane.chrome.timeline = taller.clone();
+        assert!(plane.recapture_active_page());
+        plane.activate_workspace("design").unwrap();
+        assert!(!plane.recapture_active_page(), "built-in");
+        plane.activate_workspace(&page).unwrap();
+        assert_eq!(plane.chrome.timeline.to_camel_json(), taller.to_camel_json(), "the taller tracks came back with the page");
+    }
+
+    /// A mash's pages, made before the look and the page bar that switches
+    /// between them, take the look afterwards and keep it as they switch.
+    #[test]
+    fn pages_made_before_the_mash_take_it_when_captured() {
+        let mut plane = EditorControlPlane::default();
+        let edit = plane.create_workspace("Edit page", None).unwrap();
+        let motion = plane.create_workspace("Motion page", None).unwrap();
+        let (edit, motion) = (
+            workspace::record_id(&edit).unwrap().to_owned(),
+            workspace::record_id(&motion).unwrap().to_owned(),
+        );
+        let mut timeline = plane.chrome.timeline.clone();
+        timeline.apply_patch(&json!({ "showColumnHeaders": true }));
+        plane.chrome.timeline = timeline.clone();
+        // Before the capture, switching pages drops the look.
+        plane.activate_workspace(&motion).unwrap();
+        assert_eq!(plane.chrome.timeline.to_camel_json(), TimelineChromeOverride::default().to_camel_json());
+        plane.chrome.timeline = timeline.clone();
+        for id in [&edit, &motion] {
+            let record = plane.update_workspace(id, &json!({ "captureInterface": true })).unwrap();
+            assert!(record.get("interfaceMod").is_some());
+        }
+        plane.activate_workspace(&edit).unwrap();
+        assert_eq!(plane.chrome.timeline.to_camel_json(), timeline.to_camel_json());
+        plane.activate_workspace(&motion).unwrap();
+        assert_eq!(plane.chrome.timeline.to_camel_json(), timeline.to_camel_json(), "the look holds across the pages");
+        // A built-in workspace keeps Powermove's own interface.
+        assert!(plane.update_workspace("design", &json!({ "captureInterface": true })).is_err());
+    }
+
+    /// A saved choice of tools or columns keeps what it chose, and anything
+    /// an update added since (not in what the choice knew of) shows too.
+    #[test]
+    fn what_an_update_adds_shows_beside_a_saved_choice() {
+        let mut tb = ToolbarOverride::default();
+        tb.apply_patch(&json!({ "toolSegments": ["select", "text"] })).unwrap();
+        assert_eq!(tb.effective_tool_segments().unwrap(), vec!["toolSelect", "toolText"]);
+        // As if saved before the Rotate tool shipped.
+        tb.known_tools = Some(tb.known_tools.clone().unwrap().into_iter().filter(|t| t != "toolRotate").collect());
+        assert_eq!(tb.effective_tool_segments().unwrap(), vec!["toolSelect", "toolText", "toolRotate"]);
+        // A choice saved before choices were recorded knew the tools of then.
+        tb.known_tools = None;
+        assert_eq!(tb.effective_tool_segments().unwrap(), vec!["toolSelect", "toolText"]);
+
+        let mut tl = TimelineChromeOverride::default();
+        tl.apply_patch(&json!({ "columns": ["visibility", "lock"] }));
+        assert_eq!(tl.effective_columns().unwrap(), vec!["visibility", "lock"]);
+        tl.known_columns = Some(tl.known_columns.clone().unwrap().into_iter().filter(|c| c != "label").collect());
+        assert_eq!(tl.effective_columns().unwrap(), vec!["visibility", "lock", "label"]);
+        assert_eq!(tl.to_camel_json()["columns"], json!(["visibility", "lock", "label"]));
+    }
+
+    #[test]
+    fn a_beat_grid_is_kept_sorted_and_removed_by_null() {
+        let mut timeline = TimelineChromeOverride::default();
+        timeline.apply_patch(&json!({ "beatGrid": { "beats": [1.5, 0.5, 1.0, -1, 1.0], "downbeats": [0.5] } }));
+        let grid = timeline.beat_grid.clone().unwrap();
+        assert_eq!(grid.beats, vec![0.5, 1.0, 1.5]);
+        assert_eq!(timeline.to_camel_json()["beatGrid"]["downbeats"], json!([0.5]));
+        timeline.apply_patch(&json!({ "beatGrid": null }));
+        assert!(timeline.beat_grid.is_none());
+    }
+
+    #[test]
+    fn a_page_keeps_its_own_agent_suggestions() {
+        let mut plane = EditorControlPlane::default();
+        let page = plane.create_workspace("Color page", None).unwrap();
+        let page = workspace::record_id(&page).unwrap().to_owned();
+        let starters = json!([{ "label": "Match these shots", "prompt": "Match the grade of every shot to the hero shot" }]);
+        let record = plane.update_workspace(&page, &json!({ "agentStarters": starters })).unwrap();
+        assert_eq!(
+            record["agentStarters"],
+            json!([["Match these shots", "Match the grade of every shot to the hero shot"]])
+        );
+        // Too many, an over-long label or a missing prompt is refused.
+        let long = json!([{ "label": "A label far too long to fit on a button", "prompt": "x" }]);
+        assert!(plane.update_workspace(&page, &json!({ "agentStarters": long })).is_err());
+        assert!(plane.update_workspace(&page, &json!({ "agentStarters": [{ "label": "Go" }] })).is_err());
+        let four = json!([{ "label": "a", "prompt": "a" }, { "label": "b", "prompt": "b" },
+            { "label": "c", "prompt": "c" }, { "label": "d", "prompt": "d" }]);
+        assert!(plane.update_workspace(&page, &json!({ "agentStarters": four })).is_err());
+        // null gives Powermove's own back; a built-in page keeps them.
+        let record = plane.update_workspace(&page, &json!({ "agentStarters": null })).unwrap();
+        assert!(record.get("agentStarters").is_none());
+        assert!(plane.update_workspace("design", &json!({ "agentStarters": starters })).is_err());
     }
 
     #[test]
@@ -2855,6 +3614,8 @@ mod tests {
         assert_eq!(plane.chrome.timeline.magnetic_style, Some(true));
         assert_eq!(plane.chrome.timeline.to_camel_json()["gutterWidth"], json!(0.0));
         assert_eq!(plane.chrome.timeline.to_camel_json()["showHeaders"], json!(false));
+        let record = plane.get_workspace("final-cut-pro").unwrap();
+        assert_eq!(record["chrome"]["timeline"], plane.chrome.timeline.to_camel_json());
         assert_eq!(
             plane.chrome.toolbar.item_overrides["export"].icon.as_deref(),
             Some("square.and.arrow.up")
@@ -2890,5 +3651,105 @@ mod tests {
             tb.item_overrides["export"].tooltip.as_deref(),
             Some("Share")
         );
+    }
+}
+
+#[cfg(test)]
+mod timeline_chrome_checks {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unknown_columns_are_an_error_not_a_silent_drop() {
+        assert_eq!(
+            timeline_columns(&json!(["eye", "3d", "mode", "shy", "mblur", "label"])).unwrap(),
+            Some(
+                ["visibility", "threeD", "blendMode", "shy", "motionBlur", "label"]
+                    .map(str::to_owned)
+                    .to_vec()
+            )
+        );
+        let err = timeline_columns(&json!(["label", "trkMat"])).unwrap_err();
+        assert!(err.contains("\"trkMat\"") && err.contains("motionBlur"), "{err}");
+        assert_eq!(timeline_columns(&Value::Null).unwrap(), None);
+
+        let mut tl = TimelineChromeOverride::default();
+        assert!(tl.apply_checked(&json!({"columns":["fx"], "rowHeight": 30})).is_err());
+        assert_eq!(tl, TimelineChromeOverride::default(), "a refused patch changes nothing");
+    }
+
+    #[test]
+    fn clip_colours_and_timecode_size_round_trip() {
+        let mut tl = TimelineChromeOverride::default();
+        tl.apply_checked(&json!({"clipColors":{"Text":"#A0A0FF","video":"2f6fb0"},"timecodeSize":22}))
+            .unwrap();
+        let out = tl.to_camel_json();
+        assert_eq!(out["clipColors"], json!({"text":"#a0a0ff","video":"#2f6fb0"}));
+        assert_eq!(out["timecodeSize"], json!(22.0));
+        assert_eq!(out["clipColorMode"], json!("type"));
+        tl.apply_checked(&json!({"clipColorMode":"label"})).unwrap();
+        assert_eq!(tl.to_camel_json()["clipColorMode"], "label");
+        assert!(tl.apply_checked(&json!({"clipColorMode":"other"})).is_err());
+        assert_eq!(tl.to_camel_json()["clipColorMode"], "label");
+        tl.apply_checked(&json!({"clipColorMode":null})).unwrap();
+        assert_eq!(tl.to_camel_json()["clipColorMode"], "type");
+        assert!(tl.apply_checked(&json!({"clipColors":{"text":"blue"}})).is_err());
+        assert!(tl.apply_checked(&json!({"clipColors":{"bogus":"#ffffff"}})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod title_chrome_checks {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn home_project_title_and_menu_patch_merge_reset_and_validate() {
+        let mut tb = ToolbarOverride::default();
+        tb.apply_patch(&json!({"home":{"icon":"star","tooltip":"Library"}})).unwrap();
+        tb.apply_patch(&json!({"home":{"command":"timeline.toggleSnapping"}})).unwrap();
+        let home = tb.home.clone().unwrap();
+        assert_eq!(home.icon.as_deref(), Some("star"), "a later patch merges, it doesn't replace");
+        assert_eq!(home.command.as_deref(), Some("timeline.toggleSnapping"));
+        tb.apply_patch(&json!({"home":{"icon":null}})).unwrap();
+        assert_eq!(tb.home.as_ref().unwrap().icon, None, "a null field resets that field");
+        tb.apply_patch(&json!({"home":null})).unwrap();
+        assert_eq!(tb.home, None, "null resets the whole setting");
+
+        let err = tb.apply_patch(&json!({"home":{"colour":"red"}})).unwrap_err();
+        assert!(err.contains("colour") && err.contains("icon"), "{err}");
+        assert!(tb.apply_patch(&json!({"home":{"command":"settings.open"}})).is_err(), "protected commands are refused");
+
+        tb.apply_patch(&json!({"projectTitle":{"showSubtitle":false,"showChevron":false}})).unwrap();
+        assert_eq!(tb.project_title.as_ref().unwrap().show_subtitle, Some(false));
+
+        tb.apply_patch(&json!({"projectMenu":{"items":[
+            {"builtin":"projectSettings"},{"separator":true},{"label":"Snap","command":"timeline.toggleSnapping"},{"builtin":"close"}
+        ],"recentCount":3}})).unwrap();
+        assert_eq!(tb.project_menu.as_ref().unwrap().items.as_ref().unwrap().len(), 4);
+        let err = tb.apply_patch(&json!({"projectMenu":{"items":[{"builtin":"quit"}]}})).unwrap_err();
+        assert!(err.contains("projectSettings"), "unknown builtins list the valid ones: {err}");
+        assert!(tb.apply_patch(&json!({"projectMenu":{"recentCount":20}})).is_err());
+        assert!(tb.apply_patch(&json!({"projectMenu":{"items":[{"label":"x","command":"auth.login"}]}})).is_err());
+        assert_eq!(tb.project_menu.as_ref().unwrap().recent_count, Some(3), "a refused patch changes nothing");
+
+        let out = tb.to_camel_json();
+        assert_eq!(out["projectTitle"]["showChevron"], json!(false));
+        assert_eq!(out["projectMenu"]["recentCount"], json!(3));
+        // Persisted form round-trips.
+        let back: ToolbarOverride = serde_json::from_value(serde_json::to_value(&tb).unwrap()).unwrap();
+        assert_eq!(back, tb);
+    }
+
+    #[test]
+    fn the_settings_gear_can_lose_its_glass_but_never_hide() {
+        let mut tb = ToolbarOverride::default();
+        tb.apply_patch(&json!({"settings":{"glass":false}})).unwrap();
+        assert_eq!(tb.settings.as_ref().unwrap().glass, Some(false));
+        for bad in [json!({"settings":{"visible":false}}), json!({"settings":{"hidden":true}}), json!({"hidden":["settings"]})] {
+            let err = tb.apply_patch(&bad).unwrap_err();
+            assert!(err.to_lowercase().contains("settings"), "{err}");
+        }
+        assert_eq!(tb.to_camel_json()["settings"]["glass"], json!(false));
     }
 }

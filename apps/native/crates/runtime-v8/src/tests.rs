@@ -898,6 +898,11 @@ fn pending_fetch_capacity_is_attributed_and_released_on_abort() {
         &r,
         "globalThis.abort=new AbortController();globalThis.pending=fetch('https://example.test/',{signal:abort.signal}).catch(e=>e.name);'started'",
     );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while f.host.starts.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(3));
+    }
     let measured = wait(r.measure().unwrap()).unwrap();
     assert_eq!(measured[0].memory.fetch_reserved_bytes, 1024 * 1024);
     assert_eq!(measured[0].memory.engine_reserved_bytes, 0);
@@ -908,6 +913,12 @@ fn pending_fetch_capacity_is_attributed_and_released_on_abort() {
             .fetch_reserved_bytes,
         0
     );
+    // Worker cancellation is asynchronous even after the promise rejects.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while f.host.cancels.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(3));
+    }
     assert_eq!(f.host.cancels.load(Ordering::Relaxed), 1);
     close(&r);
 }
@@ -1173,6 +1184,7 @@ fn builtin_panel_memory_failure_wakes_the_host_without_a_ticket() {
                         let _ = tx.send(());
                     }
                 })),
+                None,
             )
             .unwrap()
     };
@@ -1406,6 +1418,13 @@ fn large_allocation_child() {
             c.limits.heap_bytes = 16 * 1024 * 1024;
             c.limits.initial_heap_bytes = 16 * 1024 * 1024;
         }
+        #[cfg(windows)]
+        if matches!(case.as_str(), "account" | "fits") {
+            // Windows V8 uses uncompressed eight-byte tagged slots; leave grace
+            // around the same 8M-element array while keeping the admission budget
+            // unchanged.
+            c.limits.heap_bytes = 128 * 1024 * 1024;
+        }
         c.admission = Admission::new(budget);
         c.watchdog.prompt = Duration::from_secs(2);
     });
@@ -1425,8 +1444,9 @@ fn large_allocation_child() {
         "two" => {
             "globalThis.a=new Array(32*1024*1024).fill(123);globalThis.b=new Array(32*1024*1024).fill(7);a.length+b.length"
         }
-        // 32 MiB under a 64 MiB ceiling: past what a full account holds,
-        // or within one with room.
+        // 8M compressed slots are 32 MiB under a 64 MiB ceiling; uncompressed
+        // Windows slots are 64 MiB under a 128 MiB ceiling. Either is past what
+        // a full account holds, or within one with room.
         _ => "globalThis.a=new Array(8*1024*1024).fill(123);a.length",
     };
     let result = wait(big.eval(source).unwrap());
@@ -1601,7 +1621,7 @@ fn unmetered_operations_do_not_spend_the_engine_operation_quota() {
     engine.mode.store(3, Ordering::Relaxed);
     let f = fixture_with(|c| {
         c.engine = Some(engine.clone());
-        c.limits.max_host_ops = 4;
+        c.limits.max_engine_calls = 4;
     });
     let r = f.pool.realm(RealmKind::Compat).unwrap();
     assert_eq!(

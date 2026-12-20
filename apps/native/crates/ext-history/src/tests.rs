@@ -7,6 +7,21 @@ fn first() -> (&'static Author, &'static str) {
 fn edit() -> (&'static Author, &'static str) {
     (&YOU, "Edited on this Mac")
 }
+/// A stable platform fingerprint for permission state. Exact Unix modes are
+/// meaningful there; Windows exposes only the read-only attribute here.
+fn mode(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode()
+    }
+    #[cfg(windows)]
+    if meta.permissions().readonly() {
+        0o444
+    } else {
+        0o666
+    }
+}
 static APP: std::sync::LazyLock<Author> = std::sync::LazyLock::new(Author::app);
 static YOU: std::sync::LazyLock<Author> = std::sync::LazyLock::new(|| Author::person(None));
 
@@ -35,7 +50,7 @@ fn fingerprint(dir: &Path) -> BTreeMap<String, (Vec<u8>, u32, SystemTime)> {
             if meta.is_dir() {
                 out.insert(
                     format!("{path}/"),
-                    (vec![], meta.permissions().mode(), meta.modified().unwrap()),
+                    (vec![], mode(&meta), meta.modified().unwrap()),
                 );
                 walk(&entry.path(), &format!("{path}/"), out);
             } else {
@@ -50,7 +65,7 @@ fn fingerprint(dir: &Path) -> BTreeMap<String, (Vec<u8>, u32, SystemTime)> {
                         } else {
                             fs::read(entry.path()).unwrap()
                         },
-                        meta.permissions().mode(),
+                        mode(&meta),
                         meta.modified().unwrap(),
                     ),
                 );
@@ -103,8 +118,9 @@ fn migration_gives_plain_folders_one_first_version_and_writes_nothing_in_them() 
     no_history_inside(&root);
     // The history sits outside the folder and names it as its work tree.
     let config = fs::read_to_string(history.root().join("local~alpha/config")).unwrap();
+    let worktree = a.display().to_string().replace('\\', "\\\\");
     assert!(
-        config.contains(&format!("worktree = \"{}\"", a.display())),
+        config.contains(&format!("worktree = \"{worktree}\"")),
         "{config}"
     );
 
@@ -315,7 +331,14 @@ fn recording_never_creates_changes_or_deletes_a_file_in_an_extension_folder() {
     fs::create_dir_all(dev.join("node_modules/x")).unwrap();
     fs::write(dev.join("node_modules/x/a.js"), "x").unwrap();
     fs::write(dev.join(".index.tsx.pm-writing"), "keep").unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink("/nonexistent", dev.join("link")).unwrap();
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_file("/nonexistent", dev.join("link")) {
+        // Windows grants symbolic links only to elevated or developer-mode processes.
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+        assert_eq!(error.raw_os_error(), Some(ERROR_PRIVILEGE_NOT_HELD), "{error}");
+    }
     let before = (fingerprint(&plain), fingerprint(&dev));
     let history = History::new(profile.path());
     for _ in 0..2 {

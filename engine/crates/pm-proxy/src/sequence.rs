@@ -3,6 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -708,7 +709,7 @@ impl Drop for ChildGuard {
             return;
         }
         // SIGCONT lets a stopped VideoToolbox process exit on macOS.
-        unsafe { libc::kill(self.child.id() as i32, libc::SIGCONT) };
+        let _ = crate::pause::set(&self.child, false);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -767,172 +768,265 @@ fn transcode(
         "scale={}:{}:flags=lanczos:in_range=full:out_range=tv:out_color_matrix={matrix},setparams=field_mode=prog:range=tv:color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}",
         recipe.width, recipe.height,
     );
-    let mut command = Command::new(request.ffmpeg);
-    command.args([
-        "-hide_banner",
-        "-nostdin",
-        "-loglevel",
-        "error",
-        "-y",
-        "-framerate",
-        &rate,
-    ]);
-    command.arg("-start_number").arg("0").arg("-i").arg(pattern);
-    command.args([
-        "-frames:v",
-        &manifest.frames.len().to_string(),
-        "-an",
-        "-vf",
-        &scale,
-        "-fps_mode",
-        "passthrough",
-        "-enc_time_base",
-        "demux",
-        "-pix_fmt",
-    ]);
-    match recipe.codec() {
-        "prores_4444" => {
-            command.args([
-                "ayuv64le",
-                "-c:v",
-                "prores_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "4444",
-            ]);
-        }
-        "prores_proxy" => {
-            command.args([
-                "p216le",
-                "-c:v",
-                "prores_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "proxy",
-            ]);
-        }
-        "prores_lt" => {
-            command.args([
-                "p216le",
-                "-c:v",
-                "prores_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "lt",
-            ]);
-        }
-        "prores_hq" => {
-            command.args([
-                "p216le",
-                "-c:v",
-                "prores_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "hq",
-            ]);
-        }
-        "hevc_10" => {
-            command.args([
-                "p010le",
-                "-c:v",
-                "hevc_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "main10",
-                "-tag:v",
-                "hvc1",
-            ]);
-        }
-        _ => {
-            return Err(ProxyError::InvalidMedia(
-                "unknown sequence proxy codec".into(),
-            ));
-        }
-    }
-    command.args([
-        "-color_primaries",
-        primaries,
-        "-color_trc",
-        transfer,
-        "-colorspace",
-        matrix,
-        "-color_range",
-        "tv",
-        "-video_track_timescale",
-    ]);
-    command.arg(manifest.rate.num.to_string());
-    if let Some(signal) = hdr {
-        let name = if signal == Transfer::Hlg { "hlg" } else { "pq" };
+    let build_command = |_mf_hardware: Option<bool>| -> Result<Command> {
+        let mut command = Command::new(request.ffmpeg);
+        command.args([
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-framerate",
+            &rate,
+        ]);
         command
-            .arg("-metadata")
-            .arg(format!("{}={name}", pm_media::probe::color::HDR_FRAMES_TAG));
-    }
-    command.args(["-movflags", "+use_metadata_tags+write_colr", "-f", "mov"]);
-    command.arg(destination);
-    let log = NamedTempFile::new_in(request.store.root())?;
-    command
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(log.reopen()?));
-    let mut child = ChildGuard {
-        child: command.spawn()?,
-        finished: false,
+            .arg("-start_number")
+            .arg("0")
+            .arg("-i")
+            .arg(&pattern);
+        command.args([
+            "-frames:v",
+            &manifest.frames.len().to_string(),
+            "-an",
+            "-vf",
+            &scale,
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base",
+            "demux",
+            "-pix_fmt",
+        ]);
+        #[cfg(target_os = "macos")]
+        match recipe.codec() {
+            "prores_4444" => {
+                command.args([
+                    "ayuv64le",
+                    "-c:v",
+                    "prores_videotoolbox",
+                    "-allow_sw",
+                    "1",
+                    "-profile:v",
+                    "4444",
+                ]);
+            }
+            "prores_proxy" => {
+                command.args([
+                    "p216le",
+                    "-c:v",
+                    "prores_videotoolbox",
+                    "-allow_sw",
+                    "1",
+                    "-profile:v",
+                    "proxy",
+                ]);
+            }
+            "prores_lt" => {
+                command.args([
+                    "p216le",
+                    "-c:v",
+                    "prores_videotoolbox",
+                    "-allow_sw",
+                    "1",
+                    "-profile:v",
+                    "lt",
+                ]);
+            }
+            "prores_hq" => {
+                command.args([
+                    "p216le",
+                    "-c:v",
+                    "prores_videotoolbox",
+                    "-allow_sw",
+                    "1",
+                    "-profile:v",
+                    "hq",
+                ]);
+            }
+            "hevc_10" => {
+                command.args([
+                    "p010le",
+                    "-c:v",
+                    "hevc_videotoolbox",
+                    "-allow_sw",
+                    "1",
+                    "-profile:v",
+                    "main10",
+                    "-tag:v",
+                    "hvc1",
+                ]);
+            }
+            _ => {
+                return Err(ProxyError::InvalidMedia(
+                    "unknown sequence proxy codec".into(),
+                ));
+            }
+        }
+        #[cfg(windows)]
+        match recipe.codec() {
+            "prores_4444" => {
+                command.args([
+                    "yuva444p10le",
+                    "-c:v",
+                    "prores_ks",
+                    "-profile:v",
+                    "4444",
+                    "-vendor",
+                    "apl0",
+                    "-alpha_bits",
+                    "16",
+                ]);
+            }
+            "prores_proxy" => {
+                command.args([
+                    "yuv422p10le",
+                    "-c:v",
+                    "prores_ks",
+                    "-profile:v",
+                    "proxy",
+                    "-vendor",
+                    "apl0",
+                ]);
+            }
+            "prores_lt" => {
+                command.args([
+                    "yuv422p10le",
+                    "-c:v",
+                    "prores_ks",
+                    "-profile:v",
+                    "lt",
+                    "-vendor",
+                    "apl0",
+                ]);
+            }
+            "prores_hq" => {
+                command.args([
+                    "yuv422p10le",
+                    "-c:v",
+                    "prores_ks",
+                    "-profile:v",
+                    "hq",
+                    "-vendor",
+                    "apl0",
+                ]);
+            }
+            "hevc_10" => {
+                command.args(["p010le", "-c:v", "hevc_mf", "-bf", "0", "-tag:v", "hvc1"]);
+                if let Some(hardware) = _mf_hardware {
+                    command.args(["-hw_encoding", if hardware { "1" } else { "0" }]);
+                }
+            }
+            _ => {
+                return Err(ProxyError::InvalidMedia(
+                    "unknown sequence proxy codec".into(),
+                ));
+            }
+        }
+        command.args([
+            "-color_primaries",
+            primaries,
+            "-color_trc",
+            transfer,
+            "-colorspace",
+            matrix,
+            "-color_range",
+            "tv",
+            "-video_track_timescale",
+        ]);
+        command.arg(manifest.rate.num.to_string());
+        if let Some(signal) = hdr {
+            let name = if signal == Transfer::Hlg { "hlg" } else { "pq" };
+            command
+                .arg("-metadata")
+                .arg(format!("{}={name}", pm_media::probe::color::HDR_FRAMES_TAG));
+        }
+        command.args(["-movflags", "+use_metadata_tags+write_colr", "-f", "mov"]);
+        command.arg(destination);
+        Ok(command)
     };
-    let mut stopped = false;
-    let mut last_reason = None;
-    loop {
-        if request.control.cancel.load(Ordering::Relaxed) {
-            return Err(ProxyError::Cancelled);
-        }
-        if let Some(status) = child.child.try_wait()? {
-            child.finished = true;
-            if status.success() {
-                return Ok(());
-            }
-            let tail = fs::read_to_string(log.path()).unwrap_or_default();
-            let tail = tail
-                .chars()
-                .rev()
-                .take(2048)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect::<String>();
-            return Err(ProxyError::Codec(format!("{status}: {tail}")));
-        }
-        let reason = if !disk_ok(
-            request.store.root(),
-            disk_space,
-            estimated_output_bytes(recipe, manifest.frames.len() as u64)
-                .saturating_sub(fs::metadata(destination).map_or(0, |m| m.len())),
-        )? {
-            Some(PauseReason::LowDisk)
-        } else if (request.control.pause)() {
-            Some(PauseReason::InteractiveWork)
-        } else {
-            None
+
+    let run = |command: &mut Command| -> Result<()> {
+        let log = NamedTempFile::new_in(request.store.root())?;
+        command
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log.reopen()?));
+        let mut child = ChildGuard {
+            child: command.spawn()?,
+            finished: false,
         };
-        if reason != last_reason {
-            (request.control.on_pause)(reason);
-            last_reason = reason;
-        }
-        if stopped != reason.is_some() {
-            let signal = if reason.is_some() {
-                libc::SIGSTOP
-            } else {
-                libc::SIGCONT
-            };
-            if unsafe { libc::kill(child.child.id() as i32, signal) } != 0 {
-                return Err(std::io::Error::last_os_error().into());
+        let mut stopped = false;
+        let mut last_reason = None;
+        loop {
+            if request.control.cancel.load(Ordering::Relaxed) {
+                return Err(ProxyError::Cancelled);
             }
-            stopped = reason.is_some();
+            if let Some(status) = child.child.try_wait()? {
+                child.finished = true;
+                if status.success() {
+                    return Ok(());
+                }
+                let tail = fs::read_to_string(log.path()).unwrap_or_default();
+                let tail = tail
+                    .chars()
+                    .rev()
+                    .take(2048)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>();
+                return Err(ProxyError::Codec(format!("{status}: {tail}")));
+            }
+            let reason = if !disk_ok(
+                request.store.root(),
+                disk_space,
+                estimated_output_bytes(recipe, manifest.frames.len() as u64)
+                    .saturating_sub(fs::metadata(destination).map_or(0, |m| m.len())),
+            )? {
+                Some(PauseReason::LowDisk)
+            } else if (request.control.pause)() {
+                Some(PauseReason::InteractiveWork)
+            } else {
+                None
+            };
+            if reason != last_reason {
+                (request.control.on_pause)(reason);
+                last_reason = reason;
+            }
+            if stopped != reason.is_some() {
+                crate::pause::set(&child.child, reason.is_some())?;
+                stopped = reason.is_some();
+            }
+            thread::sleep(Duration::from_millis(200));
         }
-        thread::sleep(Duration::from_millis(200));
+    };
+
+    // Media Foundation's hardware HEVC encoder does not cover every size or
+    // profile. Try it first, then the synchronous software encoder.
+    #[cfg(windows)]
+    let attempts: &[Option<bool>] = if recipe.codec() == "hevc_10" {
+        &[Some(true), Some(false)]
+    } else {
+        &[None]
+    };
+    #[cfg(not(windows))]
+    let attempts: &[Option<bool>] = &[None];
+
+    let mut failures = Vec::new();
+    for &hardware in attempts {
+        let mut command = build_command(hardware)?;
+        match run(&mut command) {
+            Ok(()) => return Ok(()),
+            Err(ProxyError::Codec(error)) if attempts.len() > 1 => {
+                let encoder = if hardware == Some(true) {
+                    "hardware"
+                } else {
+                    "software"
+                };
+                failures.push(format!("{encoder}: {error}"));
+            }
+            Err(error) => return Err(error),
+        }
     }
+    Err(ProxyError::Codec(failures.join("; ")))
 }
 
 fn probe(ffprobe: &Path, path: &Path) -> Result<Value> {
@@ -1131,4 +1225,12 @@ mod color_tests {
         assert!(pq_code(4.0) > pq_code(1.0));
         assert!((source_linear(Transfer::Pq, pq_code(4.0)) - 4.0).abs() < 1e-9);
     }
+}
+
+/// The staged frame names the source frame: a hard link on Windows (a
+/// symbolic link needs Developer Mode or elevation there), a copy across
+/// volumes.
+#[cfg(windows)]
+fn symlink(from: &Path, to: std::path::PathBuf) -> std::io::Result<()> {
+    std::fs::hard_link(from, &to).or_else(|_| std::fs::copy(from, &to).map(|_| ()))
 }

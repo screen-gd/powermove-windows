@@ -4,6 +4,8 @@
 //! No sample waits on V8, and the main thread never waits on the kernel.
 #[path = "timeline_audio.rs"]
 mod audio;
+#[path = "timeline_easing.rs"]
+mod easing;
 use crate::v4_view::{Outline, TimelineOutline};
 use gpui::{prelude::*, *};
 use pm_design::{ControlStyleRegistry, ResolvedControlStyle, Tokens};
@@ -377,6 +379,12 @@ struct Built {
 }
 /// Audio originals by asset id, for waveforms.
 type Sources = Arc<BTreeMap<String, PathBuf>>;
+struct ActiveGraphHandle {
+    key: String,
+    side: pm_kernel::commands::keyframes::EaseSide,
+    motion: crate::infinite_drag::HandleMotion,
+}
+
 struct Press {
     origin: Point<Pixels>,
     spec: Option<Spec>,
@@ -612,6 +620,8 @@ pub struct TimelineSurface {
     project: String,
     tokens: Tokens,
     controls: ControlStyleRegistry,
+    clip_styles: Arc<pm_panel_timeline::render::ClipStyles>,
+    clip_style_scope: Option<(u64, Option<String>)>,
     delegate: Rc<dyn Delegate>,
     outline: Rc<Outline>,
     client: Option<TimelineClient>,
@@ -661,8 +671,9 @@ pub struct TimelineSurface {
     graph_axis: bool,
     /// Graph element currently hovered under an idle pointer.
     graph_hover: Option<graph_render::GraphHit>,
+    quick_ease: easing::QuickEase,
     /// Graph Bézier handle currently pressed or being dragged.
-    graph_active_handle: Option<(String, pm_kernel::commands::keyframes::EaseSide)>,
+    graph_active_handle: Option<ActiveGraphHandle>,
     /// The drag readout's text and where the pointer is (surface points).
     readout: Option<(String, f64, f64)>,
     frame: Option<Arc<Frame>>,
@@ -708,6 +719,9 @@ pub struct TimelineSurface {
     /// The panel's whole body: `bounds` (the ruler and the rows) and the
     /// bottom bar under them.
     body: Bounds<Pixels>,
+    /// Points of the ruler that the column headers' band takes
+    /// (`builtins::column_header_band`): the bottom bar keeps its own height.
+    pub(crate) header_band: f32,
     show_footer: bool,
     show_zoom_slider: bool,
     /// The part of the bottom bar or the row thumb under the pointer or held.
@@ -785,8 +799,10 @@ pub struct TimelineSurface {
     review_mark: Option<String>,
     review_motion: pm_shell::motion::Motion<u64>,
     /// The change bar: the toolbar's glass pill, while a review waits.
+    #[cfg(target_os = "macos")]
     glass_bar: Option<(Entity<pm_shell::glass_bar::GlassBar>, Subscription, f32)>,
     /// The card under an opened cut, in the change bar's glass.
+    #[cfg(target_os = "macos")]
     ghost_glass: Option<(Entity<pm_shell::glass_bar::GlassBar>, Subscription)>,
     /// Tracks mode: live target-track badge shown beside pointer during a vertical clip drag.
     track_pill: Option<(String, f64, f64)>,
@@ -808,7 +824,26 @@ const END_ROOM: f64 = 48.;
 /// The room a fitted view leaves after the composition's end (v1
 /// `frameView`), so the last strips' ends stand clear of the row scroller.
 const FIT_ROOM: f64 = 40.;
+
+/// A view fitted to the entire composition follows its available width.
+/// A person who zoomed or scrolled away from Fit keeps their working view.
+fn fitted_pps(width: f64, column: f64, duration: f64) -> Option<f64> {
+    (width > 0. && duration > 0.).then(|| {
+        (((width - column).max(1.) - FIT_ROOM).max(1.) / duration).clamp(PPS.0, PPS.1)
+    })
+}
+
+fn follows_time_fit(pps: f64, scroll: f64, width: f64, column: f64, duration: f64) -> bool {
+    scroll.abs() < 1e-9
+        && fitted_pps(width, column, duration).is_some_and(|fit| (fit - pps).abs() < 1e-6)
+}
+
 impl TimelineSurface {
+    fn follows_time_fit(&self) -> bool {
+        follows_time_fit(self.view.pps, self.view.scroll_time,
+            f32::from(self.bounds.size.width) as f64, self.view.layer_column, self.model.index.duration)
+    }
+
     pub fn new(
         kernel: KernelHandle,
         project: String,
@@ -863,6 +898,8 @@ impl TimelineSurface {
             project: project.clone(),
             tokens: tokens.clone(),
             controls,
+            clip_styles: Default::default(),
+            clip_style_scope: None,
             delegate,
             outline,
             client: None,
@@ -892,6 +929,7 @@ impl TimelineSurface {
             transform: None,
             graph_axis: false,
             graph_hover: None,
+            quick_ease: Default::default(),
             graph_active_handle: None,
             readout: None,
             frame: None,
@@ -913,6 +951,7 @@ impl TimelineSurface {
             rows_thumb_drawn: (None, 0.),
             bounds: Bounds::default(),
             body: Bounds::default(),
+            header_band: 0.,
             show_footer: true,
             show_zoom_slider: true,
             lit: None,
@@ -960,7 +999,9 @@ impl TimelineSurface {
             review_step: None,
             review_mark: None,
             review_motion: Default::default(),
+            #[cfg(target_os = "macos")]
             glass_bar: None,
+            #[cfg(target_os = "macos")]
             ghost_glass: None,
             track_pill: None,
             late: None,
@@ -1195,6 +1236,7 @@ impl TimelineSurface {
         sources: BTreeMap<String, PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        crate::waveforms::set_sources(&sources);
         if *self.sources != sources {
             self.sources = Arc::new(sources);
             self.rebuild_presentation(cx);
@@ -1211,15 +1253,43 @@ impl TimelineSurface {
             let follows = new <= 0.5
                 || (self.view.layer_column <= 0.5 && new > 0.5)
                 || ((self.view.layer_column - old).abs() < 0.5 && old != new);
+            let fitted = self.follows_time_fit();
             self.tokens = tokens;
             if follows && (self.view.layer_column - new).abs() >= 0.5 {
                 self.view.layer_column = new;
                 self.outline.column.set(new as f32);
-                self.changed(false, cx);
+                if fitted {
+                    self.fit_time(cx);
+                } else {
+                    self.changed(false, cx);
+                }
             }
             self.frame = None;
             self.rebuild_presentation(cx);
         }
+    }
+    /// An interface mod's gutter is appearance, not the current time/scroll.
+    pub(crate) fn restore_interface_column(&mut self, saved: Option<f64>, cx: &mut Context<Self>) {
+        let fitted = self.follows_time_fit();
+        self.view.column_chosen = saved.is_some();
+        self.view.layer_column = saved.unwrap_or_else(|| default_layer_column(&self.tokens.metrics));
+        self.outline.column.set(self.view.layer_column as f32);
+        if fitted { self.fit_time(cx); } else { self.changed(false, cx); }
+    }
+
+    pub(crate) fn set_clip_styles(&mut self, styles: Arc<pm_panel_timeline::render::ClipStyles>,
+        scope: Option<(u64, Option<String>)>, cx: &mut Context<Self>) {
+        if (Arc::ptr_eq(&self.clip_styles, &styles) || *self.clip_styles == *styles) && self.clip_style_scope == scope { return; }
+        self.clip_styles = styles;
+        self.clip_style_scope = scope;
+        if let Some(scene) = &self.scene {
+            let next = self.with_focus(scene.clone());
+            self.outline.set_scene(Some(next.clone()));
+            self.scene = Some(next);
+        }
+        self.rows = None;
+        self.frame = None;
+        cx.notify();
     }
     pub(crate) fn set_control_styles(
         &mut self,
@@ -1245,15 +1315,20 @@ impl TimelineSurface {
             && self.model.selection.layers().len() == 1
             && self.model.selection.layers().first() == Some(&layer)
         {
-            self.delegate.run(
-                "removeTransition",
-                vec![
-                    serde_json::json!("crossfade"),
-                    serde_json::json!(layer),
-                    serde_json::json!(edge),
-                ],
-                cx,
-            );
+            // Delete comes from inside the editor's command handler. The
+            // delegate reads that same editor to dispatch removeTransition.
+            let delegate = self.delegate.clone();
+            cx.defer(move |cx| {
+                delegate.run(
+                    "removeTransition",
+                    vec![
+                        serde_json::json!("crossfade"),
+                        serde_json::json!(layer),
+                        serde_json::json!(edge),
+                    ],
+                    cx,
+                );
+            });
             return;
         }
         // The time scale is this surface's own view, not the model's: the
@@ -1370,7 +1445,7 @@ impl TimelineSurface {
     }
     /// Escape leaves any non-Selection edit tool, even when no pointer gesture is active.
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> bool {
-        let cancelled = self.cancel_pointer_gesture(cx);
+        let cancelled = self.cancel_gesture(true, cx);
         self.suppress_left_up |= cancelled;
         if self.tool.get() == EditTool::Selection {
             return cancelled;
@@ -1391,15 +1466,23 @@ impl TimelineSurface {
     }
 
     fn cancel_pointer_gesture(&mut self, cx: &mut Context<Self>) -> bool {
+        self.cancel_gesture(false, cx)
+    }
+
+    // Escape runs inside the editor update. Finish the local gesture now, but
+    // let that update return before calling back into the editor. For pointer
+    // input, finish synchronously before a replacement gesture can start.
+    fn cancel_gesture(&mut self, from_editor: bool, cx: &mut Context<Self>) -> bool {
         self.pointer_timeout = None;
         self.row_scroll = None;
         self.track_pill = None;
+        let cancelled_easing = self.close_easing(cx);
         let cancelled_audio = self.audio_cancel(cx);
         let gesture = std::mem::replace(&mut self.gesture, Gesture::Idle);
         let before_view = self.gesture_view.take();
         let drag_scene = self.drag_scene.take();
         if matches!(gesture, Gesture::Idle) {
-            return cancelled_audio;
+            return cancelled_audio || cancelled_easing;
         }
         let restore_saved_view = matches!(
             gesture,
@@ -1431,7 +1514,12 @@ impl TimelineSurface {
                     self.frame = None;
                 }
                 if self.viewer_previewing {
-                    self.delegate.timing_preview(None, cx);
+                    if from_editor {
+                        let delegate = self.delegate.clone();
+                        cx.defer(move |cx| delegate.timing_preview(None, cx));
+                    } else {
+                        self.delegate.timing_preview(None, cx);
+                    }
                     self.viewer_previewing = false;
                     if let Some((scene, index)) = drag_scene
                         && Arc::ptr_eq(&index, &self.model.index)
@@ -1469,10 +1557,19 @@ impl TimelineSurface {
                 self.queue.push_back(Job::SwitchFinish(false));
             }
             Gesture::Scrub { before, sought, .. } => {
-                if before != sought && self.current_composition(&self.model) {
-                    self.delegate.seek(before, cx);
+                let restore = before != sought && self.current_composition(&self.model);
+                let delegate = self.delegate.clone();
+                let finish = move |cx: &mut App| {
+                    if restore {
+                        delegate.seek(before, cx);
+                    }
+                    delegate.scrubbing(false, cx);
+                };
+                if from_editor {
+                    cx.defer(finish);
+                } else {
+                    finish(cx);
                 }
-                self.delegate.scrubbing(false, cx);
             }
             _ => {}
         }
@@ -1526,10 +1623,10 @@ impl TimelineSurface {
     }
 
     pub fn fit_time(&mut self, cx: &mut Context<Self>) {
-        let width = (f32::from(self.bounds.size.width) as f64 - self.view.layer_column).max(1.);
-        if self.model.index.duration > 0. {
-            self.view.pps =
-                ((width - FIT_ROOM).max(1.) / self.model.index.duration).clamp(PPS.0, PPS.1);
+        if let Some(pps) = fitted_pps(f32::from(self.bounds.size.width) as f64,
+            self.view.layer_column, self.model.index.duration)
+        {
+            self.view.pps = pps;
             self.view.scroll_time = 0.;
             self.changed(true, cx);
         }
@@ -1611,14 +1708,14 @@ impl TimelineSurface {
     /// The bottom bar's height under the tracks (none in a panel too short).
     /// `dock` is the band the change bar docks in over the bar's controls
     /// (see [`Self::dock`]); a body too short for it keeps it floating.
-    fn bar_of(body: Bounds<Pixels>, t: &Tokens, dock: f32, show_footer: bool) -> f32 {
-        f32::from(body.size.height - Self::above_bar(body, t, dock, show_footer).size.height)
+    fn bar_of(body: Bounds<Pixels>, t: &Tokens, dock: f32, show_footer: bool, band: f32) -> f32 {
+        f32::from(body.size.height - Self::above_bar(body, t, dock, show_footer, band).size.height)
     }
-    fn above_bar(body: Bounds<Pixels>, t: &Tokens, dock: f32, show_footer: bool) -> Bounds<Pixels> {
+    fn above_bar(body: Bounds<Pixels>, t: &Tokens, dock: f32, show_footer: bool, band: f32) -> Bounds<Pixels> {
         if !show_footer && dock <= 0. {
             return body;
         }
-        let bar = if show_footer { px(t.metrics.ruler) } else { px(0.) };
+        let bar = if show_footer { px(t.metrics.ruler - band) } else { px(0.) };
         if body.size.height < px(t.metrics.ruler) * 4. {
             return body;
         }
@@ -1632,10 +1729,13 @@ impl TimelineSurface {
             return 0.;
         }
         let t = &self.tokens;
+        #[cfg(target_os = "macos")]
         let bar = self
             .glass_bar
             .as_ref()
             .map_or(t.metrics.control + 2. * t.space.md, |(_, _, height)| *height);
+        #[cfg(windows)]
+        let bar = t.metrics.control + 2. * t.space.md;
         bar + 2. * t.space.sm
     }
     /// The bottom bar's layout for the view as it stands.
@@ -1854,6 +1954,9 @@ impl TimelineSurface {
         if !self.record_scroll_layers()
             || !matches!(self.gesture, Gesture::Idle)
             || self.graph_region().is_some()
+            // The first scroll hides the button. Further steps can replay
+            // the scroll layers until the keys settle into their new places.
+            || self.quick_ease.visible()
             || self.media_over.is_some()
             || self.effect_over.is_some()
             || self.tip.is_some()
@@ -2637,9 +2740,13 @@ impl TimelineSurface {
     ) -> Option<Arc<Frame>> {
         let mut moved = self.bounds != bounds;
         if moved {
+            // A mod can resize the dock (or change its gutter) while the
+            // timeline has never been zoomed. Follow Fit, not a stale number
+            // of pixels per second from the mod's width.
+            let refit = self.bounds.size.width != bounds.size.width && self.follows_time_fit();
             self.bounds = bounds;
             self.frame = None;
-            if !self.fitted && self.model.index.duration > 0. {
+            if (!self.fitted || refit) && self.model.index.duration > 0. {
                 self.fit_time(cx);
             }
             self.clamp_scroll();
@@ -2935,8 +3042,8 @@ impl TimelineSurface {
     /// loop, or playing backwards) it goes to four fifths. Paging rather than
     /// pinning the head keeps everything else still between pages.
     pub fn follow_playhead(&mut self, time: f64, cx: &mut Context<Self>) {
-        // A scrub or drag of the person's own leads the view.
-        if !matches!(self.gesture, Gesture::Idle) {
+        // Paging scrolls the selected keys and their popup away from the pointer.
+        if self.quick_ease.open() || !matches!(self.gesture, Gesture::Idle) {
             return;
         }
         let Some(width) = self.time_width() else {
@@ -3861,7 +3968,13 @@ impl TimelineSurface {
                     };
                     if tool == EditTool::Roll || mods.alt {
                         Spec::Roll(edge)
-                    } else if tool == EditTool::Ripple || tracks && mods.control {
+                    } else if tool == EditTool::Ripple
+                        || tracks && mods.control
+                        // A storyline clip's edge ripples on a magnetic
+                        // timeline (Final Cut): no gap opens, nothing is
+                        // overwritten.
+                        || tracks && self.model.chrome.magnetic && self.model.on_storyline(&layer)
+                    {
                         Spec::Ripple(edge)
                     } else {
                         Spec::Trim(edge)
@@ -4445,7 +4558,11 @@ impl TimelineSurface {
                 }
             }
             Some(graph_render::GraphHit::Handle { key, side, .. }) => {
-                self.graph_active_handle = Some((key.clone(), side));
+                self.graph_active_handle = Some(ActiveGraphHandle {
+                    key: key.clone(),
+                    side,
+                    motion: crate::infinite_drag::HandleMotion::begin(event.position),
+                });
                 self.cursor = CursorStyle::ClosedHand;
                 self.gesture = Gesture::Pressed(Press {
                     origin: event.position,
@@ -4535,7 +4652,7 @@ impl TimelineSurface {
     fn graph_ops(&self, playhead: Option<f64>) -> Option<Vec<Op>> {
         let decor = graph_render::GraphDecor {
             hover: self.graph_hover.clone(),
-            active_handle: self.graph_active_handle.clone(),
+            active_handle: self.graph_active_handle.as_ref().map(|h| (h.key.clone(), h.side)),
         };
         self.graph
             .as_ref()?
@@ -4872,6 +4989,18 @@ impl TimelineSurface {
             cx.notify();
             return true;
         }
+        // Both the threshold and the graph mapping use the virtual pointer.
+        // Keyframe and ordinary timeline drags keep their absolute coordinates.
+        let relative;
+        let event = if let Some(handle) = &mut self.graph_active_handle {
+            relative = MouseMoveEvent {
+                position: handle.motion.sample(event.position),
+                ..event.clone()
+            };
+            &relative
+        } else {
+            event
+        };
         let mut just_began_property = false;
         match &mut self.gesture {
             Gesture::Transition(_) => return true,
@@ -4924,7 +5053,7 @@ impl TimelineSurface {
                         .layers
                         .iter()
                         .filter(|l| {
-                            l.channels.iter().any(|c| {
+                            l.channels().iter().any(|c| {
                                 c.keys
                                     .iter()
                                     .any(|k| self.model.selection.keys().contains(&k.id))
@@ -4940,7 +5069,7 @@ impl TimelineSurface {
                     let mut rank = 0;
                     for layer in &self.model.index.layers {
                         let times: Vec<_> = layer
-                            .channels
+                            .channels()
                             .iter()
                             .flat_map(|c| &c.keys)
                             .filter(|k| self.model.selection.keys().contains(&k.id))
@@ -6280,7 +6409,7 @@ impl TimelineSurface {
         {
             let time = layer.from + key.time + frame(sample.time_delta, fps);
             let tc = crate::captions_panel::timecode(time, fps);
-            return match key.value.as_f64().filter(|_| !speed) {
+            return match key.value_f64().filter(|_| !speed) {
                 Some(v) => format!(
                     "{}  ·  {tc}",
                     graph_render::value_text(v + sample.value_delta, 2)
@@ -6686,6 +6815,11 @@ impl TimelineSurface {
     fn with_focus(&self, scene: Arc<Scene>) -> Arc<Scene> {
         let mut next = Scene::clone(&scene);
         next.focused = self.focused;
+        let styles = if self.clip_style_scope.as_ref().is_some_and(|(doc, comp)|
+            *doc == self.model.index.doc_id && *comp == self.model.index.comp_id) {
+            self.clip_styles.clone()
+        } else { Default::default() };
+        next.set_clip_appearance(styles, self.model.chrome.label_color_mode);
         next.select_transition(
             self.transition_selected
                 .as_ref()
@@ -7151,7 +7285,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             } else {
                 timeline.remove("nativeLayerColumn");
             }
-            ui.timeline = pm_model::Value::Object(timeline);
+            ui.timeline = Arc::new(pm_model::Value::Object(timeline));
             let pending = client.kernel.state_transaction(StateTransaction {
                 ops: vec![StateOp::Ui {
                     project: client.project.clone(),
@@ -7423,6 +7557,41 @@ struct Presenter<'a> {
     layers: std::collections::HashMap<String, &'a pm_model::Node>,
     composition: Option<&'a str>,
 }
+impl Presenter<'_> {
+    /// A clip's sound as its waveform draws it: the streams its asset plays,
+    /// at its timing; `Some(None)` while the levels are being read.
+    fn sound_of(
+        &self,
+        layer: &pm_panel_timeline::Layer,
+    ) -> Option<Option<pm_panel_timeline::render::Waveform>> {
+        let asset = layer.asset.as_ref()?;
+        let path = self.sources.get(asset)?;
+        // The clip as its asset plays it: the streams heard, its timing.
+        let record = self
+            .published
+            .snapshot
+            .root()
+            .and_then(|root| root.get("assets")?.get(asset));
+        let node = self.layers.get(&layer.id)?;
+        let trim = node.get("d").and_then(|d| d.get("trim"))
+            .and_then(|trim| trim.get("v").unwrap_or(trim).to_value().as_f64())
+            .filter(|trim| trim.is_finite())
+            .map_or(layer.trim, |trim| trim.max(0.));
+        let key = crate::waveforms::Key::of(path.clone(), record);
+        Some(match crate::waveforms::lookup(&key)? {
+            Some(levels) => Some(pm_panel_timeline::render::Waveform {
+                levels,
+                trim,
+                map: time_map(self.published, node, self.composition, layer.from, layer.duration),
+            }),
+            None => {
+                self.wanted.borrow_mut().push(key);
+                None
+            }
+        })
+    }
+}
+
 impl ModelPresenter for Presenter<'_> {
     fn accessibility_label(&self, row: &RowId) -> String {
         match row {
@@ -7453,31 +7622,16 @@ impl ModelPresenter for Presenter<'_> {
         if layer.kind != "audio" {
             return None;
         }
-        let asset = layer.asset.as_ref()?;
-        let path = self.sources.get(asset)?;
-        // The clip as its asset plays it: the streams heard, its timing.
-        let record = self
-            .published
-            .snapshot
-            .root()
-            .and_then(|root| root.get("assets")?.get(asset));
-        let node = self.layers.get(&layer.id)?;
-        let trim = node.get("d").and_then(|d| d.get("trim"))
-            .and_then(|trim| trim.get("v").unwrap_or(trim).to_value().as_f64())
-            .filter(|trim| trim.is_finite())
-            .map_or(layer.trim, |trim| trim.max(0.));
-        let key = crate::waveforms::Key::of(path.clone(), record);
-        Some(match crate::waveforms::lookup(&key)? {
-            Some(levels) => Some(pm_panel_timeline::render::Waveform {
-                levels,
-                trim,
-                map: time_map(self.published, node, self.composition, layer.from, layer.duration),
-            }),
-            None => {
-                self.wanted.borrow_mut().push(key);
-                None
-            }
-        })
+        self.sound_of(layer)
+    }
+    fn linked_waveform(
+        &self,
+        layer: &pm_panel_timeline::Layer,
+    ) -> Option<Option<pm_panel_timeline::render::Waveform>> {
+        if !layer.embedded_audio {
+            return None;
+        }
+        self.sound_of(layer)
     }
     fn cues(&self, layer: &pm_panel_timeline::Layer) -> Vec<pm_panel_timeline::render::CueMark> {
         if layer.kind != "captions" {
@@ -7521,6 +7675,7 @@ impl ModelPresenter for Presenter<'_> {
         if !raw.as_array().into_iter().flatten().any(|animator| {
             animator["enabled"] != false
                 && animator["mode"] == "stagger"
+                && animator["timing"] != "appear"
                 && animator["p"].get("duration").is_some()
         }) {
             return vec![];
@@ -7542,6 +7697,7 @@ impl ModelPresenter for Presenter<'_> {
             for animator in raw.as_array().into_iter().flatten() {
                 if animator["enabled"] == false
                     || animator["mode"] != "stagger"
+                    || animator["timing"] == "appear"
                     || animator["p"].get("duration").is_none()
                 {
                     continue;
@@ -7714,12 +7870,38 @@ fn same_timeline_layout(old: &TimelineModel, next: &TimelineModel) -> bool {
     Arc::ptr_eq(&old.index, &next.index)
         && std::ptr::eq(old.rows(), next.rows())
         && old.mode == next.mode
+        && old.chrome == next.chrome
         && old.graph_display == next.graph_display
         && old.graph_mode == next.graph_mode
         && old.graph_focus == next.graph_focus
         && old.graph_merge == next.graph_merge
         && old.focused_group == next.focused_group
         && old.reveal_serial == next.reveal_serial
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn interface_chrome_change_invalidates_timeline_layout() {
+    let mut old = TimelineModel::default();
+    old.chrome.columns = Some(vec!["label".into()]);
+    let mut next = old.clone();
+    assert!(same_timeline_layout(&old, &next));
+    next.chrome.columns = None;
+    assert!(!same_timeline_layout(&old, &next));
+}
+
+#[cfg(test)]
+mod chrome_layout_tests {
+    use super::{TimelineModel, same_timeline_layout};
+
+    #[test]
+    fn workspace_chrome_change_is_not_a_selection_only_timeline_update() {
+        let old = TimelineModel::default();
+        let mut next = old.clone();
+        assert!(same_timeline_layout(&old, &next));
+        next.chrome.columns = Some(vec!["label".into(), "blendMode".into()]);
+        assert!(!same_timeline_layout(&old, &next));
+    }
 }
 
 fn build_graph(model: &TimelineModel, published: &Published, tokens: &Tokens) -> Option<Arc<Graph>> {
@@ -7984,7 +8166,7 @@ impl Render for TimelineSurface {
         let prepared = shown.clone();
         let ruler = self.tokens.metrics.ruler;
         let rows_ruler = ruler;
-        let layout_bar = Self::bar_of(self.body, &self.tokens, self.dock(), self.show_footer);
+        let layout_bar = Self::bar_of(self.body, &self.tokens, self.dock(), self.show_footer, self.header_band);
         {
             // The layer names stop above the change bar's band, as the rows do.
             let docked = (layout_bar - ruler).max(0.);
@@ -8225,7 +8407,7 @@ impl Render for TimelineSurface {
                                 let resized = s.body.size != bounds.size;
                                 s.body = bounds;
                                 let dock = s.dock();
-                                if Self::bar_of(bounds, &s.tokens, dock, s.show_footer) != layout_bar
+                                if Self::bar_of(bounds, &s.tokens, dock, s.show_footer, s.header_band) != layout_bar
                                     || (record && resized)
                                 {
                                     // The scroll layers stood over another viewport size.
@@ -8234,7 +8416,7 @@ impl Render for TimelineSurface {
                                         let _ = again.update(cx, |_, cx| cx.notify());
                                     });
                                 }
-                                s.prepared(Self::above_bar(bounds, &s.tokens, dock, s.show_footer), record, cx)
+                                s.prepared(Self::above_bar(bounds, &s.tokens, dock, s.show_footer, s.header_band), record, cx)
                             })
                             .ok()
                             .flatten();
@@ -8721,7 +8903,7 @@ impl Render for TimelineSurface {
                         window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture {
                                 let _ = moved.update(cx, |s, cx| {
-                                    if s.on_move(e, window, cx) {
+                                    if s.easing_move(e, window, cx) || s.on_move(e, window, cx) {
                                         cx.stop_propagation();
                                         return;
                                     }
@@ -8743,6 +8925,7 @@ impl Render for TimelineSurface {
                         window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture {
                                 let _ = exited.update(cx, |s, cx| {
+                                    if !s.quick_ease.dragging() { s.close_easing(cx); }
                                     s.pointer = None;
                                     if s.tool.get() == EditTool::Split { cx.notify(); }
                                     s.set_skimmer(None, cx);
@@ -8751,10 +8934,16 @@ impl Render for TimelineSurface {
                             }
                         });
                         let pressed = this.clone();
-                        window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture {
                                 let _ = pressed.update(cx, |s, cx| match event.button {
-                                    MouseButton::Left => s.suppress_left_up = false,
+                                    MouseButton::Left => {
+                                        s.suppress_left_up = false;
+                                        if s.easing_down(event, window, cx) { cx.stop_propagation(); }
+                                    }
+                                    MouseButton::Right if !s.quick_ease.dragging() && s.quick_ease.popup_hovered(window) => {
+                                        cx.stop_propagation();
+                                    }
                                     MouseButton::Right if s.cancel_pointer_gesture(cx) => {
                                         s.suppress_left_up = true;
                                         cx.stop_propagation();
@@ -8770,6 +8959,10 @@ impl Render for TimelineSurface {
                                     if event.button == MouseButton::Left
                                         && std::mem::take(&mut s.suppress_left_up)
                                     {
+                                        cx.stop_propagation();
+                                        return;
+                                    }
+                                    if event.button == MouseButton::Left && s.easing_up(event, cx) {
                                         cx.stop_propagation();
                                         return;
                                     }
@@ -8929,6 +9122,7 @@ impl Render for TimelineSurface {
             .child(self.audio_overlay(cx))
             .children(self.ghost_card(window, cx))
             .children(self.change_bar(window, cx))
+            .children(self.easing_overlay(cx))
     }
 }
 /// One line of a card's text that fades out at its end rather than ending
@@ -8957,12 +9151,26 @@ fn faded_line(t: &Tokens, text: impl IntoElement) -> Div {
 }
 /// What an agent's run changed, on the timeline (`see_changes`).
 impl TimelineSurface {
-    /// Re-stages the change bar's glass slot when this surface's cached
-    /// paint is replayed (the panel calls it every frame).
-    pub(crate) fn keep_native_slots(&self, cx: &App) {
+    #[cfg(target_os = "macos")]
+    fn clear_change_bar_glass(&mut self) {
+        self.glass_bar = None;
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn clear_change_bar_glass(&mut self) {}
+    #[cfg(target_os = "macos")]
+    fn clear_ghost_glass(&mut self) {
+        self.ghost_glass = None;
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn clear_ghost_glass(&mut self) {}
+    /// Replay both the glass slots and any popup covering native controls.
+    pub(crate) fn keep_native_slots(&self, window: &Window, cx: &App) {
+        self.quick_ease.occlude_controls(window);
+        #[cfg(target_os = "macos")]
         if let Some((bar, _, _)) = &self.glass_bar {
             bar.read(cx).keep();
         }
+        #[cfg(target_os = "macos")]
         if let Some((card, _)) = &self.ghost_glass
             && self.looking.open.is_some()
         {
@@ -8987,10 +9195,10 @@ impl TimelineSurface {
         }
         if review.is_empty() {
             self.review_step = None;
-            self.glass_bar = None;
+            self.clear_change_bar_glass();
         }
         if self.looking.open.is_none() {
-            self.ghost_glass = None;
+            self.clear_ghost_glass();
         }
         self.review = review;
         self.frame = None;
@@ -9037,7 +9245,7 @@ impl TimelineSurface {
         }
         self.looking.open = id.clone();
         if id.is_none() {
-            self.ghost_glass = None;
+            self.clear_ghost_glass();
         }
         // An open ghost folds the frame open at its join, and the playhead
         // after it stands later by its room.
@@ -9086,7 +9294,7 @@ impl TimelineSurface {
     fn ghost_card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         use pm_shell::kit::{Button, Kit, Recipes as _};
         if self.looking.open.is_none() {
-            self.ghost_glass = None;
+            self.clear_ghost_glass();
             return self.mark_card(window, cx);
         }
         let id = self.looking.open.clone()?;
@@ -9113,6 +9321,7 @@ impl TimelineSurface {
             (false, _) => reason.to_owned(),
         };
         let card_style = self.controls.resolve(&self.tokens, "card", "timeline", "ghost-card");
+        #[cfg(target_os = "macos")]
         if pm_shell::text::available(window) && !card_style.wants_flat_native_replacement() {
             return self.ghost_glass_card(&ghost, &why, at, window, cx);
         }
@@ -9197,6 +9406,7 @@ impl TimelineSurface {
     /// The opened cut's card in the change bar's glass and grammar: what it
     /// took (and why, quieter, warning-tinted when the agent asks for a
     /// look), Before, After, Restore and Keep as quiet titles.
+    #[cfg(target_os = "macos")]
     fn ghost_glass_card(
         &mut self,
         ghost: &pm_panel_timeline::changes::Ghost,
@@ -9329,7 +9539,7 @@ impl TimelineSurface {
     fn change_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         use pm_shell::kit::{Button, Kit};
         if self.review.is_empty() || self.scene.is_none() {
-            self.glass_bar = None;
+            self.clear_change_bar_glass();
             return None;
         }
         let toast_style = self.controls.resolve(&self.tokens, "card", "timeline", "change-bar");
@@ -9337,7 +9547,7 @@ impl TimelineSurface {
         // too short for the band keeps it floating over the rows.
         let place = |s: &Self, height: f32| {
             let t = &s.tokens;
-            let bar = Self::bar_of(s.body, t, s.dock(), s.show_footer);
+            let bar = Self::bar_of(s.body, t, s.dock(), s.show_footer, s.header_band);
             let docked = bar - t.metrics.ruler;
             if docked > 0. {
                 t.metrics.ruler + (docked - height) / 2.
@@ -9345,6 +9555,7 @@ impl TimelineSurface {
                 bar + t.space.md
             }
         };
+        #[cfg(target_os = "macos")]
         if pm_shell::text::available(window) && !toast_style.wants_flat_native_replacement() {
             use pm_shell::glass_bar::{GlassBar, Item};
             let summary = self.review.summary();
@@ -9757,6 +9968,28 @@ fn follow_page(x: f64, width: f64) -> Option<f64> {
 /// span) would cut through is left out, and under a graph a track op is
 /// masked to the tracks `above` it.
 #[allow(clippy::too_many_arguments)]
+/// A filmstrip frame decoded once per file (BGRA, for GPUI).
+fn filmstrip_picture(path: &std::path::Path) -> Option<std::sync::Arc<RenderImage>> {
+    use std::{cell::RefCell, collections::HashMap};
+    thread_local! {
+        static FRAMES: RefCell<HashMap<std::path::PathBuf, Option<std::sync::Arc<RenderImage>>>> =
+            RefCell::default();
+    }
+    FRAMES.with(|frames| {
+        frames
+            .borrow_mut()
+            .entry(path.to_path_buf())
+            .or_insert_with(|| {
+                let mut rgba = image::open(path).ok()?.into_rgba8();
+                for p in rgba.pixels_mut() {
+                    p.0.swap(0, 2);
+                }
+                Some(std::sync::Arc::new(RenderImage::new([image::Frame::new(rgba)])))
+            })
+            .clone()
+    })
+}
+
 fn paint_ops(
     ops: &[Op],
     origin: Point<Pixels>,
@@ -10170,6 +10403,14 @@ fn paint_with_controls(
         .clip
         .map(|c| Bounds::new(at(c.x, c.y), size(px(c.width as f32), px(c.height as f32))));
     let draw = |window: &mut Window, cx: &mut App| match op.shape {
+        "symbol" => {
+            if let Some(name) = op.detail["symbol"].as_str()
+                && let Some(image) = pm_shell::symbol::rasterize(name, b.width as f32,
+                    pm_shell::symbol::Weight::Regular, op.color, window.scale_factor())
+            {
+                let _ = window.paint_image(area, area, Corners::default(), 0., image, 0, false);
+            }
+        }
         "vector-live" => {
             let period = op.detail["period"].as_f64().unwrap_or(1.).max(1.);
             let phase = op.detail["phase"].as_f64().unwrap_or_default();
@@ -10888,6 +11129,36 @@ fn paint_with_controls(
                 }
             }
         }
+        "filmstrip" => {
+            // The clip's frames side by side across the strip under its name
+            // band, each the strip's height at 16:9, the frame nearest each
+            // slot's place in the clip.
+            let Some(asset) = op.detail["asset"].as_str() else {
+                return;
+            };
+            let (h, w) = (area.size.height, area.size.width);
+            let slot = h * (16. / 9.);
+            let count = (f32::from(w) / f32::from(slot).max(1.)).ceil().max(1.) as usize;
+            let radii = Corners {
+                bottom_left: px(op.radius as f32),
+                bottom_right: px(op.radius as f32),
+                ..Default::default()
+            };
+            for i in 0..count {
+                let frame_at = (i as f32 + 0.5) / count as f32;
+                let n = ((frame_at * 8.) as usize).min(7);
+                let Some(image) = crate::media_thumbs::filmstrip_frame(asset, n)
+                    .and_then(|path| filmstrip_picture(&path))
+                else {
+                    continue;
+                };
+                let tile = Bounds::new(
+                    area.origin + point(slot * i as f32, px(0.)),
+                    size(slot, h),
+                );
+                let _ = window.paint_image(area, tile, radii, 0., image, 0, false);
+            }
+        }
         "waveform" => {
             use pm_panel_timeline::waveform::{LOUDEST, decode, soften};
             let d = &op.detail;
@@ -11284,6 +11555,19 @@ mod cull_tests {
     }
 
     #[test]
+    fn interface_resize_refits_only_a_fitted_timeline() {
+        use super::{fitted_pps, follows_time_fit};
+        let stock = fitted_pps(1116., 320., 12.).unwrap();
+        let modified = fitted_pps(1046., 330., 12.).unwrap();
+        assert_eq!(stock, 63.);
+        assert!((modified - 56.333333333333336).abs() < 1e-9);
+        assert!(follows_time_fit(stock, 0., 1116., 320., 12.));
+        assert!(follows_time_fit(modified, 0., 1046., 330., 12.));
+        assert!(!follows_time_fit(150., 0., 1046., 330., 12.), "manual zoom");
+        assert!(!follows_time_fit(modified, 2., 1046., 330., 12.), "manual scroll");
+    }
+
+    #[test]
     fn a_playing_head_turns_the_page_at_the_edges_as_v1() {
         // In sight: no page turn.
         assert_eq!(super::follow_page(0., 1000.), None);
@@ -11586,8 +11870,8 @@ struct WaveEntry {
 }
 
 /// The waveform paths last drawn, least recently drawn out first, within
-/// `WAVE_CACHE_BYTES`. One per UI thread (GPUI's), emptied when the last
-/// timeline closes.
+/// `WAVE_CACHE_BYTES` or a single larger strip. One per UI thread (GPUI's),
+/// emptied when the last timeline closes.
 #[derive(Default)]
 struct WaveCache {
     entries: std::collections::HashMap<WaveKey, WaveEntry>,
@@ -11610,8 +11894,8 @@ impl WaveCache {
         entry.drawn = self.clock;
         Some(entry.paths.clone())
     }
-    /// Keeps `paths` unless they alone exceed the budget (they are drawn,
-    /// not kept); makes room by dropping the least recently drawn.
+    /// Always keep the newest strip, even if it alone exceeds the budget:
+    /// moving the playhead must not tessellate it again on every frame.
     fn insert(&mut self, key: WaveKey, peak: &str, peak2: Option<&str>, paths: WavePaths) {
         let bytes = std::mem::size_of::<WaveEntry>()
             + peak.len()
@@ -11624,9 +11908,6 @@ impl WaveCache {
                 .sum::<usize>();
         if let Some(old) = self.entries.remove(&key) {
             self.bytes -= old.bytes;
-        }
-        if bytes > WAVE_CACHE_BYTES {
-            return;
         }
         while self.bytes + bytes > WAVE_CACHE_BYTES {
             let Some(oldest) = self
@@ -11744,17 +12025,20 @@ mod wave_cache_tests {
     }
 
     #[::core::prelude::v1::test]
-    fn a_mesh_over_the_budget_is_drawn_not_kept() {
-        let mut cache = WaveCache::default();
-        cache.insert(key(1), "a", None, mesh(2));
-        cache.insert(key(9), "huge", None, mesh(17));
-        assert!(cache.get(&key(9), "huge", None).is_none());
-        // What was kept stays.
-        assert!(cache.get(&key(1), "a", None).is_some());
-        // Through the painter's path: the paths are still drawn.
+    fn an_oversized_strip_is_drawn_and_reused_until_replaced() {
         let paths = waveform_paths(key(9), "huge", None, || Rc::try_unwrap(mesh(17)).unwrap());
         assert!(paths[0].0.is_some());
-        WAVE_CACHE.with(|c| assert_eq!(c.borrow().bytes, 0));
+        let next = waveform_paths(key(9), "huge", None, || panic!("retessellated"));
+        assert!(Rc::ptr_eq(&paths, &next));
+        WAVE_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            assert!(cache.bytes > WAVE_CACHE_BYTES);
+            cache.insert(key(1), "a", None, mesh(2));
+            assert!(cache.get(&key(9), "huge", None).is_none());
+            assert!(cache.get(&key(1), "a", None).is_some());
+            assert!(cache.bytes <= WAVE_CACHE_BYTES);
+            cache.clear();
+        });
     }
 
     #[::core::prelude::v1::test]

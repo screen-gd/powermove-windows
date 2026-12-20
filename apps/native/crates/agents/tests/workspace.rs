@@ -99,11 +99,14 @@ fn file_tools_page_utf16_and_archive_replaced_bytes() {
 }
 #[test]
 fn file_tools_reject_traversal_absolute_escape_and_symlinks() {
-    use std::os::unix::fs::symlink;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as symlink_file;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file;
     let t = Temp::new();
     let mut w = ws(&t, Fake::default(), false);
     fs::write(t.0.join("outside"), "authored").unwrap();
-    symlink(t.0.join("outside"), t.0.join("workspace/link")).unwrap();
+    symlink_file(t.0.join("outside"), t.0.join("workspace/link")).unwrap();
     for path in ["../outside", "link", t.0.join("outside").to_str().unwrap()] {
         assert!(w.call("read_file", &json!({"path":path})).is_err());
         assert!(
@@ -115,10 +118,13 @@ fn file_tools_reject_traversal_absolute_escape_and_symlinks() {
 }
 #[test]
 fn dangling_directory_symlink_cannot_redirect_write() {
-    use std::os::unix::fs::symlink;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as symlink_file;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file;
     let t = Temp::new();
     let mut w = ws(&t, Fake::default(), false);
-    symlink(t.0.join("missing"), t.0.join("workspace/link")).unwrap();
+    symlink_file(t.0.join("missing"), t.0.join("workspace/link")).unwrap();
     assert!(
         w.call("write_file", &json!({"path":"link/file","text":"changed"}))
             .is_err()

@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use crate::{panels, platform};
 use gpui::{prelude::*, *};
 use pm_engine_service::{EngineService, MediaCatalog, Viewer, ViewerConfig};
@@ -177,7 +179,7 @@ pub(crate) async fn recovery_answer<A>(
 #[derive(Clone)]
 struct CompositionView {
     time: f64,
-    timeline: pm_model::Value,
+    timeline: Arc<pm_model::Value>,
     viewer: pm_model::Value,
 }
 
@@ -190,6 +192,7 @@ thread_local! {
 pub struct Controller {
     pub builtins: crate::builtins::Host,
     pub extensions: crate::extensions::Extensions,
+    pub(crate) bridge_windows: Option<crate::panel_bridge::Shared>,
     pub(crate) project_extension_scope: Option<(u64, pm_compat_runner::host::ProjectScope)>,
     pub font_broker: Option<pm_text::host::FontBroker>,
     /// Per-composition navigation view, scoped to the live document identity.
@@ -353,6 +356,7 @@ pub struct Controller {
     pub popout: Option<crate::viewer2::Popout>,
     /// Studio 3D views beyond the first (3d-studio.md §2).
     pub studio_panes: Vec<crate::studio_panes::Pane>,
+    #[cfg(target_os = "macos")]
     pub studio_pane_targets: Vec<objc2::rc::Retained<objc2_foundation::NSObject>>,
     pub studio_pane_sender: Option<async_channel::Sender<(usize, isize)>>,
     pub(crate) studio_pane_scenes: crate::studio_panes::PaneScenes,
@@ -369,7 +373,6 @@ pub struct Controller {
     /// The revision [`RAW_ERROR_NOTE`] was shown at ([`Self::settle_message`]).
     raw_note_at: Option<u64>,
     pub(crate) action_toast: Option<Entity<crate::action_toast::ToastView>>,
-    pub(crate) svg_sources: crate::svg_source::Watch,
     pub path: Option<PathBuf>,
     pub recent: Vec<(String, String)>,
     /// What the shell reads from the project on every frame, kept per
@@ -441,6 +444,9 @@ pub struct Controller {
     pub gizmo_depicts: crate::gizmo_layer::Depicts,
     /// The gizmo's marks, sent just before its lines (`set_gizmos`).
     pub gizmo_marks: Vec<crate::gizmo_layer::Mark>,
+    /// The viewer's presentation target (the CALayer identity on macOS).
+    #[cfg(windows)]
+    viewer_layer: pm_engine_service::Layer,
     /// The toolbar tool, mirrored from shell commands for native surfaces.
     pub tool: String,
     /// The Shape tool's variant (`rect`, `rounded`, `ellipse`, `polygon`, `star`).
@@ -473,6 +479,8 @@ pub struct Controller {
     pub(crate) shortcut_asked: Option<String>,
     /// First run's Bring My Workspace waits for the project being created.
     pub(crate) workspace_after_open: bool,
+    /// First run's editor mash waits for the project being created.
+    pub(crate) mash_after_open: Option<serde_json::Value>,
     pub(crate) keymap_revision: Option<u64>,
     pub(crate) keymap_seen: Option<pm_model::Value>,
     pub(crate) shortcuts_page: serde_json::Value,
@@ -663,6 +671,15 @@ fn earlier_copy_alert(file: &str, copies: &[String]) -> crate::alert::Alert<bool
 
 pub struct Bridge(pub Entity<Controller>);
 impl pm_shell::integration::Integration for Bridge {
+    fn ui_swapped(&self, cx: &mut gpui::Context<pm_shell::view::Editor>) {
+        let shell = cx.entity();
+        let controller = self.0.downgrade();
+        cx.defer(move |cx| {
+            if let Some(controller) = controller.upgrade() {
+                controller.update(cx, |c, cx| c.sync_shell_after_control_plane(&shell, cx));
+            }
+        });
+    }
     fn observe(&self, cx: &mut gpui::Context<pm_shell::view::Editor>) {
         cx.observe(&self.0, |_, _, cx| cx.notify()).detach();
         let shell = cx.weak_entity();
@@ -692,7 +709,8 @@ impl pm_shell::integration::Integration for Bridge {
                     interface_mods,
                     hidden_panel_headers,
                     cx,
-                )
+                );
+                crate::panel_bridge::refresh_interface_mod(c, cx);
             });
         });
     }
@@ -930,9 +948,19 @@ impl pm_shell::integration::Integration for Bridge {
     }
     fn open_panels(&self, open: &[&str], cx: &mut App) {
         self.0.update(cx, |v, cx| {
-            // Each layout pass places the timeline again, if it draws it.
-            v.builtins.timeline_place = None;
-            v.builtins.viewer_place = None;
+            // Only clear panel rects when the panel leaves the open set;
+            // `shown_panels` clears them when hidden in a tab group. Clearing
+            // `viewer_place` unconditionally every render pass forced
+            // `place_changed = true` -> `gizmos.redraw(cx)` -> 120 fps idle loop.
+            if !open.contains(&"timeline") {
+                v.builtins.timeline_place = None;
+            }
+            if !open.contains(&"viewer") {
+                v.builtins.viewer_place = None;
+            }
+            let layout_changed = v.builtins.runtime.is_some()
+                && (v.builtins.open.len() != open.len()
+                    || !open.iter().all(|id| v.builtins.open.contains(*id)));
             crate::telemetry::panels_shown(&mut v.telemetry_panels, open, |id| {
                 v.extensions.stores.get(id).map(|(store, _)| store.clone())
             });
@@ -947,24 +975,35 @@ impl pm_shell::integration::Integration for Bridge {
                 }
             }
             let effective: Vec<String> = effective.into_iter().map(str::to_owned).collect();
-            v.sync_extension_panels(&effective.iter().map(String::as_str).collect::<Vec<_>>());
+            v.sync_extension_panels(&effective.iter().map(String::as_str).collect::<Vec<_>>(), cx);
             v.sync_parking(open, cx);
             let was_docked = v.builtins.agent_docked;
             v.builtins.agent_docked = open.contains(&"agent");
             if v.builtins.agent_docked {
                 v.builtins.agent_parked = false;
             }
+            // Docked again (a pane toggle that had closed it shows it once
+            // more): the popover it went back to closes, as Pin's does, or it
+            // stays open unseen and keeps the toolbar's Agent item hidden.
+            if v.builtins.agent_docked && !was_docked && v.builtins.windows.contains_key("agent") {
+                v.close_agent(cx);
+            }
             // Closing the docked Agent (its tab, its own Close) returns it to
             // its popover, as the original app's did; the toolbar item's
             // park hides it in place instead.
+            // Read once the Agent is out of the workspace; an extension's
+            // close that is still on its way stays noted.
+            let by_extension = !v.builtins.agent_docked
+                && std::mem::take(&mut v.builtins.agent_closed_by_extension);
             if crate::builtins::returns_to_popover(
                 was_docked,
                 v.builtins.agent_docked,
                 v.builtins.agent_parked,
-            ) {
+            ) && !by_extension
+            {
                 v.host.borrow().send_command("agent", vec![]);
             }
-            if let Some(runtime) = &v.builtins.runtime {
+            if layout_changed && let Some(runtime) = &v.builtins.runtime {
                 let open_list: Vec<String> = open.iter().map(|s| (*s).to_owned()).collect();
                 runtime.emit_event("layout", &serde_json::json!({ "open": open_list }));
             }
@@ -987,11 +1026,12 @@ impl pm_shell::integration::Integration for Bridge {
                 }
             }
             crate::gesture_publish::follow_shown(&mut v.builtins.shown, &effective);
-            v.finish_extension_layout(&effective.iter().map(String::as_str).collect::<Vec<_>>());
+            v.finish_extension_layout(&effective.iter().map(String::as_str).collect::<Vec<_>>(), cx);
             // The viewer's transport and timecode follow the timeline's
             // presence: one set of play controls on screen, never two.
             let timeline = shown.contains(&"timeline")
-                && !v.extensions.panel_replacements.contains_key("timeline");
+                && (!v.extensions.panel_replacements.contains_key("timeline")
+                    || v.builtins.timeline_place.is_some());
             // A panel not on screen (another one maximised, a workspace
             // without it) leaves no native playhead or timecode behind. Each
             // layout pass clears the places before this runs, so the change
@@ -1012,6 +1052,7 @@ impl pm_shell::integration::Integration for Bridge {
                 || v.extensions.panel_replacements.contains_key("viewer")
             {
                 gone |= v.builtins.viewer_place.take().is_some();
+                v.builtins.gizmo_place = None;
             }
             if gone && let Some(wake) = &v.playback_wake {
                 let _ = wake.try_send(());
@@ -1074,6 +1115,17 @@ impl pm_shell::integration::Integration for Bridge {
         self.0
             .update(cx, |v, cx| v.slot_elements(id, tokens, window, cx))
     }
+    fn status_bar_surface(
+        &self,
+        state: serde_json::Value,
+        bounds: pm_shell::layout::Rect,
+        workspace_focus: &gpui::FocusHandle,
+        mounts: pm_shell::integration::ChromeMounts,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.0.update(cx, |v, cx| v.status_bar_surface(state, bounds, workspace_focus, mounts, window, cx))
+    }
     fn status_bar_extensions(
         &self,
         cx: &App,
@@ -1086,6 +1138,14 @@ impl pm_shell::integration::Integration for Bridge {
             extensions.v4_status.clone(),
             extensions.v4_status_mods.clone(),
         )
+    }
+    fn panel_header_plans(&self, cx: &App) -> pm_shell::integration::HeaderPlans {
+        self.0.read(cx).builtins.live_panel_header_plans()
+    }
+    fn publish_panel_header_regions(&self, facts: Vec<serde_json::Value>, cx: &mut App) {
+        if let Some(runtime) = &self.0.read(cx).builtins.runtime {
+            runtime.update_panel_header_regions(facts);
+        }
     }
     fn panel_header_mods(&self, cx: &App) -> Vec<pm_shell::view::PanelHeaderMod> {
         self.0.read(cx).extensions.v4_header_mods.clone()
@@ -1168,6 +1228,14 @@ impl Controller {
             .find(|(m, _, _)| *m == v.channels)
         {
             on.insert((*command).to_owned());
+        }
+        // The View ▸ Viewer submenus' checks: the output and media modes.
+        on.insert(format!("viewer.output:{}", v.output_mode.name()));
+        if let Some(command) = crate::viewer2::media_mode_command(v.media_mode) {
+            on.insert(command);
+        }
+        if v.popout.is_some() {
+            on.insert("viewer.popout".to_owned());
         }
         if let Some(timeline) = &v.builtins.timeline {
             if timeline.read(cx).hides_shy() {
@@ -1641,7 +1709,8 @@ impl Controller {
         })
         .detach();
         // The profile's Appearance and Download Updates Automatically, from launch on.
-        crate::appearance::follow(&kernel.state());
+        crate::appearance::follow(&kernel.state(), cx);
+        #[cfg(target_os = "macos")]
         crate::updates::follow(&kernel.state(), cx);
         let events = kernel.subscribe();
         let (tx, rx) = async_channel::unbounded();
@@ -1698,7 +1767,8 @@ impl Controller {
                                 KernelEvent::StateChanged { change, .. } => {
                                     if !matches!(change, pm_kernel::state::StateChange::Ui { .. }) {
                                         force_panels = true;
-                                        crate::appearance::follow(&v.kernel.state());
+                                        crate::appearance::follow(&v.kernel.state(), cx);
+                                        #[cfg(target_os = "macos")]
                                         crate::updates::follow(&v.kernel.state(), cx);
                                     }
                                 }
@@ -1714,13 +1784,16 @@ impl Controller {
             }
         })
         .detach();
-        let layer = host.borrow().viewer_layer();
-        pm_engine_service::layers::configure_layer(
-            objc2::MainThreadMarker::new().unwrap(),
-            &layer,
-            &engine.metal_device(),
-        )
-        .expect("viewer layer");
+        #[cfg(target_os = "macos")]
+        {
+            let layer = host.borrow().viewer_layer();
+            pm_engine_service::layers::configure_layer(
+                objc2::MainThreadMarker::new().unwrap(),
+                &layer,
+                &engine.metal_device(),
+            )
+            .expect("viewer layer");
+        }
         host.borrow().set_viewer_label("Composition viewer");
         let mut builtins = crate::builtins::Host::default();
         builtins.export_tasks = crate::export_coordinator::tasks();
@@ -1732,6 +1805,7 @@ impl Controller {
         Self {
             builtins,
             extensions,
+            bridge_windows: None,
             project_extension_scope: None,
             font_broker: None,
             composition_views: Default::default(),
@@ -1816,6 +1890,7 @@ impl Controller {
             playback: Default::default(),
             popout: None,
             studio_panes: vec![],
+            #[cfg(target_os = "macos")]
             studio_pane_targets: vec![],
             studio_pane_sender: None,
             studio_pane_scenes: Default::default(),
@@ -1827,7 +1902,6 @@ impl Controller {
             message: "No project".into(),
             raw_note_at: None,
             action_toast: None,
-            svg_sources: Default::default(),
             path: None,
             recent: vec![],
             frame_facts: Default::default(),
@@ -1863,6 +1937,8 @@ impl Controller {
             gizmo_lock: Default::default(),
             gizmo_depicts: crate::gizmo_layer::Depicts::Now,
             gizmo_marks: Vec::new(),
+            #[cfg(windows)]
+            viewer_layer: pm_engine_service::Layer::new(),
             tool: "toolSelect".into(),
             shape_variant: "rect".into(),
             last_tool_event: None,
@@ -1885,6 +1961,7 @@ impl Controller {
             shortcut_recording: None,
             shortcut_asked: None,
             workspace_after_open: false,
+            mash_after_open: None,
             keymap_revision: None,
             keymap_seen: None,
             shortcuts_page: serde_json::Value::Null,
@@ -1905,16 +1982,25 @@ impl Controller {
         cx.spawn(async move |this, cx| {
             let mut sequence = None;
             loop {
-                let current = this.update(cx, |v, _| {
-                    let current = v.builtins.export_tasks.lock().unwrap().sequence();
+                let state = this.update(cx, |v, _| {
+                    let tasks = v.builtins.export_tasks.lock().unwrap();
+                    let current = tasks.sequence();
+                    let active = v.builtins.export_job.is_some()
+                        || tasks.iter().next().is_some();
+                    drop(tasks);
                     if sequence != Some(current) {
                         v.sync_export_toolbar();
                     }
-                    current
+                    (current, active)
                 });
-                let Ok(current) = current else { break };
+                let Ok((current, active)) = state else { break };
                 sequence = Some(current);
-                cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+                let interval = if active {
+                    std::time::Duration::from_millis(150)
+                } else {
+                    std::time::Duration::from_secs(2)
+                };
+                cx.background_executor().timer(interval).await;
             }
         }).detach();
         self.load_recent(cx);
@@ -2465,7 +2551,7 @@ impl Controller {
         self.host.borrow().set_document_metadata(
             &title,
             &copy_subtitle(
-                p.session.as_ref().map(|s| &s.metadata),
+                p.session.as_ref().map(|s| s.metadata.as_ref()),
                 if self.unprotected && !saving {
                     "Not protected: save now"
                 } else {
@@ -2525,11 +2611,22 @@ impl Controller {
         } else if !p.history.waiting && self.message == UNDO_WAITING {
             self.message.clear();
         }
+        let interface_changed = self.published.as_ref().is_none_or(|before|
+            before.workspace != p.workspace
+                || before.ui_state.timeline.get("columns") != p.ui_state.timeline.get("columns")
+                || before.ui_state.timeline.get("nativeLayerColumn") != p.ui_state.timeline.get("nativeLayerColumn"));
         self.published = Some(p);
+        if interface_changed {
+            // Publication may be delivered while the shell is drawing. Never
+            // lease the shell Editor synchronously from that callback.
+            let controller = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = controller.update(cx, |c, cx| crate::panel_bridge::refresh_interface_mod(c, cx));
+            });
+        }
         if tool_ui_changed {
             self.emit_tool_state_events();
         }
-        self.watch_svg_sources(cx);
         if document_changed {
             self.reconcile_missing_definitions();
         }
@@ -2633,7 +2730,11 @@ impl Controller {
     /// open then is one its owner left open; the kernel decides that when
     /// the call runs (and waits for an agent's edit that is applying).
     pub fn not_editing(&self, cx: &App) -> bool {
-        objc2_app_kit::NSEvent::pressedMouseButtons() == 0
+        #[cfg(target_os = "macos")]
+        let no_buttons = objc2_app_kit::NSEvent::pressedMouseButtons() == 0;
+        #[cfg(windows)]
+        let no_buttons = !pm_shell::left_button_held();
+        no_buttons
             && !self
                 .builtins
                 .gizmos
@@ -2898,6 +2999,66 @@ impl Controller {
             _ => {}
         }
     }
+    /// Insert, Overwrite or Append the selected media on V1 (the primary
+    /// track), clips end to end, in one Undo step with the room it needs
+    /// (`TimelineModel::storyline_room`).
+    pub(crate) fn edit_into_storyline(&mut self, command: &str, assets: &[String], cx: &mut Context<Self>) {
+        let Some(published) = &self.published else {
+            return;
+        };
+        if assets.is_empty() {
+            self.message = "Select media in the Project panel to edit it into the timeline.".into();
+            cx.notify();
+            return;
+        }
+        let Some(timeline) = self.builtins.timeline.clone() else {
+            return;
+        };
+        let append = command == "timeline.appendClip";
+        let insert = command != "timeline.overwriteClip";
+        let time = if append { timeline.read(cx).model().storyline_end() } else { self.time() };
+        let still = self.pro_media.preferences().placing();
+        let (layers, mut adds) =
+            match pm_builtins::media_import::place_items(published, assets, &[], time, None, still) {
+                Ok(placed) => placed,
+                Err(why) => {
+                    self.message = why;
+                    cx.notify();
+                    return;
+                }
+            };
+        let mut at = time;
+        for c in adds.iter_mut() {
+            if let pm_kernel::Command::Layer(pm_kernel::LayerCommand::Add(add)) = c {
+                add.from = Some(at);
+                at += add.duration.unwrap_or(0.);
+            }
+        }
+        let (room, track) = match timeline.read(cx).model().storyline_room(time, at - time, insert) {
+            Ok(room) => room,
+            Err(why) => {
+                self.message = why.to_string();
+                cx.notify();
+                return;
+            }
+        };
+        for c in adds.iter_mut() {
+            if let pm_kernel::Command::Layer(pm_kernel::LayerCommand::Add(add)) = c {
+                add.track = Some(track);
+            }
+        }
+        let mut commands = room;
+        commands.extend(adds);
+        let label = match command {
+            "timeline.overwriteClip" => "Overwrite",
+            "timeline.appendClip" => "Append to Storyline",
+            _ => "Insert",
+        };
+        self.run_layer_plan(
+            crate::layer_commands::Plan { label: label.into(), commands, select: Some(layers), count_keys: None },
+            cx,
+        );
+    }
     /// The Project panel asks before removing unused media or deleting media
     /// with layer references. It applies approval in one Undo step.
     pub(crate) fn confirm_delete_media(
@@ -3090,11 +3251,20 @@ impl Controller {
                 pm_engine_service::trace::now()
             };
         }
-        objc2::MainThreadMarker::new()
-            .and_then(|main| objc2_app_kit::NSApplication::sharedApplication(main).currentEvent())
-            .map(|e| e.timestamp())
-            .filter(|t| t.is_finite() && *t > 0.)
-            .unwrap_or_else(pm_engine_service::trace::now)
+        #[cfg(target_os = "macos")]
+        {
+            objc2::MainThreadMarker::new()
+                .and_then(|main| {
+                    objc2_app_kit::NSApplication::sharedApplication(main).currentEvent()
+                })
+                .map(|e| e.timestamp())
+                .filter(|t| t.is_finite() && *t > 0.)
+                .unwrap_or_else(pm_engine_service::trace::now)
+        }
+        #[cfg(windows)]
+        {
+            pm_engine_service::trace::now()
+        }
     }
     pub fn seek(&mut self, seconds: f64) {
         self.seek_at(seconds, Self::event_time());
@@ -3520,8 +3690,25 @@ impl Controller {
                         if hidden {
                             v.host.borrow().set_attention(true);
                         }
-                        let answer = recovery.alert.clone().background_sheet(&v.host.borrow().window, cx);
-                        (answer, hidden)
+                        // Development builds left running unattended (review
+                        // runs on an isolated profile, `PM_NATIVE_AUTO_RECOVER=1`)
+                        // answer Recover themselves: nothing is lost and no one
+                        // has to be at the window. Release builds always ask.
+                        let auto = cfg!(debug_assertions)
+                            && std::env::var_os("PM_NATIVE_AUTO_RECOVER").is_some()
+                            && recovery
+                                .alert
+                                .buttons
+                                .iter()
+                                .any(|b| b.action == crate::surfaces::recovery::Action::Recover);
+                        let answer = if auto {
+                            let (tx, rx) = async_channel::bounded(1);
+                            let _ = tx.try_send(Some(crate::surfaces::recovery::Action::Recover));
+                            rx
+                        } else {
+                            recovery.alert.clone().background_sheet(&v.host.borrow().window, cx)
+                        };
+                        (answer, hidden && !auto)
                     });
                     // Release the process-wide transition fence while waiting on
                     // unbounded human UI input; re-acquire before kernel commit/cancel.
@@ -4443,7 +4630,10 @@ impl Controller {
                 headroom: 1.,
                 crop: None,
             },
+            #[cfg(target_os = "macos")]
             layer: Some(self.host.borrow().viewer_layer()),
+            #[cfg(windows)]
+            layer: Some(self.viewer_layer),
             rate: self.rate,
             end: Some((self.duration() * TICKS_PER_SECOND as f64) as i64),
             audio: true,
@@ -5030,12 +5220,6 @@ impl Controller {
                 &serde_json::json!({ "name": &cmd.name, "args": &cmd.args }),
             );
         }
-        if cmd.name == "vector.updateSvg" {
-            if let Some(layer) = cmd.args.first().and_then(serde_json::Value::as_str) {
-                self.update_linked_svg(layer.to_owned(), cx);
-            }
-            return true;
-        }
         if cmd.name == crate::v4_quote::CITE_COMMAND {
             return self
                 .builtins
@@ -5594,6 +5778,18 @@ impl Controller {
                 }
                 self.viewer_action(action, cx);
             }
+            // The View ▸ Viewer submenus' rows name parameterized commands.
+            name if name.starts_with("viewer.") => {
+                let Some(action) = crate::viewer2::command_action(name) else {
+                    eprintln!("dbg viewer: no action for {name}");
+                    return false;
+                };
+                if self.viewer.is_none() {
+                    eprintln!("dbg viewer: no engine viewer for {name}");
+                    return false;
+                }
+                self.viewer_action(action, cx);
+            }
             "toggleSkimming" => self.toggle_skimming(cx),
             "toggleAudioSkimming" => self.toggle_audio_skimming(cx),
             "toggleLayerControls" => {
@@ -5669,17 +5865,65 @@ impl Controller {
                 }
                 let paused = self.mcp.toggle_pause(&session.project);
                 self.message = if paused {
-                    "Agent paused · ⇧⌘. to resume"
+                    crate::shortcuts::platform_label("Agent paused · ⇧⌘. to resume")
                 } else {
-                    "Agent resumed"
-                }
-                .into();
+                    "Agent resumed".into()
+                };
                 // A paused run sends nothing new: the toolbar pill reads the
                 // pause now, not at the run's next event.
                 self.drain_builtins(cx);
             }
             "agent" => self.toggle_agent(window, cx),
             "bringWorkspace" => self.bring_workspace(window, cx),
+            // A mounted page tab (a mash's page bar, Resolve's) switches to
+            // its workspace, as the script's pm.workspace.activate does; a
+            // mounted panel button (Resolve's interface toolbar: Media Pool,
+            // Effects, Inspector…) shows its panel, or hides it when it
+            // shows. The command arrives while the Editor updates: deferred,
+            // as v4.platform's ops are, so they can update it.
+            // A panel's button asks the Agent (a beginner's "Auto captions"):
+            // the Agent panel shows, and a new thread sends the request.
+            "agent.ask" => {
+                let Some(prompt) = cmd.args.first().and_then(|v| v.as_str()).map(str::to_owned)
+                else {
+                    return false;
+                };
+                self.ask_agent(prompt, window, cx);
+            }
+            "workspace.activate" | "panel.toggle" => {
+                let Some(id) = cmd.args.first().and_then(|v| v.as_str()).map(str::to_owned)
+                else {
+                    return false;
+                };
+                let toggle = cmd.name == "panel.toggle";
+                let this = cx.entity().downgrade();
+                window.defer(cx, move |_, cx| {
+                    let Some(this) = this.upgrade() else { return };
+                    this.update(cx, |v, cx| {
+                        let result = if toggle {
+                            let input = serde_json::json!({ "panelId": id });
+                            v.handle_control_plane_ext_request("ext.layout.close", &input, cx)
+                                .or_else(|_| {
+                                    v.handle_control_plane_ext_request(
+                                        "ext.layout.open",
+                                        &input,
+                                        cx,
+                                    )
+                                })
+                        } else {
+                            v.handle_control_plane_ext_request(
+                                "ext.workspace.activate",
+                                &serde_json::json!({ "id": id }),
+                                cx,
+                            )
+                        };
+                        if let Err(err) = result {
+                            v.message = err;
+                        }
+                        cx.notify();
+                    });
+                });
+            }
             "quit" => cx.defer(crate::lifecycle::begin_quit),
             // Close Project always closes the open project and returns this
             // window to Home (even if a page like Settings is showing). On
@@ -5789,6 +6033,7 @@ impl Controller {
                     self.confirm_speech_delete(id, cx);
                 }
             }
+            "interface.reconcile" => self.reconcile_interface(cx),
             "modToggle" => {
                 if let (Some(id), Some(enabled)) = (
                     cmd.args.first().and_then(|v| v.as_str()).map(str::to_owned),
@@ -5797,9 +6042,13 @@ impl Controller {
                 {
                     let controller = cx.entity().downgrade();
                     cx.defer(move |cx| {
-                        let _ = shell.update(cx, |e, cx| e.toggle_interface_mod(&id, enabled, cx));
                         if let Some(c) = controller.upgrade() {
-                            c.update(cx, |c, cx| c.sync_shell_after_control_plane(&shell, cx));
+                            if let Err(error) = crate::panel_bridge::toggle_interface_mod_live(&c, &shell, &id, enabled, cx) {
+                                c.update(cx, |ctrl, cx| {
+                                    ctrl.message = format!("Couldn't switch interface mod: {error}");
+                                    cx.notify();
+                                });
+                            }
                         }
                     });
                 }
@@ -5827,6 +6076,22 @@ impl Controller {
             "native.saveTake" => {
                 crate::takes_panel::dispatch(&cmd.name, || self.save_take(cx));
             }
+            // Source edits as Resolve (F9 Insert, F10 Overwrite) and Final
+            // Cut (W, D, E) make them: the media selected in the Project
+            // panel goes onto V1 at the playhead (Append: at the end of V1).
+            "timeline.insertClip" | "timeline.overwriteClip" | "timeline.appendClip" => {
+                if let Some(runtime) = self.builtins.runtime.clone() {
+                    let name = cmd.name.clone();
+                    cx.spawn(async move |this, cx| {
+                        let (assets, _) = cx
+                            .background_executor()
+                            .spawn(async move { runtime.project_timeline_items(false) })
+                            .await;
+                        let _ = this.update(cx, |v, cx| v.edit_into_storyline(&name, &assets, cx));
+                    })
+                    .detach();
+                }
+            }
             "native.addCompositionToTimeline" | "native.addLayerFromAsset" => {
                 if let Some(runtime) = self.builtins.runtime.clone() {
                     let compositions = cmd.name == "native.addCompositionToTimeline";
@@ -5843,6 +6108,18 @@ impl Controller {
             "saveAs" => self.save_dialog(cx),
             "renderPending" => self.render_pending(cx),
             "export" => self.show_builtin("export", window, cx),
+            // Development review command: `exportRun:<format>:<path>` runs a
+            // real export with the project's own options, no sheet/picker.
+            "exportRun" => {
+                let format = cmd.args.first().and_then(|a| a.as_str()).unwrap_or("mp4");
+                let path = cmd
+                    .args
+                    .get(1)
+                    .and_then(|a| a.as_str())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::env::temp_dir().join(format!("powermove-review.{format}")));
+                self.review_export_run(format, &path, cx);
+            }
             "undo" | "contextUndo" => {
                 let seal_left_open = self.not_editing(cx);
                 self.call(
@@ -5859,24 +6136,87 @@ impl Controller {
                     return false;
                 };
                 let time = self.time();
-                let sheet = crate::dialogs::appkit::precompose_sheet(
-                    &self.host.borrow().window,
-                    &draft,
-                    &pm_shell::tokens(),
-                    objc2::MainThreadMarker::new().expect("menu commands run on the main thread"),
-                );
-                cx.spawn(async move |this, cx| {
-                    let answer = sheet.result.recv().await;
-                    drop(sheet.target);
-                    if let Ok(Some(draft)) = answer {
-                        let _ = this.update(cx, |v, cx| {
-                            let plan =
-                                crate::layer_commands::precompose_plan(&published, &draft, time);
-                            v.run_layer_plan(plan, cx);
-                        });
-                    }
-                })
-                .detach();
+                #[cfg(windows)]
+                {
+                    let surface = draft.surface(
+                        crate::dialogs::DialogId("precompose".into()),
+                        crate::dialogs::WindowId("editor".into()),
+                    );
+                    let sheet = crate::sheets::OpenSheet::present(
+                        crate::sheets::from_surface(&surface, &pm_shell::tokens()),
+                        &self.host.borrow().window,
+                        Some("name"),
+                    );
+                    sheet.use_sheet_keys();
+                    cx.spawn(async move |this, cx| {
+                        // The id stream mirrors the AppKit `control:` target:
+                        // a toggle sends its own id, the footer "confirm"/
+                        // "cancel", Return/Escape "apply"/"cancel".
+                        let answer = loop {
+                            let Ok(id) = sheet.actions.recv().await else {
+                                break None;
+                            };
+                            match id.as_str() {
+                                // Keep the pair exclusive; the overlay draws
+                                // each switch the row's label carries.
+                                "leave" | "move" => {
+                                    let other = if id == "leave" { "move" } else { "leave" };
+                                    if sheet.text(&id) == "true"
+                                        && let Some(c) = sheet.sheet.controls.get(other)
+                                    {
+                                        c.on.set(false);
+                                    }
+                                }
+                                "confirm" | "apply" => {
+                                    let on = |id: &str| sheet.text(id) == "true";
+                                    break Some(crate::dialogs::PrecomposeDraft {
+                                        name: sheet.text("name"),
+                                        leave: on("leave"),
+                                        adjust_duration: on("adjust"),
+                                        size_to_selection: on("size"),
+                                        open_after: on("open"),
+                                        ..draft.clone()
+                                    });
+                                }
+                                "cancel" | "escape" => break None,
+                                _ => {}
+                            }
+                        };
+                        sheet.close();
+                        if let Some(draft) = answer {
+                            let _ = this.update(cx, |v, cx| {
+                                let plan = crate::layer_commands::precompose_plan(
+                                    &published, &draft, time,
+                                );
+                                v.run_layer_plan(plan, cx);
+                            });
+                        }
+                    })
+                    .detach();
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let sheet = crate::dialogs::appkit::precompose_sheet(
+                        &self.host.borrow().window,
+                        &draft,
+                        &pm_shell::tokens(),
+                        objc2::MainThreadMarker::new()
+                            .expect("menu commands run on the main thread"),
+                    );
+                    cx.spawn(async move |this, cx| {
+                        let answer = sheet.result.recv().await;
+                        drop(sheet.target);
+                        if let Ok(Some(draft)) = answer {
+                            let _ = this.update(cx, |v, cx| {
+                                let plan = crate::layer_commands::precompose_plan(
+                                    &published, &draft, time,
+                                );
+                                v.run_layer_plan(plan, cx);
+                            });
+                        }
+                    })
+                    .detach();
+                }
             }
             "composition.flowchart" => {
                 let mut host = self.host.borrow_mut();
@@ -6139,6 +6479,28 @@ impl Controller {
                     });
                 }
             }
+            // First run's editor mash: the Agent panel needs a project, so
+            // with none open a blank one comes first.
+            "firstRunInterfaceMash" => {
+                let Some(mash) = cmd.args.first().filter(|m| m.is_object()).cloned() else {
+                    return false;
+                };
+                if self.session.is_some() {
+                    self.send_interface_mash(mash, window, cx);
+                } else if let Some(library) = self.library(cx) {
+                    self.mash_after_open = Some(mash);
+                    library.update(cx, |v, cx| {
+                        let _ = v.controller.refresh();
+                        let _ = v.controller.begin_new(
+                            String::new(),
+                            None,
+                            &crate::project_library::default_format(),
+                        );
+                        let _ = v.controller.create();
+                        v.pump(cx);
+                    });
+                }
+            }
             // Settings › Account (the billing return link, Aero's Subscribe).
             "accountSettings" => {
                 self.builtins.settings_page = Some("account".into());
@@ -6248,6 +6610,18 @@ impl Controller {
                 if !panned {
                     self.host.borrow().send_command("play", vec![]);
                 }
+            }
+            // The popup button and Space use the same temporary, key-bounded
+            // playback. Pause still goes through the normal transport below.
+            "play" if self.viewer.is_some() && self.easing_preview_range(cx).is_some() => {
+                if self.running() {
+                    self.transport(TransportCommand::Pause);
+                } else if let Some(range) = self.easing_preview_range(cx) {
+                    self.skim(None, Self::event_time());
+                    pm_telemetry::note_playback_target(self.rate.to_f64() as f32);
+                    self.start_easing_preview(range);
+                }
+                self.tick_builtins(cx);
             }
             // Space on a Project item a click left with the keyboard is the
             // item's (Quick Look, as in Finder): Play declines and the key

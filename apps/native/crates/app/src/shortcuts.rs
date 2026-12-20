@@ -115,9 +115,11 @@ pub fn commands(table: &[Binding]) -> Vec<(String, String, String, String, Vec<V
             (title.to_owned(), id, label, command, args)
         })
         .collect();
+    let mut seen: std::collections::HashSet<String> =
+        out.iter().map(|row| row.1.clone()).collect();
     for b in table {
         let id = row_id(&b.command, &b.args);
-        if out.iter().any(|row| row.1 == id) {
+        if !seen.insert(id.clone()) {
             continue;
         }
         let label = key_only_label(&b.command, &b.args).unwrap_or_else(|| b.command.clone());
@@ -133,12 +135,19 @@ pub fn commands(table: &[Binding]) -> Vec<(String, String, String, String, Vec<V
 pub fn fact(map: &Keymap, recording: Option<&str>, asked: Option<&str>) -> Value {
     let table = keymap::effective(map);
     let entries = commands(&table);
+    let mut chords_by_target: std::collections::HashMap<(&str, &[Value]), Vec<&str>> =
+        std::collections::HashMap::with_capacity(table.len());
+    for b in &table {
+        chords_by_target
+            .entry((b.command.as_str(), b.args.as_slice()))
+            .or_default()
+            .push(b.chord.as_str());
+    }
     let keys_of = |command: &str, args: &[Value]| -> Vec<String> {
-        let mut keys: Vec<String> = table
-            .iter()
-            .filter(|b| b.command == command && b.args == args)
-            .map(|b| b.chord.clone())
-            .collect();
+        let mut keys: Vec<String> = chords_by_target
+            .get(&(command, args))
+            .map(|list| list.iter().map(|c| (*c).to_owned()).collect())
+            .unwrap_or_default();
         // A menu item's own key, while the person has not changed it.
         if keys.is_empty() && args.is_empty() && !changed(map, command) {
             keys.extend(menu_key(command));
@@ -155,11 +164,14 @@ pub fn fact(map: &Keymap, recording: Option<&str>, asked: Option<&str>) -> Value
         });
         keys
     };
+    let labels_by_target: std::collections::HashMap<(&str, &[Value]), &str> = entries
+        .iter()
+        .map(|e| ((e.3.as_str(), e.4.as_slice()), e.2.as_str()))
+        .collect();
     let label_of = |command: &str, args: &[Value]| {
-        entries
-            .iter()
-            .find(|e| e.3 == command && e.4 == args)
-            .map(|e| e.2.clone())
+        labels_by_target
+            .get(&(command, args))
+            .map(|label| (*label).to_owned())
             .unwrap_or_else(|| command.to_owned())
     };
     let rows: Vec<Value> = entries
@@ -170,7 +182,7 @@ pub fn fact(map: &Keymap, recording: Option<&str>, asked: Option<&str>) -> Value
                 "id": id,
                 "menu": title,
                 "label": label,
-                "keys": keys.iter().map(|k| menu::glyphs(k)).collect::<Vec<_>>(),
+                "keys": keys.iter().map(|k| display_glyphs(k)).collect::<Vec<_>>(),
                 "chords": keys,
                 "changed": map.bindings.iter().any(|a| a.command == *command && a.args == *args),
                 "fixed": menu::is_fixed(command),
@@ -180,7 +192,7 @@ pub fn fact(map: &Keymap, recording: Option<&str>, asked: Option<&str>) -> Value
                     .filter(|_| recording == Some(id.as_str()))
                     .and_then(|chord| {
                         let (_, other, menu_owned) = holder(map, id, chord)?;
-                        Some(json!({"keys": menu::glyphs(chord), "other": other, "menu": menu_owned}))
+                        Some(json!({"keys": display_glyphs(chord), "other": other, "menu": menu_owned}))
                     }),
             })
         })
@@ -196,7 +208,7 @@ pub fn fact(map: &Keymap, recording: Option<&str>, asked: Option<&str>) -> Value
             if let Some(menu) = clash.menu {
                 labels.push(menu);
             }
-            json!({"keys": menu::glyphs(&clash.chord), "chord": clash.chord, "labels": labels})
+            json!({"keys": display_glyphs(&clash.chord), "chord": clash.chord, "labels": labels})
         })
         .collect();
     json!({
@@ -206,6 +218,73 @@ pub fn fact(map: &Keymap, recording: Option<&str>, asked: Option<&str>) -> Value
         "conflicts": conflicts,
         "changed": !map.bindings.is_empty(),
     })
+}
+
+/// Text written with Mac modifier glyphs, drawn for this platform.
+///
+/// macOS keeps the glyphs. Windows uses key names, orders combined modifiers
+/// the Windows way, leaves a standalone key as "Alt" rather than "Alt+", and
+/// keeps the mouse-action hyphen in "⌘-drag" as "Ctrl-drag".
+pub(crate) fn platform_label(label: &str) -> String {
+    #[cfg(not(windows))]
+    {
+        label.to_owned()
+    }
+    #[cfg(windows)]
+    {
+        let chars: Vec<char> = label.chars().collect();
+        let mut out = String::with_capacity(label.len());
+        let mut i = 0;
+        while i < chars.len() {
+            if !matches!(chars[i], '⌘' | '⌥' | '⇧' | '⌃') {
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            let (mut ctrl, mut alt, mut shift) = (false, false, false);
+            while i < chars.len() {
+                match chars[i] {
+                    '⌘' | '⌃' => ctrl = true,
+                    '⌥' => alt = true,
+                    '⇧' => shift = true,
+                    _ => break,
+                }
+                i += 1;
+            }
+            let mut keys = Vec::with_capacity(3);
+            if ctrl {
+                keys.push("Ctrl");
+            }
+            if alt {
+                keys.push("Alt");
+            }
+            if shift {
+                keys.push("Shift");
+            }
+            out.push_str(&keys.join("+"));
+            let mouse_action =
+                i + 1 < chars.len() && chars[i] == '-' && chars[i + 1].is_alphanumeric();
+            if mouse_action {
+                out.push('-');
+                i += 1;
+            } else if i < chars.len() && !chars[i].is_whitespace() {
+                out.push('+');
+            }
+        }
+        out
+    }
+}
+
+/// A chord drawn for this platform (`⌘` on the Mac, `Ctrl+` on Windows).
+fn display_glyphs(chord: &str) -> String {
+    #[cfg(windows)]
+    {
+        pm_shell::popup::win_glyphs(chord)
+    }
+    #[cfg(not(windows))]
+    {
+        menu::glyphs(chord)
+    }
 }
 
 /// What a Shortcuts action asks of the app.
@@ -389,7 +468,7 @@ pub fn recorded(map: Keymap, id: &str, chord: &str, asked: Option<&str>) -> Reco
     if reserved(&chord) {
         return Recorded::Error(format!(
             "macOS uses {} itself. Type another.",
-            menu::glyphs(&chord)
+            display_glyphs(&chord)
         ));
     }
     let Some((other, _, menu_owned)) = holder(&map, id, &chord) else {
@@ -467,6 +546,19 @@ impl crate::session::Controller {
         );
         page["stamp"] = json!(stamp);
         self.shortcuts_page = page;
+    }
+    /// Stop listening for a shortcut because the Settings window owning the
+    /// prompt closed, and publish the page without its recording state.
+    #[cfg(windows)]
+    pub(crate) fn reset_shortcut_recording(&mut self) {
+        let recording = self.shortcut_recording.take();
+        let asked = self.shortcut_asked.take();
+        self.host.borrow_mut().record_next_key(false);
+        if recording.is_none() && asked.is_none() {
+            return;
+        }
+        let map = stored(&self.kernel.state());
+        self.rebuild_shortcuts_page(&map);
     }
     fn store_keymap(&mut self, map: Keymap, cx: &mut gpui::Context<Self>) {
         let Ok(value) = pm_model::json::parse(&keymap::to_value(&map).to_string()) else {
@@ -603,6 +695,56 @@ mod tests {
             .unwrap_or_else(|| panic!("no row {id}"))
     }
 
+    /// The glyph assertion for the platform this test is running on.
+    fn glyphs(mac: &str, windows: &str) -> String {
+        if cfg!(windows) {
+            windows.into()
+        } else {
+            mac.into()
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn platform_label_uses_windows_key_names() {
+        for (mac, windows) in [
+            ("⌘F", "Ctrl+F"),
+            ("Open… ⌘O", "Open… Ctrl+O"),
+            ("New Project ⌥⌘N", "New Project Ctrl+Alt+N"),
+            ("Compile · ⌘Return", "Compile · Ctrl+Return"),
+            (
+                "Release ⌥ to add it as editable shapes",
+                "Release Alt to add it as editable shapes",
+            ),
+            (
+                "Hold ⌥ to add it as a flat image instead",
+                "Hold Alt to add it as a flat image instead",
+            ),
+            ("⌥", "Alt"),
+            ("⇧", "Shift"),
+            ("⌥← / ⌥→", "Alt+← / Alt+→"),
+            ("⇧G", "Shift+G"),
+            (
+                "Click to insert · ⌘-drag to bend",
+                "Click to insert · Ctrl-drag to bend",
+            ),
+            (
+                "Agent paused · ⇧⌘. to resume",
+                "Agent paused · Ctrl+Shift+. to resume",
+            ),
+        ] {
+            assert_eq!(platform_label(mac), windows, "{mac}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn platform_label_keeps_mac_glyphs() {
+        for label in ["⌘F", "New Project ⌥⌘N", "Agent paused · ⇧⌘. to resume"] {
+            assert_eq!(platform_label(label), label);
+        }
+    }
+
     #[test]
     fn every_command_has_a_name_and_its_keys_as_glyphs() {
         let page = fact(&Keymap::default(), None, None);
@@ -620,17 +762,27 @@ mod tests {
         let split_tool = row(&page, "timeline.tool:split");
         assert_eq!(split_tool["label"], "Split Tool");
         assert_eq!(split_tool["keys"], json!(["C"]));
-        assert_eq!(row(&page, "rippleTrimIn")["keys"], json!(["⌥⇧["]));
-        assert_eq!(row(&page, "fitView")["keys"], json!(["⇧\\"]));
+        assert_eq!(
+            row(&page, "rippleTrimIn")["keys"],
+            json!([glyphs("⌥⇧[", "Alt+Shift+[")])
+        );
+        assert_eq!(
+            row(&page, "fitView")["keys"],
+            json!([glyphs("⇧\\", "Shift+\\")])
+        );
         // The viewer's keys are listed too, under View.
-        for (id, glyph) in [
-            ("viewer.grid", "⌘'"),
-            ("viewer.rulers", "⌘R"),
-            ("viewer.zoom200", "⌘2"),
-            ("viewer.showRed", "⌥1"),
-            ("viewer.showAlphaOverlay", "⌥5"),
+        for (id, mac, windows) in [
+            ("viewer.grid", "⌘'", "Ctrl+'"),
+            ("viewer.rulers", "⌘R", "Ctrl+R"),
+            ("viewer.zoom200", "⌘2", "Ctrl+2"),
+            ("viewer.showRed", "⌥1", "Alt+1"),
+            ("viewer.showAlphaOverlay", "⌥5", "Alt+5"),
         ] {
-            assert_eq!(row(&page, id)["keys"], json!([glyph]), "{id}");
+            assert_eq!(
+                row(&page, id)["keys"],
+                json!([glyphs(mac, windows)]),
+                "{id}"
+            );
             assert_eq!(row(&page, id)["menu"], "View", "{id}");
         }
         // One shortcut per key: the Control twin of Command-S is not listed.

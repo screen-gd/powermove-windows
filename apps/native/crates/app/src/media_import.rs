@@ -1,5 +1,7 @@
 //! Import Media from the UI. Pickers and drops land here on the main thread;
 //! probing, byte retention and the kernel's reply all wait on a worker.
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use crate::{platform, session::Controller};
 use gpui::{App, Context};
 use pm_builtins::media_import::{ImportProgress, ImportRequest, Outcome, SvgPlacement, extensions};

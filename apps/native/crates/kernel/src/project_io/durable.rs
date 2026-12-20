@@ -84,7 +84,50 @@ pub(crate) fn stat_of(meta: &fs::Metadata) -> FileStat {
     }
 }
 
-#[cfg(not(unix))]
+/// Windows: identity is the volume serial and file index, which `Metadata`
+/// does not expose on stable Rust, so a stat comes from the file's handle.
+/// `mode` carries the read-only attribute as Unix write bits; there is no
+/// uid or gid.
+#[cfg(windows)]
+fn stat_info(info: crate::fsx::Info) -> FileStat {
+    const READONLY: u32 = 0x1;
+    FileStat {
+        dev: info.dev,
+        ino: info.ino,
+        size: info.size,
+        mode: if info.attributes & READONLY != 0 { 0o444 } else { 0o644 },
+        uid: 0,
+        gid: 0,
+        mtime_ns: info.mtime_ns,
+        ctime_ns: info.ctime_ns,
+    }
+}
+
+/// The [`FileStat`] of an open file.
+pub(crate) fn stat_file(file: &File) -> io::Result<FileStat> {
+    #[cfg(windows)]
+    return crate::fsx::info(file).map(stat_info);
+    #[cfg(not(windows))]
+    Ok(stat_of(&file.metadata()?))
+}
+
+/// The [`FileStat`] of what `path` names, whose metadata is `meta`
+/// (`symlink_metadata` unless `follow`). Unix reads it from `meta`; Windows
+/// opens `path` for its identity.
+pub(crate) fn stat_named(path: &Path, meta: &fs::Metadata, follow: bool) -> io::Result<FileStat> {
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        crate::fsx::path_info(path, follow).map(stat_info)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, follow);
+        Ok(stat_of(meta))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn stat_of(meta: &fs::Metadata) -> FileStat {
     let mtime = meta
         .modified()
@@ -131,7 +174,13 @@ pub(crate) fn wall_ns() -> i64 {
 
 /// The tick of a volume whose timestamps carry nanoseconds (APFS: distinct
 /// stamps for writes ~4 µs apart, measured 2026-11-14), with margin.
+#[cfg(not(windows))]
 const FINE_TICK_NS: i128 = 10_000;
+/// NTFS stamps are in 100 ns units but take the system time of the last
+/// clock tick, which advances every 15.6 ms at most: two writes within one
+/// tick share a stamp. So the clock must be a whole tick past it.
+#[cfg(windows)]
+const FINE_TICK_NS: i128 = 20_000_000;
 
 /// Whether a file's timestamps have fine resolution: at least one of them
 /// is not a whole number of microseconds. Stamps that are whole seconds,
@@ -216,7 +265,7 @@ impl HeldFile {
         &self.file
     }
     fn stat(&self) -> io::Result<FileStat> {
-        Ok(stat_of(&self.file.metadata()?))
+        stat_file(&self.file)
     }
     /// Where the system says this file is now (it follows a rename or a
     /// move on its volume). `None` when it has no name any more.
@@ -236,7 +285,32 @@ impl HeldFile {
         });
         linked.then(|| PathBuf::from(std::ffi::OsString::from_vec(buf)))
     }
-    #[cfg(not(target_os = "macos"))]
+    /// Follow the held file across a same-volume move. `moved` verifies the name, identity and bytes.
+    #[cfg(windows)]
+    pub(crate) fn current_path(&self) -> Option<PathBuf> {
+        use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+        let mut buf = vec![0u16; 512];
+        loop {
+            // SAFETY: the held file is live and buf has the requested capacity in WCHARs.
+            let n = unsafe {
+                GetFinalPathNameByHandleW(
+                    self.file.as_raw_handle(),
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    0,
+                )
+            } as usize;
+            if n == 0 {
+                return None;
+            }
+            if n < buf.len() {
+                return Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])));
+            }
+            buf.resize(n + 1, 0);
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub(crate) fn current_path(&self) -> Option<PathBuf> {
         None
     }
@@ -247,7 +321,9 @@ impl HeldFile {
 /// (the old app never wrote through a symlink supplied as a destination).
 pub(crate) fn lstat_file(path: &Path) -> Result<Option<FileStat>, ProjectIoError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => Ok(Some(stat_of(&meta))),
+        Ok(meta) if meta.is_file() => Ok(Some(
+            stat_named(path, &meta, false).map_err(|e| io_err(path, e))?,
+        )),
         Ok(_) => Err(ProjectIoError::Invalid(
             "The destination cannot be safely backed up. Choose another file with Save As.".into(),
         )),
@@ -277,12 +353,12 @@ impl FileVersion {
             return Ok(None);
         };
         let file = File::open(path).map_err(|e| io_err(path, e))?;
-        let opened = stat_of(&file.metadata().map_err(|e| io_err(path, e))?);
+        let opened = stat_file(&file).map_err(|e| io_err(path, e))?;
         if !info.same_file(&opened) {
             return Err(ProjectIoError::ChangedOnDisk);
         }
         let hash = hex(&hash_reader(&file, path)?.finalize());
-        let after = stat_of(&file.metadata().map_err(|e| io_err(path, e))?);
+        let after = stat_file(&file).map_err(|e| io_err(path, e))?;
         let relinked = lstat_file(path)?;
         if !info.same_file(&after) || relinked.as_ref().is_none_or(|s| !info.same_file(s)) {
             return Err(ProjectIoError::ChangedOnDisk);
@@ -381,10 +457,35 @@ impl FileVersion {
     }
 }
 
+/// Windows application-data roots documents should not be mistaken for.
+#[cfg(windows)]
+fn windows_private_roots() -> Vec<PathBuf> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .or_else(|| {
+            let mut combined = std::env::var_os("HOMEDRIVE")?;
+            combined.push(std::env::var_os("HOMEPATH")?);
+            Some(combined)
+        })
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
+    let mut roots: Vec<PathBuf> = ["APPDATA", "LOCALAPPDATA"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if let Some(home) = home {
+        roots.push(home.join("AppData"));
+    }
+    roots
+}
+
 /// Whether `path` is somewhere a person keeps documents: not inside a
 /// hidden folder (a Trash is one), not inside a bundle or another package
 /// (known by the folder's extension), not in a system folder, and not in the
-/// user's Library other than the folders sync clients keep documents in.
+/// user's private library or application-data folders other than the folders
+/// sync clients keep documents in.
 pub(crate) fn is_document_place(path: &Path) -> bool {
     const PACKAGES: &[&str] = &[
         "app",
@@ -436,11 +537,18 @@ pub(crate) fn is_document_place(path: &Path) -> bool {
     if SYSTEM.iter().any(|folder| path.starts_with(folder)) {
         return false;
     }
+    #[cfg(not(windows))]
     if let Some(library) = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library"))
         && path.starts_with(&library)
         && !path.starts_with(library.join("Mobile Documents"))
         && !path.starts_with(library.join("CloudStorage"))
     {
+        return false;
+    }
+    #[cfg(windows)]
+    if windows_private_roots().iter().any(|root| {
+        path.starts_with(root) || root.canonicalize().is_ok_and(|real| path.starts_with(real))
+    }) {
         return false;
     }
     let Some(folder) = path.parent() else {
@@ -452,6 +560,7 @@ pub(crate) fn is_document_place(path: &Path) -> bool {
         };
         let name = name.to_string_lossy();
         name.starts_with('.')
+            || (cfg!(windows) && name.eq_ignore_ascii_case("$Recycle.Bin"))
             || Path::new(&*name)
                 .extension()
                 .and_then(OsStr::to_str)
@@ -574,13 +683,7 @@ fn hash_reader_while(
             read_retry(|| file.read_at(&mut buf, offset))
         };
         #[cfg(not(unix))]
-        let n = {
-            use std::io::{Seek, SeekFrom};
-            let mut reader = file;
-            reader
-                .seek(SeekFrom::Start(offset))
-                .and_then(|_| read_retry(|| reader.read(&mut buf)))
-        };
+        let n = read_retry(|| crate::fsx::read_at(file, &mut buf, offset));
         let n = n.map_err(|e| io_err(path, e))?;
         if n == 0 {
             break;
@@ -757,7 +860,7 @@ pub(crate) fn folder_sync(dir: &Path, hooks: &PublishHooks) -> Result<Folder, Pr
     } else {
         dir
     };
-    let handle = File::open(dir).map_err(|e| io_err(dir, e))?;
+    let handle = crate::fsx::open_dir(dir).map_err(|e| io_err(dir, e))?;
     let (full, plain) = hooks.folder_sync.as_ref().map_or((None, None), |f| f());
     let injected = |errno: i32| Err(io::Error::from_raw_os_error(errno));
     let full = match full.map_or_else(|| handle.sync_all(), injected) {
@@ -815,9 +918,12 @@ fn folder_sync_as(dir: &Path, probed: Folder, hooks: &PublishHooks) -> Result<()
     }
 }
 
-/// ENOTSUP, or EINVAL from a descriptor that cannot be synced.
+/// ENOTSUP, or EINVAL from a descriptor that cannot be synced. On Windows
+/// also `ERROR_INVALID_FUNCTION` and `ERROR_NOT_SUPPORTED`, the answers of
+/// a volume that cannot flush a folder.
 fn folder_sync_unsupported(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(45) | Some(22))
+        || (cfg!(windows) && matches!(e.raw_os_error(), Some(1) | Some(50)))
 }
 
 #[cfg(test)]
@@ -1452,11 +1558,9 @@ fn create_exclusive(
         let read = hex(&hasher.finalize());
         // Its identity is read once it has bytes: on FAT-family volumes an
         // empty file has no stable inode number yet.
-        let ours = stat_of(&out.metadata().map_err(|e| io_err(destination, e))?);
+        let ours = stat_file(&out).map_err(|e| io_err(destination, e))?;
         let back = File::open(destination).map_err(|e| io_err(destination, e))?;
-        let same = back
-            .metadata()
-            .is_ok_and(|now| stat_of(&now).same_identity(&ours));
+        let same = stat_file(&back).is_ok_and(|now| now.same_identity(&ours));
         let holds = hex(&hash_reader(&back, destination)?.finalize());
         if same && holds == read && hash.is_none_or(|hash| hash == read) {
             unmark_copy(&out);
@@ -1472,7 +1576,7 @@ fn create_exclusive(
         Box::new(Unplaced {
             error,
             partial: true,
-            created: out.metadata().ok().map(|m| stat_of(&m)),
+            created: stat_file(&out).ok(),
         })
     })
 }
@@ -1497,9 +1601,8 @@ pub(super) fn head_held_back(path: &Path) -> bool {
 /// [`head_held_back`] for an open file. No project file of any format
 /// begins with a zero byte.
 pub(super) fn file_head_held_back(file: &File) -> bool {
-    use std::os::unix::fs::FileExt;
     let mut head = [0u8; HELD_BACK];
-    read_retry(|| file.read_at(&mut head, 0))
+    read_retry(|| crate::fsx::read_at(file, &mut head, 0))
         .is_ok_and(|n| n > 0 && head[..n].iter().all(|b| *b == 0))
 }
 
@@ -1594,13 +1697,13 @@ pub(super) fn dispose_captured(
     let Ok(file) = File::open(captured) else {
         return false;
     };
-    let Ok(before) = file.metadata().map(|m| stat_of(&m)) else {
+    let Ok(before) = stat_file(&file) else {
         return false;
     };
     if !before.same_file(&named) || !unchanged(&file, &before) {
         return false;
     }
-    let after = file.metadata().map(|m| stat_of(&m)).ok();
+    let after = stat_file(&file).ok();
     if let Some(hook) = &hooks.before_unlink {
         hook(name);
     }
@@ -1624,12 +1727,12 @@ pub(super) fn holds_hash<'a>(
 /// read: what that one file held, not what one name led to at two moments.
 pub(super) fn hash_held(path: &Path) -> Option<(String, u64)> {
     let file = File::open(path).ok()?;
-    let before = stat_of(&file.metadata().ok()?);
+    let before = stat_file(&file).ok()?;
     if !fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
     let hash = hex(&hash_reader(&file, path).ok()?.finalize());
-    let after = stat_of(&file.metadata().ok()?);
+    let after = stat_file(&file).ok()?;
     (after.size == before.size && after.mtime_ns == before.mtime_ns).then_some((hash, before.size))
 }
 
@@ -1727,7 +1830,7 @@ fn installed_at(
     let named = lstat_file(destination).ok().flatten()?;
     let file = File::open(destination).ok()?;
     let taken = wall_ns();
-    let stat = stat_of(&file.metadata().ok()?);
+    let stat = stat_file(&file).ok()?;
     if !stat.same_identity(&named) {
         return None;
     }
@@ -1736,7 +1839,7 @@ fn installed_at(
     let ours = ours(&stat)
         || (stat.size == size
             && hash_reader(&file, destination).is_ok_and(|h| hex(&h.finalize()) == new_hash)
-            && file.metadata().is_ok_and(|after| stat_of(&after) == stat));
+            && stat_file(&file).is_ok_and(|after| after == stat));
     ours.then_some(Installed { file, stat, taken })
 }
 
@@ -1824,7 +1927,7 @@ fn still_installed(
                 read_retry(|| installed.file.read_at(&mut buf, offset)).ok()?
             };
             #[cfg(not(unix))]
-            let n = 0;
+            let n = read_retry(|| crate::fsx::read_at(&installed.file, &mut buf, offset)).ok()?;
             if n == 0 {
                 break;
             }
@@ -3574,6 +3677,7 @@ mod tests {
         ] {
             assert!(!is_document_place(Path::new(place)), "{place}");
         }
+        #[cfg(not(windows))]
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             let library = home.join("Library");
             assert!(!is_document_place(&library.join("Caches/x/cut.pmv")));
@@ -3583,6 +3687,21 @@ mod tests {
             assert!(is_document_place(
                 &library.join("CloudStorage/Provider-Name/job/cut.pmv")
             ));
+        }
+        #[cfg(windows)]
+        {
+            for root in windows_private_roots() {
+                assert!(!is_document_place(&root.join("x/cut.pmv")), "{root:?}");
+                if let Ok(real) = root.canonicalize() {
+                    assert!(
+                        !is_document_place(&real.join("x/cut.pmv")),
+                        "canonical {real:?}"
+                    );
+                }
+            }
+            assert!(!is_document_place(Path::new(
+                "C:\\$Recycle.Bin\\S-1-5-18\\cut.pmv"
+            )));
         }
     }
 
@@ -3625,13 +3744,14 @@ fn a_stat_proves_content_only_with_fine_stamps_after_their_tick() {
     for coarse in [t, t + 125_000_000, t + 123_456_000] {
         assert!(!version(coarse, coarse, coarse + 3600 * s).stat_proves_content());
     }
-    // Nanosecond stamps (APFS): after a 10 µs tick.
+    // Nanosecond stamps (APFS): after a 10 µs tick (NTFS: 20 ms).
     let f = t + 123_456_789;
-    assert!(!version(f, f, f + 5_000).stat_proves_content());
-    assert!(version(f, f, f + 20_000).stat_proves_content());
+    let (early, late) = (FINE_TICK_NS / 2, FINE_TICK_NS * 2);
+    assert!(!version(f, f, f + early).stat_proves_content());
+    assert!(version(f, f, f + late).stat_proves_content());
     // The newer stamp counts; one fine stamp makes the volume fine.
-    assert!(!version(f - s, f, f + 5_000).stat_proves_content());
-    assert!(version(t, f, f + 20_000).stat_proves_content());
+    assert!(!version(f - s, f, f + early).stat_proves_content());
+    assert!(version(t, f, f + late).stat_proves_content());
     // Sampled before the stamps (a clock set back) or unknown: never.
     assert!(!version(f, f, f - s).stat_proves_content());
     assert!(!version(f, f, 0).stat_proves_content());

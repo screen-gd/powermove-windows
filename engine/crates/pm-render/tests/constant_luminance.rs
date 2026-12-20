@@ -15,10 +15,7 @@ fn matrix_10_probe_and_gpu_decode_match_bt2020_table_4() {
     let dir = std::env::temp_dir().join(format!("pm-cl-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("constant-luminance.mkv");
-    let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
-        .map(std::path::PathBuf::from)
-        .expect("source engine/env.sh")
-        .join("bin/ffmpeg");
+    let ffmpeg = support::ffmpeg_tool("ffmpeg");
     let patches: [[u16; 3]; 8] = [
         [64, 512, 512],
         [940, 512, 512],

@@ -23,4 +23,9 @@ libc = "0.2"
 url = "2"
 toml_edit = "0.25"
 pm-aero-core = { path = "../aero-core" }
+pm-native-migrate = { path = "../migrate" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking"] }
+
+# Anchored workspace paths on Windows (workspace::open_relative).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }

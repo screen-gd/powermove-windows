@@ -3,10 +3,11 @@ use pm_mcp::{
     registration_cli::NativeClaudeCli,
 };
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -16,6 +17,30 @@ struct Fixture {
     cli: PathBuf,
     config: PathBuf,
 }
+/// Installs the Python stand-in as an executable for this platform: the
+/// script itself on Unix, a cmd shim beside it on Windows.
+fn install_cli(root: &std::path::Path) -> PathBuf {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/registration-cli.py");
+    #[cfg(unix)]
+    {
+        let cli = root.join("native cli ; literal");
+        fs::copy(fixture, &cli).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        cli
+    }
+    #[cfg(windows)]
+    {
+        let script = root.join("native cli ; literal.py");
+        fs::copy(fixture, &script).unwrap();
+        let cli = root.join("native cli ; literal.cmd");
+        fs::write(
+            &cli,
+            format!("@echo off\r\npython \"{}\" %*\r\n", script.display()),
+        )
+        .unwrap();
+        cli
+    }
+}
 impl Fixture {
     fn new() -> Self {
         let root = std::env::temp_dir().join(pm_kernel::new_id("pm-registration-cli"));
@@ -23,13 +48,7 @@ impl Fixture {
             fs::create_dir_all(root.join(name)).unwrap();
         }
         let root = root.canonicalize().unwrap();
-        let cli = root.join("native cli ; literal");
-        fs::copy(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/registration-cli.py"),
-            &cli,
-        )
-        .unwrap();
-        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = install_cli(&root);
         let config = root.join("home/.claude.json");
         fs::write(&config, b"{\"foreign\":{\"keep\":true}}\n").unwrap();
         Self { root, cli, config }
@@ -48,12 +67,20 @@ impl Fixture {
             ]),
         )
     }
+    /// The installed executable shape this platform's ownership check accepts.
+    fn executable(&self) -> PathBuf {
+        if cfg!(windows) {
+            self.root.join("Powermove/Powermove.exe")
+        } else {
+            self.root
+                .join("Powermove Native.app/Contents/MacOS/powermove-native")
+        }
+    }
     fn registration(&self, mode: &str) -> Registration {
         let mut service = Registration::new(
             self.root.join("home"),
             self.root.join("profile"),
-            self.root
-                .join("Powermove Native.app/Contents/MacOS/powermove-native"),
+            self.executable(),
             self.root.join("apps"),
         )
         .unwrap();
@@ -83,10 +110,7 @@ fn real_native_cli_connect_readback_disconnect_and_archive_original() {
     assert_eq!(config["foreign"], json!({"keep":true}));
     assert_eq!(
         config["mcpServers"]["powermove"]["command"],
-        json!(
-            f.root
-                .join("Powermove Native.app/Contents/MacOS/powermove-native")
-        )
+        json!(f.executable())
     );
     assert_eq!(service.inspect()["clients"][0]["state"], "connected");
     service

@@ -1,6 +1,8 @@
 //! File ▸ Import Image Sequence… and numbered stills picked or dropped as
 //! media: today's `chooseSequence` sheet, then an import that reads the
 //! frames into one clip on the import worker (`pm_builtins::media_import`).
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use crate::{platform, session::Controller, sheets::OpenSheet};
 use gpui::Context;
 use pm_builtins::media_import::{ImportRequest, SequenceImport, order_sequence};
@@ -273,6 +275,7 @@ impl Controller {
             while let Ok(action) = actions.recv().await {
                 let rate = open.text("fps");
                 if action == "changed:fps" {
+                    #[cfg(target_os = "macos")]
                     duration.setStringValue(&objc2_foundation::NSString::from_str(
                         &choice.duration(&rate),
                     ));
@@ -344,10 +347,11 @@ impl Controller {
 }
 
 /// The sheet on the shared Settings-sheet recipe, and its duration label.
+#[cfg(target_os = "macos")]
 fn sheet(
     choice: &Choice,
     fps: &str,
-    window: &objc2_app_kit::NSWindow,
+    window: &crate::platform::Native,
     tokens: &pm_design::Tokens,
 ) -> (OpenSheet, objc2::rc::Retained<objc2_app_kit::NSTextField>) {
     use crate::dialogs::sheet_layout::native::{Sheet, colour};
@@ -392,6 +396,105 @@ fn sheet(
     (
         OpenSheet::present((sheet, Default::default()), window, Some("fps")),
         duration,
+    )
+}
+/// The same sheet on Windows, drawn by the GPUI overlay.
+#[cfg(windows)]
+fn sheet(
+    choice: &Choice,
+    fps: &str,
+    window: &crate::platform::Native,
+    tokens: &pm_design::Tokens,
+) -> (OpenSheet, ()) {
+    use crate::dialogs::sheet_layout::native::{Button, Field, Sheet};
+    use pm_shell::sheet::{Item, Note, SheetButton};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    let warning = choice.warning();
+    let mut sheet = Sheet::pending(tokens, false);
+    let spec = &mut sheet.spec;
+    spec.title = TITLE.into();
+    let (body, minimum) = (tokens.typography.body, tokens.typography.minimum);
+    fn line(spec: &mut pm_shell::sheet::Spec, text: &str, size: f32, rgb: u32, semibold: bool) {
+        spec.items.push(Item::Line {
+            note: Note::new(text, rgb),
+            size,
+            semibold,
+        });
+    }
+    line(spec, INTRO, body, tokens.colors.secondary, false);
+    line(spec, &choice.count(), body, tokens.colors.text, false);
+    line(spec, &choice.files(), minimum, tokens.colors.muted, false);
+    let fps_cell = Rc::new(RefCell::new(fps.to_string()));
+    sheet.fields.insert("fps".into(), Field { text: fps_cell.clone() });
+    spec.items.push(Item::Row {
+        label: "Frame rate".into(),
+        notes: vec![Note::new("1–240 fps", tokens.colors.muted)],
+        numeric: true,
+        lead: None,
+        controls: vec![pm_shell::sheet::Control::Number {
+            id: "fps".into(),
+            value: fps_cell,
+            unit: "fps".into(),
+            enabled: true,
+        }],
+    });
+    spec.items.push(Item::Row {
+        label: "Clip duration".into(),
+        notes: Vec::new(),
+        numeric: false,
+        lead: None,
+        controls: vec![pm_shell::sheet::Control::Text {
+            id: "duration".into(),
+            value: Rc::new(RefCell::new(choice.duration(fps))),
+            secure: false,
+            enabled: false,
+            placeholder: None,
+        }],
+    });
+    if let Some((title, text)) = &warning {
+        line(spec, title, body, tokens.colors.text, false);
+        line(spec, text, minimum, tokens.colors.muted, false);
+    }
+    let label = |id: &str| match id {
+        "reimport" => "Reimport…",
+        "individual" => "Individual Images",
+        "cancel" => "Cancel",
+        _ => "Import Sequence",
+    };
+    for button in choice.buttons() {
+        let enabled = button != "import" || choice.can_import(fps);
+        let flag = Rc::new(Cell::new(enabled));
+        sheet.buttons.insert(button.into(), Button { enabled: flag.clone() });
+        spec.buttons.push(SheetButton {
+            id: button.into(),
+            label: label(button).into(),
+            enabled: flag,
+            default: button == "import",
+            cancel: button == "cancel",
+            destructive: false,
+            key: None,
+        });
+    }
+    if warning.is_some() {
+        let flag = Rc::new(Cell::new(true));
+        sheet.buttons.insert("reimport".into(), Button { enabled: flag.clone() });
+        spec.buttons.insert(
+            0,
+            SheetButton {
+                id: "reimport".into(),
+                label: "Reimport…".into(),
+                enabled: flag,
+                default: false,
+                cancel: false,
+                destructive: false,
+                key: None,
+            },
+        );
+    }
+    (
+        OpenSheet::present((sheet, Default::default()), window, Some("fps")),
+        (),
     )
 }
 

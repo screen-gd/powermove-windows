@@ -1172,6 +1172,7 @@ fn a_build_without_a_store_key_refuses_installs_and_says_why() {
     assert!(cx.debug_bounds("store-signing").is_some());
 }
 
+#[cfg(target_os = "macos")]
 #[::core::prelude::v1::test]
 #[ignore = "writes synthetic review captures"]
 fn capture_utility_store() {
@@ -1524,6 +1525,7 @@ fn words_a_manifest_lists_each_invalid_field() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[::core::prelude::v1::test]
 #[ignore = "writes synthetic review captures"]
 fn capture_words_extension_library() {
@@ -1835,6 +1837,7 @@ fn store_window_fetches_and_caches_listing_icons_and_omits_new_shelf() {
     });
 }
 
+#[cfg(target_os = "macos")]
 #[::core::prelude::v1::test]
 #[ignore = "writes synthetic review captures"]
 fn capture_store_redesign() {

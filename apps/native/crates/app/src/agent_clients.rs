@@ -7,8 +7,6 @@
 //! Development builds may name a scratch home (`--dev-agent-home`) so a
 //! review never edits the owner's real agent apps.
 use gpui::{App, AsyncApp, Global};
-use objc2::rc::Retained;
-use objc2_app_kit::NSWindow;
 use pm_mcp::registration::{Action, Consent, Registration, RegistrationConsent, Review};
 use pm_services::surfaces::client_consent::{Answer, ConsentStore, RecordWork, Recorded};
 use serde_json::{Value, json};
@@ -25,40 +23,69 @@ fn home() -> Option<PathBuf> {
     if let Some(dev) = std::env::var_os("PM_DEV_AGENT_HOME") {
         return Some(PathBuf::from(dev));
     }
-    std::env::var_os("HOME").map(PathBuf::from)
+    pm_first_launch::user_home()
 }
+/// Whether `path` is a runnable program on this platform.
 fn executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(windows)]
+    {
+        meta.is_file()
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                ["exe", "com", "bat", "cmd"].contains(&e.to_ascii_lowercase().as_str())
+            })
+    }
+}
+
+/// The executable filenames a command-line program can have on this platform.
+fn program_names(name: &str) -> Vec<String> {
+    #[cfg(unix)]
+    return vec![name.to_owned()];
+    #[cfg(windows)]
+    return ["exe", "cmd", "bat", "com"]
+        .into_iter()
+        .map(|extension| format!("{name}.{extension}"))
+        .collect();
 }
 /// Discovers a `claude` CLI binary for registering Powermove in Claude Code:
 /// Powermove's own managed/bundled runtime first, then the user's installed
-/// Claude Code CLI (macOS GUI apps do not inherit the user's shell PATH).
+/// Claude Code CLI (desktop apps do not always inherit the user's shell PATH).
 fn claude_binary(profile: &Path, home: &Path) -> Option<PathBuf> {
     let environment = pm_agents::launch::Environment::current(profile.to_owned(), vec![], vec![]);
     if let Some(claude) = environment.binary(pm_agents::runtime::Runtime::Claude) {
         return Some(claude);
     }
     let home_candidates = [
-        home.join(".local/bin/claude"),
-        home.join(".claude/local/claude"),
-        home.join(".volta/bin/claude"),
-        home.join(".bun/bin/claude"),
-        home.join(".npm-global/bin/claude"),
-        home.join(".asdf/shims/claude"),
+        home.join(".local/bin"),
+        home.join(".claude/local"),
+        home.join(".volta/bin"),
+        home.join(".bun/bin"),
+        home.join(".npm-global"),
+        home.join(".asdf/shims"),
     ];
     let path_candidates = std::env::var_os("PATH")
         .into_iter()
-        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-        .map(|dir| dir.join("claude"));
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>());
     let system_candidates = [
-        PathBuf::from("/opt/homebrew/bin/claude"),
-        PathBuf::from("/usr/local/bin/claude"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
     ];
     home_candidates
         .into_iter()
         .chain(path_candidates)
         .chain(system_candidates)
+        .flat_map(|dir| {
+            program_names("claude")
+                .into_iter()
+                .map(move |name| dir.join(name))
+        })
         .find(|path| executable(path))
 }
 fn claude_path(claude: &Path) -> String {
@@ -112,14 +139,22 @@ pub fn registration(
     }
     Ok(registration)
 }
+/// The applications folder registration inspects. Windows has no one bundle
+/// folder like `/Applications`; Program Files is the closest stable root.
+fn applications(home: &Path) -> PathBuf {
+    if std::env::var_os("PM_DEV_AGENT_HOME").is_some() && cfg!(debug_assertions) {
+        return home.join("Applications");
+    }
+    #[cfg(windows)]
+    return std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    #[cfg(not(windows))]
+    PathBuf::from("/Applications")
+}
 fn system(profile: &Path) -> Result<Registration, String> {
     let home = home().ok_or("Powermove’s home folder is unknown.")?;
-    let applications = if std::env::var_os("PM_DEV_AGENT_HOME").is_some() && cfg!(debug_assertions)
-    {
-        home.join("Applications")
-    } else {
-        PathBuf::from("/Applications")
-    };
+    let applications = applications(&home);
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     registration(profile, &home, &applications, executable)
 }
@@ -232,7 +267,7 @@ pub fn fact(cx: &App) -> Value {
     json!({"revision":c.revision,"clients":c.info["clients"],"notes":c.notes,"errors":c.errors,"busy":c.busy})
 }
 /// A row's Add Powermove / Remove. Adding to Claude asks first.
-pub fn request(id: String, add: bool, window: Retained<NSWindow>, cx: &mut App) {
+pub fn request(id: String, add: bool, window: crate::platform::Native, cx: &mut App) {
     if !cx.has_global::<Clients>() || cx.global::<Clients>().busy.is_some() {
         return;
     }
@@ -308,13 +343,7 @@ pub fn copy_setup(cx: &mut App) {
     let text = serde_json::to_string_pretty(&json!({"mcpServers":{"powermove":{
         "command": executable, "args": [pm_services::surfaces::agent_clients::MCP_FLAG]}}}))
     .unwrap_or_default();
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-    use objc2_foundation::NSString;
-    let board = NSPasteboard::generalPasteboard();
-    board.clearContents();
-    board.setString_forType(&NSString::from_str(&text), unsafe {
-        NSPasteboardTypeString
-    });
+    let _ = crate::platform::text_clipboard()(Some(text.as_str()));
     if cx.has_global::<Clients>() {
         cx.global_mut::<Clients>()
             .notes
@@ -326,8 +355,10 @@ pub fn copy_setup(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::{change, registration};
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     #[test]
     fn claude_code_registration_uses_installed_cli_without_managed_runtime() {
         let home = tempfile::tempdir().unwrap();

@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::PermissionsExt,
     thread,
     time::{Duration, Instant},
 };
@@ -24,10 +23,10 @@ fn fixture_provider_launches_receive_user_servers_without_starting_them() {
         (Provider::Chatgpt, Access::Computer),
     ] {
         let t = Temp::new();
-        let fake = t.0.join("runtime");
         let capture = t.0.join("capture.json");
-        fs::write(
-            &fake,
+        let fake = support::python_executable(
+            &t.0,
+            "runtime",
             r##"#!/usr/bin/python3
 import json, os, sys
 args=sys.argv[1:]
@@ -45,9 +44,7 @@ for line in sys.stdin:
         result={'thread':{'id':'fixture-thread'}} if msg.get('method')=='thread/start' else {}
         print(json.dumps({'id':msg['id'],'result':result}),flush=True)
 "##,
-        )
-        .unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         fs::write(t.0.join(".claude.json"),json!({"mcpServers":{"fixture":{"command":"fixture-only-never-execute","env":{"MODE":"test"}},"powermove":{"command":"wrong"}}}).to_string()).unwrap();
         fs::write(t.0.join("config.toml"),"[mcp_servers.fixture]\ncommand='fixture-only-never-execute'\nrequired=true\n[mcp_servers.powermove]\ncommand='wrong'\n").unwrap();
         let env = Environment {

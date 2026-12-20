@@ -1,3 +1,4 @@
+// Powermove notice: Windows libfx gets stored images from its host journal.
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const image_data = @import("../images/image_data.zig");
@@ -285,7 +286,9 @@ pub fn isImageHandle(handle: []const u8) bool {
     return std.mem.startsWith(u8, handle, "image-result-");
 }
 
+/// Reads a tool image artifact from a standalone session's result store.
 pub fn loadToolImages(alloc: Allocator, capability: *session_child_store.SessionChildCapability, handle: []const u8) ![]types.ToolImage {
+    if (@import("../hosts/target.zig").windows_libfx) return error.SessionPersistenceUnavailable;
     if (!isImageHandle(handle)) return error.InvalidResultHandle;
     var reader = try openReaderManaged(alloc, capability, handle);
     defer reader.deinit();

@@ -3,6 +3,10 @@
 //! IPC is an inherited local socket (no listener, source file, or reader
 //! thread). Every I/O uses the same wall deadline. Drop kills and reaps the
 //! worker before its admission permit is released.
+//!
+//! On Windows the worker's stdin and stdout pipes carry the same frames, read
+//! by one thread per request so the deadline still bounds every wait, and a
+//! Job Object holds the worker to the memory and CPU budgets.
 
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -38,7 +42,7 @@ pub fn background_worker() {
     BACKGROUND.set(true);
 }
 
-pub const PROCESS_SLOTS: usize = 2;
+pub const PROCESS_SLOTS: usize = 4;
 pub const MAX_FRAME: usize = 64 << 20;
 pub const MAX_RESIDENT_BYTES: u64 = 1 << 30;
 const WATCH_INTERVAL: Duration = Duration::from_millis(50);
@@ -52,6 +56,10 @@ pub enum Request {
         line_offset: u32,
     },
     Finish(Prepared),
+    FinishAndMsl {
+        prepared: Prepared,
+        fragment_slots: Vec<Slot>,
+    },
     Translate {
         fragment: String,
         line_offset: u32,
@@ -73,8 +81,19 @@ pub enum Request {
 pub enum Response {
     Prepared(Box<Prepared>),
     Program(Box<Program>),
+    FinishedMsl(Box<FinishedMsl>),
     Msl(String, String),
     Fuzz(crate::fuzz::Outcome),
+}
+
+/// Result of running SPIR-V→naga→MSL for a fragment stage inside a single
+/// isolated compiler subprocess, avoiding multi-megabyte `naga::Module` JSON
+/// serialization across IPC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FinishedMsl {
+    pub fragment_msl: String,
+    pub fragment_entry: String,
+    pub output_cache_safe: bool,
 }
 
 /// Explicit Metal slots from the caller's actual pipeline layout.
@@ -163,6 +182,19 @@ fn budget(pid: u32, deadline: Instant, resident_limit: u64) -> Result<Duration, 
         }
         // A just-exited process may already be absent; EOF/status reports it.
     }
+    #[cfg(windows)]
+    {
+        if let Some(resident) = windows_resident_bytes(pid)
+            && resident > resident_limit
+        {
+            return Err(Failure::new(
+                FailureStage::CompilerResources,
+                format!(
+                    "GLSL compiler exceeded {resident_limit} resident bytes; worker killed and reaped"
+                ),
+            ));
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         let resident = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
@@ -201,6 +233,76 @@ fn budget(pid: u32, deadline: Instant, resident_limit: u64) -> Result<Duration, 
         }
     }
     Ok(left.min(WATCH_INTERVAL))
+}
+
+/// The worker's working set, or `None` once it has exited (its exit or the
+/// pipe reports it).
+#[cfg(windows)]
+fn windows_resident_bytes(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a process handle opened and closed here, and a counters struct
+    // of the size passed.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let ok = GetProcessMemoryInfo(process, &mut counters, size) != 0;
+        CloseHandle(process);
+        ok.then_some(counters.WorkingSetSize as u64)
+    }
+}
+
+/// A Job Object that kills its worker when closed and caps its committed
+/// memory and CPU time (the counterpart of the unix rlimits and sampling).
+#[cfg(windows)]
+struct Job(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Job {
+    fn new(child: &Child, resident_limit: u64) -> Result<Job, Failure> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::*;
+        // SAFETY: the job handle is owned by `Job`; the limits struct is
+        // initialized and of the size passed; the child's handle is live.
+        unsafe {
+            let job = Job(CreateJobObjectW(std::ptr::null(), std::ptr::null()));
+            if job.0.is_null() {
+                return Err(process_error("cannot create the compiler's job object"));
+            }
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+                | JOB_OBJECT_LIMIT_PROCESS_TIME
+                | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+            limits.ProcessMemoryLimit = resident_limit.min(usize::MAX as u64) as usize;
+            // 30 s of CPU, as the unix worker's RLIMIT_CPU (100 ns units).
+            limits.BasicLimitInformation.PerProcessUserTimeLimit = 30 * 10_000_000;
+            if SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            ) == 0
+                || AssignProcessToJobObject(job.0, child.as_raw_handle()) == 0
+            {
+                return Err(process_error("cannot limit the compiler's resources"));
+            }
+            Ok(job)
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: the handle was created by `Job::new` and is closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -463,6 +565,98 @@ impl Pool {
     }
 }
 
+#[cfg(windows)]
+impl Pool {
+    /// As the unix `run`: one worker per request, its stdin and stdout pipes
+    /// carrying the length-prefixed JSON frames, every wait bounded by the
+    /// deadline and the resident-memory check.
+    pub fn run(&self, request: Request, timeout: Duration) -> Result<Response, Failure> {
+        static BACKGROUND_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _background = BACKGROUND
+            .get()
+            .then(|| BACKGROUND_SLOT.lock().unwrap_or_else(|e| e.into_inner()));
+        #[cfg(test)]
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        TEST_REQUEST_START.set(Some(Instant::now()));
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| process_error("invalid compiler deadline"))?;
+        let _permit = self.admit(deadline)?;
+        let bytes = serde_json::to_vec(&request).map_err(|e| process_error(e.to_string()))?;
+        if bytes.len() > MAX_FRAME {
+            return Err(process_error("compiler request exceeds IPC budget"));
+        }
+        let mut worker = Worker(
+            Command::new(&self.executable)
+                .arg("--glsl-compiler")
+                // No inherited credentials or environment-based compiler plugins.
+                .env_clear()
+                .env("SystemRoot", std::env::var_os("SystemRoot").unwrap_or_default())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| process_error(format!("cannot start pm-glsl-compiler: {e}")))?,
+        );
+        let _job = Job::new(&worker.0, self.resident_limit)?;
+        let pid = worker.0.id();
+        let mut input = worker.0.stdin.take().expect("piped stdin");
+        let mut output = worker.0.stdout.take().expect("piped stdout");
+        // The worker reads the whole request before it answers, so the request
+        // and the response move on their own threads; the caller only waits.
+        let (sent, writes) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = input
+                .write_all(&(bytes.len() as u64).to_le_bytes())
+                .and_then(|()| input.write_all(&bytes))
+                .and_then(|()| input.flush());
+            let _ = sent.send(r);
+        });
+        let (answered, reads) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut header = [0; 8];
+            let r = output.read_exact(&mut header).map_err(|e| e.to_string()).and_then(|()| {
+                let length = u64::from_le_bytes(header);
+                if length > MAX_FRAME as u64 {
+                    return Err("compiler response exceeds IPC budget".to_string());
+                }
+                let mut bytes = vec![0; length as usize];
+                output.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+                Ok(bytes)
+            });
+            let _ = answered.send(r);
+        });
+        let mut written = false;
+        loop {
+            let wait = budget(pid, deadline, self.resident_limit)?;
+            if !written {
+                match writes.recv_timeout(wait) {
+                    Ok(Ok(())) => written = true,
+                    Ok(Err(e)) => return Err(process_error(format!("compiler IPC write failed: {e}"))),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(_) => return Err(process_error("compiler closed its input")),
+                }
+                continue;
+            }
+            match reads.recv_timeout(wait) {
+                Ok(Ok(bytes)) => {
+                    budget(pid, deadline, self.resident_limit)?;
+                    let response = serde_json::from_slice::<Result<Response, Failure>>(&bytes)
+                        .map_err(|e| process_error(format!("invalid compiler response: {e}")))?;
+                    let _ = worker.0.try_wait();
+                    return response;
+                }
+                Ok(Err(e)) if e.contains("budget") => return Err(process_error(e)),
+                Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(process_error("compiler exited without a complete response"));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
 pub fn default_pool() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -479,7 +673,7 @@ pub fn default_pool() -> &'static Pool {
                 } else {
                     dir
                 };
-                dir.join("pm-glsl-compiler")
+                dir.join(format!("pm-glsl-compiler{}", std::env::consts::EXE_SUFFIX))
             });
         let pool = Pool::new(executable, PROCESS_SLOTS);
         if cfg!(feature = "test-admission") {
@@ -519,6 +713,22 @@ pub fn finish(prepared: &Prepared, timeout: Duration) -> Result<Program, Failure
         _ => Err(process_error("unexpected finish response")),
     }
 }
+pub fn finish_and_msl(
+    prepared: &Prepared,
+    fragment_slots: Vec<Slot>,
+    timeout: Duration,
+) -> Result<FinishedMsl, Failure> {
+    match default_pool().run(
+        Request::FinishAndMsl {
+            prepared: prepared.clone(),
+            fragment_slots,
+        },
+        timeout,
+    )? {
+        Response::FinishedMsl(m) => Ok(*m),
+        _ => Err(process_error("unexpected finish-and-msl response")),
+    }
+}
 pub fn translate(fragment: &str, line_offset: u32, timeout: Duration) -> Result<Program, Failure> {
     check_source_size(fragment)?;
     match default_pool().run(
@@ -554,6 +764,57 @@ pub fn msl(
     }
 }
 
+/// In-process MSL generation for trusted, compiled-in built-in shaders and the
+/// static compositor vertex shader (`PM.VERT`) only. Untrusted shaders must
+/// always run through [`msl`] or [`finish_and_msl`] in the isolated worker.
+pub fn msl_trusted_in_process(
+    module: &naga::Module,
+    stage: naga::ShaderStage,
+    slots: &[Slot],
+) -> Result<(String, String), Failure> {
+    match msl_local(module, stage, slots)? {
+        Response::Msl(source, entry) => Ok((source, entry)),
+        _ => Err(process_error("unexpected trusted MSL response")),
+    }
+}
+
+/// Returns the cached MSL `(source, entry_point)` for the static compositor
+/// vertex shader (`PM.VERT`) when `prepared_vertex` matches the compiled-in
+/// vertex stage verbatim. Returns `Ok(None)` if `prepared_vertex` is custom.
+pub fn standard_vertex_msl(
+    prepared_vertex: &crate::PreparedStage,
+    slots: &[Slot],
+) -> Result<Option<(String, String)>, Failure> {
+    let expected = crate::pipeline::vertex_stage()?;
+    if prepared_vertex.words != expected.words {
+        return Ok(None);
+    }
+    type SlotKey = Vec<(u32, u32, Option<u8>, Option<u8>, Option<u8>)>;
+    type CacheMap = std::collections::HashMap<SlotKey, (String, String)>;
+    static VERT_MODULE: OnceLock<Result<naga::Module, Failure>> = OnceLock::new();
+    static VERT_MSL: OnceLock<std::sync::Mutex<CacheMap>> = OnceLock::new();
+    let key: SlotKey = slots
+        .iter()
+        .map(|s| (s.group, s.binding, s.buffer, s.texture, s.sampler))
+        .collect();
+    if let Ok(guard) = VERT_MSL.get_or_init(Default::default).lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return Ok(Some(hit.clone()));
+    }
+    let module = VERT_MODULE
+        .get_or_init(|| crate::pipeline::naga_module(&expected.words))
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let (source, entry) = msl_trusted_in_process(module, naga::ShaderStage::Vertex, slots)?;
+    if let Ok(mut guard) = VERT_MSL.get_or_init(Default::default).lock()
+        && guard.len() < 16
+    {
+        guard.insert(key, (source.clone(), entry.clone()));
+    }
+    Ok(Some((source, entry)))
+}
+
 pub(crate) fn diagnostic_msl(module: &naga::Module) -> Result<String, Failure> {
     match default_pool().run(
         Request::DiagnosticMsl(module.clone()),
@@ -562,6 +823,34 @@ pub(crate) fn diagnostic_msl(module: &naga::Module) -> Result<String, Failure> {
         Response::Msl(source, _) => Ok(source),
         _ => Err(process_error("unexpected diagnostic MSL response")),
     }
+}
+
+fn finish_and_msl_local(
+    prepared: &Prepared,
+    fragment_slots: &[Slot],
+) -> Result<Response, Failure> {
+    let fragment = crate::pipeline::naga_module(&prepared.fragment.words)?;
+    let fragment_block = prepared.fragment.reflection.block.as_ref();
+    let output_cache_safe = prepared.fragment.reflection.samplers.is_empty()
+        && fragment.global_variables.iter().all(|(_, global)| match global.space {
+            naga::AddressSpace::Private => true,
+            naga::AddressSpace::Uniform => fragment_block.is_some_and(|block| {
+                global.binding.as_ref().is_some_and(|binding| {
+                    binding.group == block.set && binding.binding == block.binding
+                })
+            }),
+            _ => false,
+        });
+    let Response::Msl(fragment_msl, fragment_entry) =
+        msl_local(&fragment, naga::ShaderStage::Fragment, fragment_slots)?
+    else {
+        return Err(process_error("unexpected MSL response"));
+    };
+    Ok(Response::FinishedMsl(Box::new(FinishedMsl {
+        fragment_msl,
+        fragment_entry,
+        output_cache_safe,
+    })))
 }
 
 fn msl_local(
@@ -743,6 +1032,10 @@ pub fn worker_main() -> Result<(), Box<dyn std::error::Error>> {
                 Request::Finish(prepared) => prepared
                     .finish_local()
                     .map(|p| Response::Program(Box::new(p))),
+                Request::FinishAndMsl {
+                    prepared,
+                    fragment_slots,
+                } => finish_and_msl_local(&prepared, &fragment_slots),
                 Request::Translate {
                     fragment,
                     line_offset,
@@ -789,7 +1082,12 @@ fn resource_limits() -> std::io::Result<()> {
     }
     Ok(())
 }
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// The parent's Job Object holds the Windows worker to its budgets.
+#[cfg(windows)]
+fn resource_limits() -> std::io::Result<()> {
+    Ok(())
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn resource_limits() -> std::io::Result<()> {
     Err(std::io::Error::other(
         "GLSL compiler OS resource limits require macOS or Linux",

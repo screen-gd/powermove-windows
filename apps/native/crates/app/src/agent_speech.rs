@@ -342,6 +342,7 @@ fn source_window(args: &Value) -> Result<(Option<f64>, Option<f64>)> {
 /// there: the file is created, not opened.
 fn create_new(dir: &std::path::Path, stem: &str, bytes: &[u8]) -> Result<PathBuf> {
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::create_dir_all(dir)?;
     for n in 1..1000 {
@@ -351,13 +352,11 @@ fn create_new(dir: &std::path::Path, stem: &str, bytes: &[u8]) -> Result<PathBuf
             format!("{stem}-{n}.json")
         };
         let path = dir.join(name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(&path)
-        {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+        match options.open(&path) {
             Ok(mut file) => {
                 file.write_all(bytes)?;
                 return Ok(path);
@@ -2117,7 +2116,10 @@ mod tests {
         std::fs::write(&outside, "keep").unwrap();
         let workspace = dir.path().join("artifacts");
         std::fs::create_dir_all(&workspace).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, workspace.join("transcript-a1.json")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&outside, workspace.join("transcript-a1.json")).unwrap();
         let args = json!({"output":true,"_outputDir":workspace});
         let header = json!({"asset":{"id":"a1"},"layer":null});
         let first = write(&transcript(), None, &args, header.clone()).unwrap();

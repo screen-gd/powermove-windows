@@ -48,11 +48,11 @@ pub(crate) fn overlay(
     } else {
         format!("Drop to add {name} as editable shapes")
     };
-    let subtitle = if flat {
+    let subtitle = crate::shortcuts::platform_label(if flat {
         "Release ⌥ to add it as editable shapes"
     } else {
         "Hold ⌥ to add it as a flat image instead"
-    };
+    });
     Some(
         div()
             .debug_selector(|| "svg-drop-target".into())

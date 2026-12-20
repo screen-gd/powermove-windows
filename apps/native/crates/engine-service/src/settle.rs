@@ -83,8 +83,10 @@ pub(crate) fn gate(
             return false;
         }
         let asked = Instant::now();
+        let mut backoff_us = 1000u64;
         while (traffic.holds(expected) || pressing()) && asked.elapsed() < hold {
-            std::thread::sleep(Duration::from_micros(500));
+            std::thread::sleep(Duration::from_micros(backoff_us));
+            backoff_us = (backoff_us * 2).min(4000);
             if stop() {
                 return true;
             }
@@ -94,7 +96,7 @@ pub(crate) fn gate(
 }
 
 /// A scene of this content makes the settler panic (tests).
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) const PANICS: u64 = u64::MAX - 7;
 
 pub(crate) struct Job {
@@ -377,6 +379,7 @@ fn run(
 ) {
     // Below the worker's frames, which a person watches land; above jobs.
     // SAFETY: affects only the calling thread.
+    #[cfg(target_os = "macos")]
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
     }
@@ -390,7 +393,7 @@ fn run(
         Duration::from_secs_f64(crate::policy::SETTLE_SLICE_SECONDS),
         Arc::new(|_| false),
     )));
-    let mut document = None;
+    let mut document: Option<Installed> = None;
     let mut fonts = None;
     let mut idle = false;
     loop {
@@ -398,9 +401,14 @@ fn run(
             Ok(message) => message,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if !std::mem::replace(&mut idle, true) {
-                    objc2::rc::autoreleasepool(|_| {
+                    crate::autoreleasepool(|_| {
+                        renderer.clear_draw_reuse();
                         renderer.release_idle_targets();
                         renderer.release_idle_media();
+                        if document.is_some_and(|installed| installed.3) {
+                            renderer.set_studio_source(None, Default::default());
+                            document = None;
+                        }
                         renderer.trim(0);
                     });
                     let now = held(&renderer, budget, &shared);
@@ -418,7 +426,7 @@ fn run(
         idle = false;
         match message {
             Message::Forget => {
-                objc2::rc::autoreleasepool(|_| renderer.release_project_memory());
+                crate::autoreleasepool(|_| renderer.release_project_memory());
                 configure(&mut renderer, budget);
                 (document, fonts) = (None, None);
             }
@@ -427,17 +435,23 @@ fn run(
                 configure(&mut renderer, budget);
             }
             Message::Release => {
-                objc2::rc::autoreleasepool(|_| {
+                crate::autoreleasepool(|_| {
+                    renderer.clear_draw_reuse();
                     renderer.release_idle_targets();
                     renderer.release_idle_media();
+                    if document.is_some_and(|installed| installed.3) {
+                        renderer.set_studio_source(None, Default::default());
+                        document = None;
+                    }
                     renderer.trim(0);
                 });
+                crate::memory::pressure_relief();
             }
             Message::Draw(job, sent) => {
                 // A release asked before this picture is not about it.
                 shared.abort.store(false, Ordering::Release);
                 let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    objc2::rc::autoreleasepool(|_| {
+                    crate::autoreleasepool(|_| {
                         draw(
                             &mut renderer,
                             &mut document,
@@ -517,7 +531,7 @@ fn draw(
         ..Default::default()
     };
     let mut reads = Vec::new();
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     if job.scene.content == PANICS {
         panic!("a test's settled picture");
     }
@@ -640,7 +654,7 @@ fn draw(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

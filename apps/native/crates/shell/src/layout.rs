@@ -155,6 +155,22 @@ pub struct Layout {
     /// Effects' `Info | Audio` side-by-side in the right dock).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub row_groups: BTreeMap<String, String>,
+    /// Where each closed panel sat in a workspace someone made, so showing it
+    /// again puts it back there (a pane hidden and shown from a toolbar toggle
+    /// returns to its place). Built-in workspaces send panels to their home.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub closed: BTreeMap<String, ClosedPlace>,
+}
+/// A closed panel's place: its dock, its stack (or the slot it filled alone)
+/// and the sizes it had.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClosedPlace {
+    pub dock: String,
+    pub dock_size: Option<f32>,
+    pub group: usize,
+    /// Its tab slot, when it shared a stack; none when it was the stack.
+    pub tab: Option<usize>,
+    pub size: Option<f32>,
 }
 fn is_false(b: &bool) -> bool {
     !*b
@@ -169,6 +185,7 @@ impl Default for Layout {
             full_width_bottom: false,
             horizontal_docks: Vec::new(),
             row_groups: BTreeMap::new(),
+            closed: BTreeMap::new(),
         }
     }
 }
@@ -274,6 +291,11 @@ fn dock(id: &str, size: Option<f32>, groups: Vec<Group>) -> Dock {
 }
 impl Layout {
     /// A built-in workspace's layout (the design one for any other id).
+    /// Whether `id` is a workspace Powermove ships, with its own preset layout.
+    pub fn has_preset(id: &str) -> bool {
+        matches!(id, "after-effects" | "premiere-pro" | "davinci-resolve" | "powermove")
+            || crate::workspace::preset(id).is_some()
+    }
     pub fn preset(id: &str) -> Self {
         match id {
             "after-effects" => return Self::after_effects_preset(),
@@ -302,6 +324,7 @@ impl Layout {
             full_width_bottom: true,
             horizontal_docks: Vec::new(),
             row_groups: BTreeMap::new(),
+            closed: BTreeMap::new(),
             docks: vec![
                 dock(
                     "left",
@@ -332,6 +355,7 @@ impl Layout {
             full_width_bottom: false,
             horizontal_docks: Vec::new(),
             row_groups: BTreeMap::new(),
+            closed: BTreeMap::new(),
             docks: vec![
                 dock(
                     "left",
@@ -358,6 +382,7 @@ impl Layout {
             full_width_bottom: true,
             horizontal_docks: Vec::new(),
             row_groups: BTreeMap::new(),
+            closed: BTreeMap::new(),
             docks: vec![
                 dock(
                     "left",
@@ -389,6 +414,7 @@ impl Layout {
             full_width_bottom: true,
             horizontal_docks: Vec::new(),
             row_groups: BTreeMap::new(),
+            closed: BTreeMap::new(),
             docks: vec![
                 dock(
                     "left",
@@ -1955,7 +1981,10 @@ impl Layout {
             let index = spans
                 .iter()
                 .find(|(_, left, right)| x < (left + right) / 2.)
-                .map_or(tabs.len(), |(i, ..)| *i);
+                // Authored strips can change the order or clip tabs. The
+                // trailing space belongs after the last actually painted
+                // tab, not necessarily after the last logical tab.
+                .map_or_else(|| spans.last().map_or(tabs.len(), |(i, ..)| (i + 1).min(tabs.len())), |(i, ..)| *i);
             return tab(index);
         }
         let relative = if y < header_end {
@@ -2377,6 +2406,20 @@ impl Layout {
             .find(id)
             .ok_or_else(|| anyhow::anyhow!("Unknown panel"))?;
         let mut next = self.clone();
+        let dock = &next.docks[di];
+        let alone = dock.groups[gi].tabs.len() == 1;
+        let place = ClosedPlace {
+            dock: dock.id.clone(),
+            dock_size: dock.size,
+            group: gi,
+            tab: (!alone).then_some(ti),
+            size: dock.groups[gi].size,
+        };
+        // A built-in workspace has a home for each panel; a plain close there
+        // forgets the place. A workspace someone made has only its places.
+        if !Layout::has_preset(&next.workspace) {
+            next.closed.insert(id.into(), place);
+        }
         let g = &mut next.docks[di].groups[gi];
         let first = g.tabs[0].clone();
         g.tabs.remove(ti);
@@ -2516,6 +2559,28 @@ impl Layout {
         let groups = &self.docks[divider.dock].groups;
         let (least_a, least_b) = (group_least(&groups[i], t), group_least(&groups[j], t));
         let upper = match (shipped(&groups[i]), shipped(&groups[j])) {
+            // Both shipped sized, and squeezed below those sizes: share the
+            // room as the shipped workspace does in this window.
+            (Some(sa), Some(sb)) if total + 0.5 < sa + sb => {
+                let shipped_heights = preset.docks.iter().position(|d| d.id == id).and_then(|pd| {
+                    let pg = preset.geometry_impl(bounds, t, natural);
+                    let at = |g: &Group| {
+                        let gi = preset.docks[pd]
+                            .groups
+                            .iter()
+                            .position(|p| p.tabs.iter().any(|tab| g.tabs.contains(tab)))?;
+                        pg.panels
+                            .iter()
+                            .find(|p| (p.dock, p.group) == (pd, gi))
+                            .map(|p| p.rect.h)
+                    };
+                    Some((at(&groups[i])?, at(&groups[j])?))
+                });
+                match shipped_heights {
+                    Some((ha, hb)) if ha + hb > 0. => total * ha / (ha + hb),
+                    _ => total * sa / (sa + sb),
+                }
+            }
             (Some(s), _) => s,
             (None, Some(s)) => total - s,
             (None, None) => total / 2.,
@@ -2579,6 +2644,9 @@ impl Layout {
     fn add_panel(&mut self, id: &str, panels: &Panels, reveal: bool) -> anyhow::Result<()> {
         // A saved tab remains usable as a placeholder while its owner loads.
         anyhow::ensure!(panels.contains(id), "Unknown panel");
+        if let Some(place) = self.closed.get(id).cloned() {
+            return self.reopen(id, place, reveal);
+        }
         let preset = Layout::preset(&self.workspace);
         let home = preset
             .docks
@@ -2601,6 +2669,47 @@ impl Layout {
                     .find(|d| d.id == home)
                     .and_then(|d| d.size);
                 next.add_dock(dock(home, size.or(Some(DEFAULT_RIGHT)), vec![g]));
+            }
+        }
+        next.commit(self)
+    }
+    /// Puts a closed panel back where it was: into its stack, or as a stack
+    /// of its own at its old slot, bringing back its dock (at its old size)
+    /// if closing it emptied that dock.
+    fn reopen(&mut self, id: &str, place: ClosedPlace, reveal: bool) -> anyhow::Result<()> {
+        let mut next = self.clone();
+        next.closed.remove(id);
+        let di = match next.docks.iter().position(|d| d.id == place.dock) {
+            Some(di) => di,
+            None => {
+                next.add_dock(dock(&place.dock, place.dock_size, vec![]));
+                next.docks.iter().position(|d| d.id == place.dock).unwrap_or(0)
+            }
+        };
+        let d = &mut next.docks[di];
+        if d.groups.is_empty() && d.size.is_none() {
+            d.size = place.dock_size;
+        }
+        if reveal {
+            d.collapsed = false;
+        }
+        match place.tab {
+            Some(tab) if place.group < d.groups.len() => {
+                let g = &mut d.groups[place.group];
+                let first = g.tabs[0].clone();
+                let at = tab.min(g.tabs.len());
+                g.tabs.insert(at, id.into());
+                if reveal {
+                    g.active = at;
+                } else if at <= g.active && g.tabs.len() > 1 {
+                    g.active += 1;
+                }
+                let g = g.clone();
+                rekey_basis(&mut next.flex_bases, &first, &g);
+            }
+            _ => {
+                let at = place.group.min(d.groups.len());
+                d.groups.insert(at, self::group(&[id], place.size));
             }
         }
         next.commit(self)
@@ -3681,6 +3790,48 @@ mod contributed_tests {
             "the registered title wins"
         );
     }
+    /// A pane hidden and shown again (Final Cut's toolbar toggles) returns
+    /// to its place in a custom workspace, its dock and size with it.
+    #[test]
+    fn a_closed_panel_shows_again_where_it_was() {
+        let panels = Panels::new(vec![
+            ("browser".into(), "Browser".into()),
+            ("tl".into(), "Timeline".into()),
+            ("insp".into(), "Inspector".into()),
+            ("agent".into(), "Agent".into()),
+        ]);
+        let mut l = Layout {
+            flex_bases: Default::default(),
+            version: 1,
+            workspace: "custom-ws".into(),
+            docks: vec![
+                dock("left", Some(420.), vec![group(&["browser"], None)]),
+                dock("center", None, vec![group(&[VIEWER], None)]),
+                dock("right", Some(340.), vec![group(&["insp", "agent"], None)]),
+                dock("bottom", Some(300.), vec![group(&["tl"], None)]),
+            ],
+            full_width_bottom: true,
+            horizontal_docks: vec![],
+            row_groups: Default::default(),
+            closed: Default::default(),
+        };
+        let before = l.clone();
+        for id in ["browser", "tl", "agent"] {
+            l.close_panel(id).unwrap();
+        }
+        assert!(!l.open_panels().contains(&"tl"));
+        for id in ["tl", "browser", "agent"] {
+            l.show_panel(id, &panels).unwrap();
+        }
+        let at = |l: &Layout, id: &str| l.find(id).map(|(d, g, t)| (l.docks[d].id.clone(), g, t));
+        for id in ["browser", "tl", "insp", "agent"] {
+            assert_eq!(at(&l, id), at(&before, id), "{id} is back where it was");
+        }
+        let size = |l: &Layout, d: &str| l.docks.iter().find(|x| x.id == d).and_then(|x| x.size);
+        assert_eq!(size(&l, "bottom"), Some(300.));
+        assert_eq!(size(&l, "left"), Some(420.));
+        assert!(l.closed.is_empty());
+    }
     #[test]
     fn contributed_panels_dock_title_and_survive_like_builtins() {
         let panels = Panels::new(vec![("synthetic.panel".into(), "Synthetic".into())]);
@@ -3847,13 +3998,14 @@ mod build_slot_tests {
             full_width_bottom: false,
             horizontal_docks: vec![],
             row_groups: Default::default(),
+            closed: Default::default(),
         };
         let used = reserve_build(&mut l, "build", &serde_json::json!({"dock":"left"}), 280.);
         assert_eq!(used["dock"], "left"); assert_eq!(l.docks[0].groups[0].size, Some(280.));
         remove_build(&mut l,"build"); assert!(l.docks[0].groups.is_empty());
     }
     #[test] fn invalid_falls_back_and_tabs_keep_height() {
-        let mut l = Layout { flex_bases: Default::default(), version: 1, workspace: "test".into(), docks: vec![], full_width_bottom: false, horizontal_docks: vec![], row_groups: Default::default() };
+        let mut l = Layout { flex_bases: Default::default(), version: 1, workspace: "test".into(), docks: vec![], full_width_bottom: false, horizontal_docks: vec![], row_groups: Default::default(), closed: Default::default() };
         assert_eq!(reserve_build(&mut l,"one",&serde_json::json!({"beside":"missing"}),250.)["fallback"], true);
         reserve_build(&mut l,"two",&serde_json::json!({"tab_in":"one"}),500.);
         assert_eq!(l.docks[0].groups.len(),1); assert_eq!(l.docks[0].groups[0].size,Some(250.));
@@ -3871,6 +4023,7 @@ mod build_slot_tests {
             full_width_bottom: false,
             horizontal_docks: vec![],
             row_groups: Default::default(),
+            closed: Default::default(),
         };
         reserve_build(
             &mut l,
@@ -4087,9 +4240,14 @@ mod control_plane_layout_tests {
         let bottom_idx = layout.docks.iter().position(|d| d.id == "bottom").unwrap();
         let right_idx = layout.docks.iter().position(|d| d.id == "right").unwrap();
         let timeline_place = geom.panels.iter().find(|p| p.dock == bottom_idx).unwrap();
-        let right_place = geom.panels.iter().find(|p| p.dock == right_idx).unwrap();
+        let right_bottom = geom
+            .panels
+            .iter()
+            .filter(|p| p.dock == right_idx)
+            .map(|p| p.rect.y + p.rect.h)
+            .fold(0.0_f32, f32::max);
         assert!(timeline_place.rect.w < 1440.0);
-        assert!(right_place.rect.h > timeline_place.rect.y);
+        assert!(right_bottom > timeline_place.rect.y);
     }
 
     #[test]
@@ -4098,7 +4256,7 @@ mod control_plane_layout_tests {
         layout.tab_with("inspector", "fxbrowser", None).unwrap();
         layout.set_active_tab("fxbrowser").unwrap();
         layout.set_dock_size("right", Some(360.)).unwrap();
-        layout.set_group_sizes("right", &[Some(240.0)]).unwrap();
+        layout.set_group_sizes("right", &[Some(240.0), None]).unwrap();
         layout.set_panel_collapsed("assets", true).unwrap();
         assert!(layout.set_panel_collapsed(VIEWER, true).is_err());
 

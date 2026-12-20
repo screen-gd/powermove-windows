@@ -478,7 +478,7 @@ impl Default for FontWarmer {
 }
 
 impl FontWarmer {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn with_timeout(timeout: Duration) -> Self {
         // `FontWarmer` implements `Drop`: no struct update from a default.
         let mut warmer = Self::default();
@@ -545,7 +545,7 @@ impl FontWarmer {
     }
 
     /// Jobs the thread has finished, cancelled or given up.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn completed(&self) -> u64 {
         lock(&self.shared.slot).completed
     }
@@ -564,7 +564,7 @@ impl Drop for FontWarmer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) mod tests {
     use super::*;
     use pm_text::answers::{Answers, Query, answer_batch};

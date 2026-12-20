@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*", "crates/pm-captions", "crates/pm-fx-defs"]
 # Vendored crates patched below are not members (no workspace lints or tests).
-exclude = ["third_party/wgpu"]
+exclude = ["third_party/wgpu", "third_party/wgpu-hal"]
 
 [workspace.package]
 version = "0.1.0"
@@ -40,6 +40,8 @@ opt-level = 3
 
 # wgpu 30.0.1's front crate with the engine's work counters added to its
 # resource creations, pass commands, uploads, and readbacks (pm-perf;
-# engine/third_party/wgpu/POWERMOVE.md, docs/engine/perfbench.md).
+# engine/third_party/wgpu/POWERMOVE.md, docs/engine/perfbench.md). wgpu-hal
+# adds the persistent Direct3D 12 shader-bytecode cache documented beside it.
 [patch.crates-io]
 wgpu = { path = "third_party/wgpu" }
+wgpu-hal = { path = "third_party/wgpu-hal" }

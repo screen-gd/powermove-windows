@@ -14,8 +14,11 @@
 #[path = "panel_build.rs"]
 pub(crate) mod panel_build;
 
+#[cfg(windows)]
+use crate::gpui_macos_win as gpui_macos;
 use crate::session::Controller;
 use gpui::{prelude::*, *};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSAccessibility;
 use pm_kernel::{Call, Caller, HistoryCall, Request, WriteBody};
 use pm_shell::native_control::{ControlSpec, Kind, NativeControl};
@@ -1070,54 +1073,157 @@ impl Controller {
             _ if control["type"] == "color" => "A colour as #RRGGBB.".into(),
             _ => String::new(),
         };
+        #[cfg(target_os = "macos")]
         use crate::alert::{Alert, Button};
+        #[cfg(target_os = "macos")]
         let alert = Alert::new(
             label.clone(),
-            range,
+            range.clone(),
             vec![
                 Button::new("Set", true).default(),
                 Button::new("Cancel", false).cancel(),
             ],
         );
-        let mtm = objc2::MainThreadMarker::new().expect("main thread");
-        let field = objc2_app_kit::NSTextField::textFieldWithString(
-            &objc2_foundation::NSString::from_str(&current),
-            mtm,
-        );
-        field.setFrame(objc2_foundation::NSRect::new(
-            objc2_foundation::NSPoint::new(0., 0.),
-            objc2_foundation::NSSize::new(220., 24.),
-        ));
-        field.setAccessibilityLabel(Some(&objc2_foundation::NSString::from_str(&label)));
-        let read = field.clone();
-        let answer = alert.sheet_with(&self.host.borrow().window.clone(), |a| {
-            a.setAccessoryView(Some(&field));
-            a.window().setInitialFirstResponder(Some(&field));
-        });
-        cx.spawn(async move |this, cx| {
-            if answer.recv().await != Ok(Some(true)) {
-                return;
-            }
-            // The field editor may still hold the typing: commit it first.
-            read.validateEditing();
-            let text = read.stringValue().to_string();
-            let next = if numeric {
-                match text.trim().parse::<f64>() {
-                    Ok(n) if n.is_finite() => json!(n),
-                    _ => {
-                        let _ =
-                            this.update(cx, |v, cx| v.note(format!("{label} needs a number."), cx));
-                        return;
-                    }
-                }
-            } else {
-                json!(text)
-            };
-            let _ = this.update(cx, |v, cx| {
-                v.generated_set_on(&panel, index, next, bound, cx)
+        #[cfg(target_os = "macos")]
+        {
+            let mtm = objc2::MainThreadMarker::new().expect("main thread");
+            let field = objc2_app_kit::NSTextField::textFieldWithString(
+                &objc2_foundation::NSString::from_str(&current),
+                mtm,
+            );
+            field.setFrame(objc2_foundation::NSRect::new(
+                objc2_foundation::NSPoint::new(0., 0.),
+                objc2_foundation::NSSize::new(220., 24.),
+            ));
+            field.setAccessibilityLabel(Some(&objc2_foundation::NSString::from_str(&label)));
+            let read = field.clone();
+            let answer = alert.sheet_with(&self.host.borrow().window.clone(), |a| {
+                a.setAccessoryView(Some(&field));
+                a.window().setInitialFirstResponder(Some(&field));
             });
-        })
-        .detach();
+            cx.spawn(async move |this, cx| {
+                if answer.recv().await != Ok(Some(true)) {
+                    return;
+                }
+                // The field editor may still hold the typing: commit it first.
+                read.validateEditing();
+                let text = read.stringValue().to_string();
+                let next = if numeric {
+                    match text.trim().parse::<f64>() {
+                        Ok(n) if n.is_finite() => json!(n),
+                        _ => {
+                            let _ = this
+                                .update(cx, |v, cx| {
+                                    v.note(format!("{label} needs a number."), cx)
+                                });
+                            return;
+                        }
+                    }
+                } else {
+                    json!(text)
+                };
+                let _ = this.update(cx, |v, cx| {
+                    v.generated_set_on(&panel, index, next, bound, cx)
+                });
+            })
+            .detach();
+        }
+        #[cfg(windows)]
+        {
+            use pm_shell::sheet::{Control, Item, Note, SheetButton, Spec, TextCell};
+            use std::cell::{Cell, RefCell};
+            use std::rc::Rc;
+            let value: TextCell = Rc::new(RefCell::new(current.clone()));
+            let (tx, rx) = async_channel::bounded::<Option<String>>(1);
+            {
+                let host = self.host.borrow();
+                let t = &host.tokens;
+                let mut spec = Spec::default();
+                spec.title = label.clone();
+                if !range.is_empty() {
+                    spec.items.push(Item::Line {
+                        note: Note::new(&range, t.colors.secondary),
+                        size: t.typography.body,
+                        semibold: false,
+                    });
+                }
+                spec.items.push(Item::Row {
+                    label: label.clone(),
+                    notes: vec![],
+                    numeric,
+                    lead: None,
+                    controls: vec![if numeric {
+                        Control::Number {
+                            id: "value".into(),
+                            value: value.clone(),
+                            unit: String::new(),
+                            enabled: true,
+                        }
+                    } else {
+                        Control::Text {
+                            id: "value".into(),
+                            value: value.clone(),
+                            secure: false,
+                            enabled: true,
+                            placeholder: None,
+                        }
+                    }],
+                });
+                spec.first = Some("value".into());
+                spec.buttons = vec![
+                    SheetButton {
+                        id: "set".into(),
+                        label: "Set".into(),
+                        enabled: Rc::new(Cell::new(true)),
+                        default: true,
+                        cancel: false,
+                        destructive: false,
+                        key: None,
+                    },
+                    SheetButton {
+                        id: "cancel".into(),
+                        label: "Cancel".into(),
+                        enabled: Rc::new(Cell::new(true)),
+                        default: false,
+                        cancel: true,
+                        destructive: false,
+                        key: None,
+                    },
+                ];
+                let (tx_actions, _actions) = async_channel::unbounded::<String>();
+                host.sheet_open(spec, tx_actions);
+                if let Some(open) = host.sheet.borrow_mut().as_mut() {
+                    let cell = value.clone();
+                    let tx = tx.clone();
+                    open.on_action = Some(Box::new(move |id| {
+                        let _ = tx.try_send((id == "set").then(|| cell.borrow().clone()));
+                    }));
+                    open.end_on_action.set(true);
+                }
+            }
+            cx.spawn(async move |this, cx| {
+                let Some(text) = rx.recv().await.ok().flatten() else {
+                    return;
+                };
+                let next = if numeric {
+                    match text.trim().parse::<f64>() {
+                        Ok(n) if n.is_finite() => json!(n),
+                        _ => {
+                            let _ = this.update(cx, |v, cx| {
+                                v.note(format!("{label} needs a number."), cx)
+                            });
+                            return;
+                        }
+                    }
+                } else {
+                    json!(text)
+                };
+                let _ = this.update(cx, |v, cx| {
+                    v.generated_set_on(&panel, index, next, bound, cx)
+                });
+            })
+            .detach();
+        }
     }
 }
 
@@ -1907,6 +2013,7 @@ mod panel_build_capture {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "writes PNGs; set PM_PANEL_CAPTURE"]
     fn capture_panel_build_key_frames() {
@@ -2138,15 +2245,29 @@ pub(crate) fn agent_slot(
                         v.agent_panel_builds.get_mut(id).unwrap().snapshot = None;
                     }
                     if let Some((source, image)) = image {
-                        let key = (&*image as *const objc2_app_kit::NSImage) as usize;
+                        #[cfg(target_os = "macos")]
+                        let (key, snapped) = {
+                            let key = (&*image as *const objc2_app_kit::NSImage) as usize;
+                            (
+                                key,
+                                pm_shell::native_control::snapshot_image_on_ground(
+                                    &image,
+                                    v.host.borrow().tokens.colors.panel,
+                                ),
+                            )
+                        };
+                        #[cfg(windows)]
+                        let (key, snapped) = (
+                            image as usize,
+                            pm_shell::native_control::snapshot_image_on_ground(
+                                image,
+                                v.host.borrow().tokens.colors.panel,
+                            ),
+                        );
                         let cached = v.agent_panel_builds.get_mut(id).unwrap();
                         if cached.snapshot_key != Some(key) {
                             cached.snapshot_key = Some(key);
-                            cached.snapshot = pm_shell::native_control::snapshot_image_on_ground(
-                                &image,
-                                v.host.borrow().tokens.colors.panel,
-                            )
-                            .map(|image| (key, image));
+                            cached.snapshot = snapped.map(|image| (key, image));
                         }
                         web_capture = cached
                             .snapshot

@@ -25,6 +25,25 @@ harnesses: aero, codex, claude-code, none";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args.first().is_some_and(|a| a == "--verify-container") {
+        match pm_aero_eval::runner::sandbox::inside(&args[1..]) {
+            Ok(true) => return,
+            Ok(false) => eprintln!("missing AppContainer token"),
+            Err(e) => eprintln!("checking AppContainer protection: {e}"),
+        }
+        std::process::exit(1);
+    }
+    #[cfg(windows)]
+    if args.first().is_some_and(|a| a == "--appcontainer") {
+        match pm_aero_eval::runner::sandbox::launch(&args[1..]) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("refusing to run outside AppContainer: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     match run(&args) {
         Ok(0) => {}
         Ok(code) => std::process::exit(code),

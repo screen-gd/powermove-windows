@@ -777,6 +777,7 @@ impl Exec<'_> {
                         plane: None,
                         level2: None,
                         pyramid: None,
+                        patch_nonfinite: false,
                         transient_source: self.pool.playback_retention(),
                         sample_bounds: output_bounds
                             .filter(|_| {

@@ -80,13 +80,7 @@ fn dir() -> PathBuf {
 }
 
 fn ffmpeg(out: &Path, args: &[&str]) {
-    let bin = std::env::var_os("PM_FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg");
+    let bin = support::ffmpeg_tool("ffmpeg");
     let ok = Command::new(bin)
         .args([
             "-v",
@@ -407,6 +401,7 @@ fn with_chunk_at_end(png: &[u8], ty: &[u8; 4], body: &[u8]) -> Vec<u8> {
 }
 
 /// Inserts an `Exif` APP1 segment after SOI.
+#[cfg(target_os = "macos")]
 fn jpeg_with_exif(jpeg: &[u8], orientation: u16) -> Vec<u8> {
     let body = [b"Exif\0\0".to_vec(), exif(orientation)].concat();
     let mut out = jpeg[..2].to_vec();
@@ -445,6 +440,7 @@ fn webp_with_exif(simple: &[u8], orientation: u16) -> Vec<u8> {
 }
 
 /// How [`imageio_write`] encodes.
+#[cfg(target_os = "macos")]
 #[derive(Default)]
 struct ImageIo<'a> {
     /// EXIF orientation property (1 when `None`).
@@ -464,6 +460,7 @@ struct ImageIo<'a> {
 /// Re-encodes `src` with ImageIO (`uti`, e.g. `public.heic`), as Preview,
 /// Photos, or a camera export does. ImageIO writes HEIF orientation as an
 /// `irot`/`imir` property and TIFF orientation as tag 274.
+#[cfg(target_os = "macos")]
 fn imageio_write(src: &Path, out: &Path, uti: &str, o: &ImageIo) {
     let script = out.with_extension("swift");
     std::fs::write(
@@ -515,6 +512,7 @@ exit(CGImageDestinationFinalize(dst) ? 0 : 1)
     assert!(ok, "ImageIO {uti} -> {}", out.display());
 }
 
+#[cfg(target_os = "macos")]
 fn imageio_with_orientation(src: &Path, out: &Path, uti: &str, orientation: u16) {
     imageio_write(
         src,
@@ -598,17 +596,20 @@ fn decoded_orientation_and_ignored_late_exif_match_blink() {
 
     // Gray JPEG (the drawn JPEG class; FFmpeg's encoder writes only
     // Y'CbCr, ImageIO keeps a gray source gray).
-    let gray_png = d.join("gray.png");
-    ffmpeg(&gray_png, &["-pix_fmt", "gray"]);
-    let gray = d.join("gray.jpg");
-    imageio_with_orientation(&gray_png, &gray, "public.jpeg", 1);
-    assert_eq!(probe_image(&gray), Ok(()), "gray JPEG orientation 1");
-    let jpeg = std::fs::read(&gray).unwrap();
-    cases.push(write("gray-exif6.jpg", &jpeg_with_exif(&jpeg, 6)));
-    for o in [6, 8] {
-        let p = d.join(format!("gray-o{o}.jpg"));
-        imageio_with_orientation(&gray_png, &p, "public.jpeg", o);
-        cases.push(p);
+    #[cfg(target_os = "macos")]
+    {
+        let gray_png = d.join("gray.png");
+        ffmpeg(&gray_png, &["-pix_fmt", "gray"]);
+        let gray = d.join("gray.jpg");
+        imageio_with_orientation(&gray_png, &gray, "public.jpeg", 1);
+        assert_eq!(probe_image(&gray), Ok(()), "gray JPEG orientation 1");
+        let jpeg = std::fs::read(&gray).unwrap();
+        cases.push(write("gray-exif6.jpg", &jpeg_with_exif(&jpeg, 6)));
+        for o in [6, 8] {
+            let p = d.join(format!("gray-o{o}.jpg"));
+            imageio_with_orientation(&gray_png, &p, "public.jpeg", o);
+            cases.push(p);
+        }
     }
 
     // Opaque lossy WebP.
@@ -640,22 +641,25 @@ fn decoded_orientation_and_ignored_late_exif_match_blink() {
     // 8-bit opaque TIFF and HEIC written by ImageIO. The TIFF is an
     // untagged device RGB image (ImageIO embeds a profile otherwise, which
     // routes the file for another reason; see `tagged_tiff_is_unsupported`).
-    for (ext, uti, color_space) in [
-        ("tiff", "public.tiff", Some("device")),
-        ("heic", "public.heic", None),
-    ] {
-        for o in [1, 3, 6, 7] {
-            let p = d.join(format!("o{o}.{ext}"));
-            let opts = ImageIo {
-                orientation: Some(o),
-                color_space,
-                ..Default::default()
-            };
-            imageio_write(&plain, &p, uti, &opts);
-            if o == 1 {
-                assert_eq!(probe_image(&p), Ok(()), "{ext} orientation 1");
-            } else {
-                cases.push(p);
+    #[cfg(target_os = "macos")]
+    {
+        for (ext, uti, color_space) in [
+            ("tiff", "public.tiff", Some("device")),
+            ("heic", "public.heic", None),
+        ] {
+            for o in [1, 3, 6, 7] {
+                let p = d.join(format!("o{o}.{ext}"));
+                let opts = ImageIo {
+                    orientation: Some(o),
+                    color_space,
+                    ..Default::default()
+                };
+                imageio_write(&plain, &p, uti, &opts);
+                if o == 1 {
+                    assert_eq!(probe_image(&p), Ok(()), "{ext} orientation 1");
+                } else {
+                    cases.push(p);
+                }
             }
         }
     }
@@ -679,12 +683,15 @@ fn decoded_orientation_and_ignored_late_exif_match_blink() {
             p.display()
         );
     }
-    for o in [1, 3, 6, 7] {
-        let heic = d.join(format!("o{o}.heic"));
-        let t = pm_render::stills::container_transform(&heic, pm_media::image::ImageFormat::Heif)
-            .unwrap();
-        eprintln!("o{o}.heic header transform: {t:?}");
-        assert_eq!(t.is_some(), o != 1, "o{o}.heic: {t:?}");
+    #[cfg(target_os = "macos")]
+    {
+        for o in [1, 3, 6, 7] {
+            let heic = d.join(format!("o{o}.heic"));
+            let t = pm_render::stills::container_transform(&heic, pm_media::image::ImageFormat::Heif)
+                .unwrap();
+            eprintln!("o{o}.heic header transform: {t:?}");
+            assert_eq!(t.is_some(), o != 1, "o{o}.heic: {t:?}");
+        }
     }
 
     for p in &cases {
@@ -735,6 +742,7 @@ fn orient_rgba8<T: Copy>(px: &[T], w: usize, h: usize, o: u8) -> Vec<T> {
 /// whole image; items without `pixi` decode (app comparison:
 /// `e2e/native-still-orientation-parity.spec.ts`).
 #[test]
+#[cfg(target_os = "macos")]
 fn avif_container_transforms_follow_blink() {
     let d = dir().join("avif");
     std::fs::create_dir_all(&d).unwrap();
@@ -943,43 +951,46 @@ fn tiff_compressions_decode_alike() {
     // ImageIO's LZW with horizontal differencing (predictor 2) and
     // per-sample arrays, as Preview and Photos write it; untagged (an
     // uncalibrated device RGB image), so in the class.
-    let imageio = d.join("imageio-lzw.tiff");
-    let lzw = ImageIo {
-        color_space: Some("device"),
-        tiff_compression: Some(5),
-        ..Default::default()
-    };
-    imageio_write(&raw, &imageio, "public.tiff", &lzw);
-    let tags: Vec<u16> = tiff_entries(&std::fs::read(&imageio).unwrap())
-        .into_iter()
-        .map(|e| e.1)
-        .collect();
-    assert!(tags.contains(&317) && !tags.contains(&34675), "{tags:?}");
-    assert_eq!(probe_image(&imageio), Ok(()));
-    assert!(
-        decoded_rgba8(&imageio) == reference,
-        "ImageIO LZW decodes differently"
-    );
-    eprintln!(
-        "ImageIO LZW TIFF (predictor 2, no profile) drawn, decodes like the uncompressed file"
-    );
-    let tiled = d.join("imageio-tiled.tiff");
-    imageio_write(
-        &raw,
-        &tiled,
-        "public.tiff",
-        &ImageIo {
+    #[cfg(target_os = "macos")]
+    {
+        let imageio = d.join("imageio-lzw.tiff");
+        let lzw = ImageIo {
             color_space: Some("device"),
-            tiff_compression: Some(1),
-            tiff_tile: Some(16),
+            tiff_compression: Some(5),
             ..Default::default()
-        },
-    );
-    assert_eq!(probe_image(&tiled), Ok(()));
-    assert!(
-        decoded_rgba8(&tiled) == reference,
-        "tiled TIFF decodes differently"
-    );
+        };
+        imageio_write(&raw, &imageio, "public.tiff", &lzw);
+        let tags: Vec<u16> = tiff_entries(&std::fs::read(&imageio).unwrap())
+            .into_iter()
+            .map(|e| e.1)
+            .collect();
+        assert!(tags.contains(&317) && !tags.contains(&34675), "{tags:?}");
+        assert_eq!(probe_image(&imageio), Ok(()));
+        assert!(
+            decoded_rgba8(&imageio) == reference,
+            "ImageIO LZW decodes differently"
+        );
+        eprintln!(
+            "ImageIO LZW TIFF (predictor 2, no profile) drawn, decodes like the uncompressed file"
+        );
+        let tiled = d.join("imageio-tiled.tiff");
+        imageio_write(
+            &raw,
+            &tiled,
+            "public.tiff",
+            &ImageIo {
+                color_space: Some("device"),
+                tiff_compression: Some(1),
+                tiff_tile: Some(16),
+                ..Default::default()
+            },
+        );
+        assert_eq!(probe_image(&tiled), Ok(()));
+        assert!(
+            decoded_rgba8(&tiled) == reference,
+            "tiled TIFF decodes differently"
+        );
+    }
     let gray = d.join("gray.tiff");
     ffmpeg(&gray, &["-pix_fmt", "gray"]);
     assert_eq!(
@@ -993,6 +1004,7 @@ fn tiff_compressions_decode_alike() {
 /// Tagged RGB TIFF is drawn through its profile: the native reader keeps
 /// the ICC profile ImageIO wrote, as today's PNG conversion forwarded it.
 #[test]
+#[cfg(target_os = "macos")]
 fn tagged_tiff_retains_its_profile() {
     let d = dir().join("tagged-tiff");
     std::fs::create_dir_all(&d).unwrap();
@@ -1032,6 +1044,7 @@ fn tagged_tiff_retains_its_profile() {
 /// `render/still-photo-gray-jpg`; progressive gray now
 /// also has a rotated/filtered comparison through the app.
 #[test]
+#[cfg(target_os = "macos")]
 fn progressive_gray_jpeg_is_supported() {
     let d = dir().join("gray-jpeg");
     std::fs::create_dir_all(&d).unwrap();
@@ -1125,7 +1138,7 @@ fn additional_integer_decoder_classes_are_drawn() {
 fn integer_and_alpha_tiff_samples_match_the_shipped_png_conversion() {
     let d = dir().join("integer-tiff");
     std::fs::create_dir_all(&d).unwrap();
-    let bin = PathBuf::from(std::env::var("PM_FFMPEG_DIR").unwrap()).join("bin/ffmpeg");
+    let bin = support::ffmpeg_tool("ffmpeg");
     for fmt in ["rgb48le", "rgba", "rgba64le"] {
         let tiff = d.join(format!("{fmt}.tiff"));
         let mut args = Vec::new();
@@ -1160,6 +1173,7 @@ fn integer_and_alpha_tiff_samples_match_the_shipped_png_conversion() {
 
 /// Wide-gamut PNG and TIFF, opaque and translucent, are drawn.
 #[test]
+#[cfg(target_os = "macos")]
 fn wide_gamut_alpha_and_opaque_rgba_are_supported() {
     let d = dir().join("icc-alpha");
     std::fs::create_dir_all(&d).unwrap();
@@ -1309,26 +1323,29 @@ fn pq_and_hlg_stills_keep_their_light_in_an_hdr_project() {
         // neighbouring pixels (it blends them a few percent into each
         // other); hdr_stills.rs holds HEIC PQ and HLG light to one code on
         // flat 64×36 fixtures.
-        let heic = d.join(format!("{name}.heic"));
-        imageio_write(
-            &path,
-            &heic,
-            "public.heic",
-            &ImageIo {
-                color_space: Some(name),
-                ..Default::default()
-            },
-        );
-        assert!(probe_image(&heic).is_ok(), "{name}.heic is drawn");
-        let (px, ..) = render_in(&mut renderer, &heic, Some(hdr));
-        for (i, (code, nits)) in levels.iter().enumerate() {
-            let got = f64::from(pm_color::transfer::display_decode_f32(px[i * 4 + 1]));
-            let want = nits / 203.0;
-            eprintln!("{name}.heic {code:.4}: {got:.4} (want {want:.4})");
-            assert!(
-                (got - want).abs() <= 0.05 * want.max(1.0),
-                "{name}.heic {code}: {got} vs {want}"
+        #[cfg(target_os = "macos")]
+        {
+            let heic = d.join(format!("{name}.heic"));
+            imageio_write(
+                &path,
+                &heic,
+                "public.heic",
+                &ImageIo {
+                    color_space: Some(name),
+                    ..Default::default()
+                },
             );
+            assert!(probe_image(&heic).is_ok(), "{name}.heic is drawn");
+            let (px, ..) = render_in(&mut renderer, &heic, Some(hdr));
+            for (i, (code, nits)) in levels.iter().enumerate() {
+                let got = f64::from(pm_color::transfer::display_decode_f32(px[i * 4 + 1]));
+                let want = nits / 203.0;
+                eprintln!("{name}.heic {code:.4}: {got:.4} (want {want:.4})");
+                assert!(
+                    (got - want).abs() <= 0.05 * want.max(1.0),
+                    "{name}.heic {code}: {got} vs {want}"
+                );
+            }
         }
     }
     std::fs::remove_dir_all(&d).ok();

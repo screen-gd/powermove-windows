@@ -283,16 +283,17 @@ fn safe(text: &str) -> String {
         .to_owned()
 }
 fn stamp(path: &Path) -> std::io::Result<Stamp> {
-    use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
         return Err(std::io::Error::other("not a file"));
     }
+    let version = pm_text::file_version::FileVersion::of(path)
+        .ok_or_else(|| std::io::Error::other("file version unavailable"))?;
     Ok(Stamp {
         path: path.to_owned(),
         len: meta.len(),
-        modified_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-        inode: meta.ino(),
+        modified_ns: i128::from(version.modified),
+        inode: version.inode,
     })
 }
 /// The sampled content hash of a linked file (see the module notes).

@@ -412,10 +412,23 @@ fn values_outside_the_domain_clamp_for_the_lookup_and_keep_the_tables_output() {
 }
 
 fn ffmpeg() -> std::path::PathBuf {
-    std::path::PathBuf::from(
-        std::env::var_os("PM_FFMPEG_DIR").expect("source engine/env.sh before this test"),
-    )
-    .join("bin/ffmpeg")
+    support::ffmpeg_tool("ffmpeg")
+}
+
+/// A path as a filter option's value. The option is quoted because Windows
+/// drive letters contain the filter argument separator; inside the quotes
+/// that separator and a quote itself still need FFmpeg's backslash escapes.
+fn ffmpeg_filter_path(path: &std::path::Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::from("'");
+    for c in path.chars() {
+        if matches!(c, ':' | '\'') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
 }
 
 /// The reference against FFmpeg's own lookup on the same float pixels.
@@ -445,6 +458,11 @@ fn the_reference_agrees_with_ffmpeg() {
         let output = dir.path().join("out.raw");
         let status = std::process::Command::new(ffmpeg())
             .args([
+                // Compare with FFmpeg's portable C lookup: its x86 AVX
+                // tetrahedral path clips and interpolates float inputs
+                // differently from the C implementation it optimizes.
+                "-cpuflags",
+                "0",
                 "-v",
                 "error",
                 "-y",
@@ -494,7 +512,10 @@ fn the_reference_agrees_with_ffmpeg() {
         check(
             &format!("cube {size}"),
             &reference::read(&text),
-            run(&format!("lut3d=file={file}:interp=tetrahedral")),
+            run(&format!(
+                "lut3d=file={}:interp=tetrahedral",
+                ffmpeg_filter_path(std::path::Path::new(&file))
+            )),
         );
     }
     // FFmpeg reads DOMAIN lines only after the size line.
@@ -506,14 +527,20 @@ fn the_reference_agrees_with_ffmpeg() {
     check(
         "cube 33 over 0..2",
         &reference::read(&wide),
-        run(&format!("lut3d=file={file}:interp=tetrahedral")),
+        run(&format!(
+            "lut3d=file={}:interp=tetrahedral",
+            ffmpeg_filter_path(std::path::Path::new(&file))
+        )),
     );
     let curve = format!("LUT_1D_SIZE 1024\n{}", curve_rows(1024, shaper));
     let curve_file = write("curve.cube", &curve);
     check(
         "1D 1024",
         &reference::read(&curve),
-        run(&format!("lut1d=file={curve_file}:interp=linear")),
+        run(&format!(
+            "lut1d=file={}:interp=linear",
+            ffmpeg_filter_path(std::path::Path::new(&curve_file))
+        )),
     );
     let cube = format!("LUT_3D_SIZE 33\n{}", cube_rows(33, graded));
     let cube_file = write("after.cube", &cube);
@@ -526,7 +553,9 @@ fn the_reference_agrees_with_ffmpeg() {
         "1D shaper then cube 33",
         &reference::read(&both),
         run(&format!(
-            "lut1d=file={curve_file}:interp=linear,lut3d=file={cube_file}:interp=tetrahedral"
+            "lut1d=file={}:interp=linear,lut3d=file={}:interp=tetrahedral",
+            ffmpeg_filter_path(std::path::Path::new(&curve_file)),
+            ffmpeg_filter_path(std::path::Path::new(&cube_file))
         )),
     );
 }
@@ -700,10 +729,10 @@ fn a_lut_is_applied_on_its_stated_input_encoding() {
 fn a_pixel_that_is_not_a_finite_number_has_a_stated_lookup() {
     let dir = tempfile::tempdir().unwrap();
     let mut renderer = Renderer::headless().unwrap();
-    // Zero only when the frame is drawn, so no compiler folds the divisions;
-    // the NaN by its bits, which no rule of arithmetic rewrites.
-    let code = "void main(){float z=min(gl_FragCoord.x,0.0);float one=1.0+z;\
-                fragColor=vec4(one/z,-one/z,uintBitsToFloat(0x7fc00000u),1.0);}";
+    // Write the non-finite values by their bits: shader division by zero is
+    // not portable across backend compilers, while these bits are exact.
+    let code = "void main(){fragColor=vec4(uintBitsToFloat(0x7f800000u),\
+                uintBitsToFloat(0xff800000u),uintBitsToFloat(0x7fc00000u),1.0);}";
     let inputs = draw(
         &mut renderer,
         &project_with(code, None, 32),
@@ -901,7 +930,10 @@ fn a_3dl_table_matches_ffmpeg() {
         .arg(&input)
         .args([
             "-vf",
-            &format!("lut3d=file={}:interp=tetrahedral", file.display()),
+            &format!(
+                "lut3d=file={}:interp=tetrahedral",
+                ffmpeg_filter_path(&file)
+            ),
         ])
         .args(["-f", "rawvideo", "-pix_fmt", "gbrpf32le"])
         .arg(&output)

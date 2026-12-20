@@ -544,7 +544,6 @@ pub fn portable_capability(snapshot: &Snapshot, originals: &BTreeMap<String, Pat
 
 /// Actual worker-side planner + encoder initialization, never an OS-name flag.
 /// No frames are fabricated or delivered; codec-init failure remains unavailable.
-#[cfg(target_os = "macos")]
 /// The encoders [`capabilities`] checks (the portable project is `json`).
 pub const FORMATS: &[&str] = &["prores", "mp4", "webm", "png", "still"];
 
@@ -621,7 +620,6 @@ pub fn capabilities(
 /// extension layers against the built-in and installed definitions (a missing
 /// one stops the job with its name and the choice to export without it), so
 /// only the rest (media, image sequences, ...) can make a format unavailable.
-#[cfg(target_os = "macos")]
 fn probe_check(
     document: &pm_model::Document,
     composition: &str,
@@ -967,6 +965,34 @@ impl MediaProbes {
         results.insert(key, result.clone());
         result
     }
+    /// No inode on stable Windows: length and the write/creation times mark
+    /// a changed file for another decode (the inode slot on macOS).
+    #[cfg(windows)]
+    fn result(&self, path: &Path, kind: &str) -> Result<Option<String>, String> {
+        use std::os::windows::fs::MetadataExt;
+        let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        let key = (
+            path.to_path_buf(),
+            kind.to_owned(),
+            (
+                metadata.file_size(),
+                metadata.last_write_time() as i64,
+                metadata.creation_time() as i64,
+                0,
+            ),
+        );
+        if let Some(known) = self.results.shared().get(&key) {
+            return known.clone();
+        }
+        self.runs.fetch_add(1, Ordering::Relaxed);
+        let result = probe_media_hdr(path, kind);
+        let mut results = self.results.shared();
+        if results.len() >= 16_384 {
+            results.clear();
+        }
+        results.insert(key, result.clone());
+        result
+    }
 }
 pub(crate) fn probe_media(path: &Path, kind: &str) -> Result<(), String> {
     probe_media_hdr(path, kind).map(|_| ())
@@ -992,9 +1018,6 @@ pub(crate) fn probe_media_hdr(path: &Path, kind: &str) -> Result<Option<String>,
                 pm_render::media::ProbeIssue::Unreadable(message) => message,
                 pm_render::media::ProbeIssue::Unsupported(feature) => feature.to_string(),
             }),
-        #[cfg(not(target_os = "macos"))]
-        "video" => Err("Video decoding needs macOS".into()),
-        #[cfg(target_os = "macos")]
         "video" => pm_render::media::probe_video(path).and_then(|_| {
             use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
             let service = DecodeService::new(ServiceConfig {
@@ -1027,7 +1050,6 @@ pub(crate) fn probe_media_hdr(path: &Path, kind: &str) -> Result<Option<String>,
     }
 }
 /// Native decoder probes; no metadata-only Ready state or proxy promotion.
-#[cfg(target_os = "macos")]
 pub fn observe_media(
     project: &str,
     snapshot: &Snapshot,

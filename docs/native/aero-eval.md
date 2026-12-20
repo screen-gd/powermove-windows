@@ -103,19 +103,37 @@ completion-gate, self-check, evaluator); `--cohort` names the batch. `--setting 
   rewrite replaces the name. The path `save_project` names is read only if it
   lies in the run's `exports` or `work` folder and every component from the
   run folder down is a real folder or file.
-- **OS sandbox**: replays and `none` runs put every component (host, CLI and
+- **macOS sandbox**: replays and `none` runs put every component (host, CLI and
   all their children) under a Seatbelt profile (`sandbox-exec`, the mechanism
   `pm-runtime-v8`'s Store sandbox uses): reads under `$HOME` and `/Users` are
   refused except the run folder and the binaries given (`--sandbox-read PATH`
   adds a CLI's install folder), writes go only to the run folder, the
   Keychain daemons cannot be looked up, and the only outbound network is TCP
-  to the replay's port (a `none` run has none at all; no DNS, no UDP). On a
-  platform without Seatbelt, or when the profile does not apply (the runner
+  to the replay's port (a `none` run has none at all; no DNS, no UDP). When
+  Seatbelt is missing or the profile does not apply (the runner
   runs a trivial program under it first), the run is refused. Canary tests
   prove each rule: an inherited canary variable, a canary file outside the
   run, a connection to another host, to an unrelated loopback listener and to
   a listener on this Mac's own address are all refused.
-- **Network boundary for replays** (decision of the harness engineer,
+- **Windows sandbox**: replays and `none` runs create a fresh AppContainer
+  without network capabilities. The launcher starts suspended, joins a
+  kill-on-close Job Object, then launches the host or CLI with the package
+  SID and only its standard handles. Before seeding, a child checks its
+  token and requires access denied on the protected roots. Setup errors
+  stop the run. The runner needs permission to grant that SID modify access
+  to the run and read/execute access to the named binaries and any
+  `--sandbox-read` folders. It revokes those grants and removes the profile
+  on normal teardown. Windows also provides private package storage and
+  access to resources already shared with all app packages. This is not a
+  machine-wide deny rule. The runner pins folders with handles that deny
+  delete sharing, opens reparse points without following them and refuses
+  files with multiple hard links.
+- **Windows replay network**: the runner impersonates the run's package
+  only to open the replay listener. Windows permits loopback within that
+  package, not connections to unrelated desktop listeners. The runner
+  accepts only loopback traffic on its exclusive dual-stack port. A `none`
+  run has no replay listener. No firewall rule or loopback exemption is added.
+- **macOS network boundary for replays** (decision of the harness engineer,
   2026-11-24; no VM). Seatbelt's one host filter, `localhost`, matches
   loopback and this Mac's own addresses alike, so a one-port rule alone still
   reaches a host service listening on that port on any interface. The replay

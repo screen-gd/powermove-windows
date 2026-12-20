@@ -985,6 +985,10 @@ mod steering_replay_tests {
                 calls: Mutex::new(0),
             });
             let script = "import sys,json\nfor line in sys.stdin:\n v=json.loads(line)\n if 'id' not in v: continue\n result={'tools':[{'name':'complete_task','inputSchema':{'type':'object'}}]} if v.get('method')=='tools/list' else {'content':[{'type':'text','text':'tool done'}]}\n print(json.dumps({'jsonrpc':'2.0','id':v['id'],'result':result}),flush=True)";
+            #[cfg(windows)]
+            let python = crate::platform::test_python();
+            #[cfg(unix)]
+            let python = "/usr/bin/python3".into();
             let run = Run {
                 id: "run".into(),
                 prompt: "Original brief".into(),
@@ -993,10 +997,7 @@ mod steering_replay_tests {
                 access: Access::Editor,
                 instructions: "Instructions".into(),
                 images: vec![],
-                tools: (
-                    "/usr/bin/python3".into(),
-                    vec!["-u".into(), "-c".into(), script.into()],
-                ),
+                tools: (python, vec!["-u".into(), "-c".into(), script.into()]),
                 tool_env: Default::default(),
                 allowed: vec!["complete_task".into()],
             };

@@ -7,6 +7,8 @@
 //! when the app's current event is nil (AppKit drops it once the monitor has
 //! swallowed the key). The composer must read the key it is handling.
 //! A window that is never shown; this binary keeps the main thread.
+#[cfg(target_os = "macos")]
+mod macos {
 use gpui_macos::native_text::{NativeTextSlot, TextEvent, TextKind};
 use objc2::{MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained};
 use objc2_app_kit::{
@@ -198,7 +200,7 @@ fn check(name: &str, app: &NSApplication, window: &NSWindow, c: &Composer) {
     println!("composer_return: {name}: ok");
 }
 
-fn main() {
+pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("the test binary keeps the main thread");
     let app = NSApplication::sharedApplication(mtm);
     // No Dock icon, never in front of anyone.
@@ -240,4 +242,15 @@ fn main() {
     }
     window.close();
     println!("composer_return: ok");
+}
+}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    macos::run();
+}
+
+#[cfg(windows)]
+fn main() {
+    println!("composer_return: macOS-only on this host");
 }

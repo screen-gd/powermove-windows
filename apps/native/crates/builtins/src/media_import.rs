@@ -2491,7 +2491,7 @@ mod tests {
     fn models_use_the_shared_import_and_scene_placement() {
         let f = fixture();
         assert!(
-            std::process::Command::new("python3")
+            std::process::Command::new(crate::python::executable())
                 .arg(concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/tests/fixtures/model-import/generate.py"
@@ -3506,9 +3506,11 @@ mod tests {
             {
                 let mut renderer = Renderer::headless().unwrap();
                 // At 16 bits a sample is within half a half-float step; an
-                // 8-bit read would be off by up to 1/510.
+                // 8-bit read would be off by up to 1/510. Direct3D 12 can
+                // truncate to the adjacent half-float sample, still far below
+                // that 8-bit error.
                 let tolerance = if precision == Precision::Float16 {
-                    3e-4
+                    if cfg!(windows) { 1. / 2048. } else { 3e-4 }
                 } else {
                     2e-6
                 };

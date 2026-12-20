@@ -1,4 +1,5 @@
 #![cfg_attr(test, recursion_limit = "256")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 // Rust allocations use the system allocator. The bundle launches with
 // `MallocLargeCache=0` (Info.plist LSEnvironment, `packaging/package.py`), so
@@ -11,13 +12,17 @@
 
 mod action_toast;
 mod access;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[path = "../../../vendor/gpui-ce/crates/gpui_macos/src/native_text_selection.rs"]
 mod native_text_selection;
 mod after_open;
 mod agent_coedit;
 mod agent_glow;
 mod agent_clients;
+#[cfg(target_os = "macos")]
+mod alert;
+#[cfg(windows)]
+#[path = "alert_win.rs"]
 mod alert;
 mod appearance;
 mod backdrop;
@@ -31,6 +36,10 @@ mod cloud_media;
 #[cfg(test)]
 mod cloud_tests;
 mod colour;
+#[cfg(target_os = "macos")]
+mod colour_panel;
+#[cfg(windows)]
+#[path = "colour_panel_win.rs"]
 mod colour_panel;
 mod colour_model;
 mod colour_picker;
@@ -45,24 +54,46 @@ mod render_queue;
 mod expression_sheet;
 mod extension_authoring;
 mod extension_history;
+#[cfg(target_os = "macos")]
+mod extension_template;
+#[cfg(windows)]
+#[path = "extension_template_win.rs"]
 mod extension_template;
 mod extension_transfer;
 mod extension_vars;
 mod ext_capabilities;
 mod extensions;
 mod figma_paste;
+#[cfg(target_os = "macos")]
+mod file_coordination;
+#[cfg(windows)]
+#[path = "file_coordination_win.rs"]
 mod file_coordination;
 mod first_run;
+mod first_run_mash;
 mod star_nudge;
 mod fork_auto_rebase;
 mod sign_in;
+#[cfg(target_os = "macos")]
+mod first_run_stage;
+#[cfg(windows)]
+#[path = "first_run_stage_win.rs"]
 mod first_run_stage;
 // Development builds only (it draws with `pm_shell::capture_app`); the
 // stage tests run in them.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, target_os = "macos"))]
+mod stage_capture;
+#[cfg(all(debug_assertions, windows))]
+#[path = "stage_capture_win.rs"]
 mod stage_capture;
 mod generated_panel;
 mod gizmo;
+#[cfg(windows)]
+mod gpui_macos_win;
+#[cfg(target_os = "macos")]
+mod gizmo_layer;
+#[cfg(windows)]
+#[path = "gizmo_layer_win.rs"]
 mod gizmo_layer;
 #[cfg(all(test, target_os = "macos"))]
 mod gpui_memory_tests;
@@ -77,6 +108,8 @@ mod agent_commands;
 mod agent_speech;
 mod captions_generate;
 mod captions_seen;
+#[cfg(windows)]
+mod vision_win;
 mod verified;
 mod intent;
 mod faces;
@@ -95,7 +128,15 @@ mod frame_facts;
 mod library_surface;
 mod lifecycle;
 mod mcp;
+#[cfg(target_os = "macos")]
 mod mcp_extensions;
+#[cfg(windows)]
+#[path = "mcp_extensions_win.rs"]
+mod mcp_extensions;
+#[cfg(unix)]
+mod headless_input;
+#[cfg(windows)]
+#[path = "headless_input_win.rs"]
 mod headless_input;
 mod mcp_services;
 mod media;
@@ -107,6 +148,10 @@ mod media_refresh;
 mod linked_sync;
 mod listen;
 mod media_thumbs;
+#[cfg(target_os = "macos")]
+mod quick_look;
+#[cfg(windows)]
+#[path = "quick_look_win.rs"]
 mod quick_look;
 mod media_sequence;
 #[cfg(debug_assertions)]
@@ -115,12 +160,17 @@ mod migration_report;
 mod mixer_panel;
 mod audio_fixes;
 mod audio_graph;
+mod spring_graph;
 mod notes_panel;
+#[cfg(target_os = "macos")]
+mod notifications;
+#[cfg(windows)]
+#[path = "notifications_win.rs"]
 mod notifications;
 mod panel_bridge;
 #[cfg(all(test, target_os = "macos"))]
 mod panel_capture_tests;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod project_capture_tests;
 mod project_extensions;
 mod panel_library;
@@ -132,10 +182,18 @@ mod parity_tests;
 mod perf_gate;
 mod perf_panel;
 mod document_paths;
+#[cfg(target_os = "macos")]
+mod platform;
+#[cfg(windows)]
+#[path = "platform_win.rs"]
 mod platform;
 mod popover_drag;
 mod play_range;
 mod playback;
+#[cfg(target_os = "macos")]
+mod playhead;
+#[cfg(windows)]
+#[path = "playhead_win.rs"]
 mod playhead;
 #[cfg(test)]
 mod pro_edit_tests;
@@ -152,9 +210,17 @@ mod rows;
 mod session;
 mod speed_sheet;
 mod region_attach;
+#[cfg(target_os = "macos")]
+mod settings_window;
+#[cfg(windows)]
+#[path = "settings_window_win.rs"]
 mod settings_window;
 mod shader_panel;
 mod shape_tool;
+#[cfg(target_os = "macos")]
+mod sheets;
+#[cfg(windows)]
+#[path = "sheets_win.rs"]
 mod sheets;
 mod shortcuts;
 mod shuttle;
@@ -181,18 +247,35 @@ mod timeline_tests;
 mod transcription;
 mod dialogue;
 mod transcripts;
+#[cfg(target_os = "macos")]
 mod updates;
+#[cfg(windows)]
+#[path = "updates_win.rs"]
+mod updates;
+mod whats_new;
+#[cfg(target_os = "macos")]
 mod whats_new_sheet;
+#[cfg(windows)]
+mod whats_new_win;
 mod v4_compile;
 mod v4_control;
+mod v4_draw;
+#[cfg(target_os = "macos")]
+mod v4_native;
+#[cfg(windows)]
+#[path = "v4_native_win.rs"]
 mod v4_native;
 mod v4_quote;
 mod v4_view;
 #[cfg(test)]
 mod v4_view_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod ui_latency_bench;
 mod gesture_publish;
+#[cfg(target_os = "macos")]
+mod studio_panes;
+#[cfg(windows)]
+#[path = "studio_panes_win.rs"]
 mod studio_panes;
 mod studio_estimate_probe;
 mod viewer2;
@@ -206,20 +289,23 @@ use pm_render::text::host::RenderFonts;
 use pm_text::host::{FontBroker, FontService};
 use std::{
     cell::{Cell, RefCell},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
 };
 
 /// MCP's host export folder is ~/Powermove for the default native profile.
 /// An explicit test or lane profile keeps its exports to itself.
-fn export_folder(profile: &std::path::Path, home: Option<std::ffi::OsString>) -> PathBuf {
-    let home = home.filter(|home| !home.is_empty()).map(PathBuf::from);
-    match home {
-        Some(home)
-            if pm_first_launch::default_paths(&home.join("Library/Application Support"))
-                .native_profile
-                == profile =>
+fn export_folder(
+    profile: &Path,
+    home: Option<&Path>,
+    application_support: Option<&Path>,
+) -> PathBuf {
+    let home = home.filter(|home| !home.as_os_str().is_empty());
+    let support = application_support.filter(|support| !support.as_os_str().is_empty());
+    match (home, support) {
+        (Some(home), Some(support))
+            if pm_first_launch::default_paths(support).native_profile == profile =>
         {
             home.join("Powermove")
         }
@@ -232,8 +318,8 @@ fn export_folder(profile: &std::path::Path, home: Option<std::ffi::OsString>) ->
 /// `PMRequireProfile`, or `PM_NATIVE_REQUIRE_PROFILE=1`, or a lane's older
 /// `PMLaneProfile`) runs only on a profile it was given (`--profile`, or
 /// `PM_NATIVE_PROFILE`), and never on the product's own profiles (the
-/// native one and v1's) under `home`. Started bare (macOS reopening it, an
-/// activation by bundle id) it would open the person's real library.
+/// native one and v1's) in application data. Started bare (macOS reopening
+/// it, an activation by bundle id) it would open the person's real library.
 /// Children the app starts itself (`--engine-job`, the 3D estimate probe)
 /// and the smoke tools open no profile and pass.
 fn profile_refusal(
@@ -241,7 +327,7 @@ fn profile_refusal(
     info_plist: Option<&str>,
     require_env: Option<&std::ffi::OsStr>,
     profile_env: Option<&std::ffi::OsStr>,
-    home: Option<&std::ffi::OsStr>,
+    application_support: Option<&Path>,
     debug: bool,
 ) -> Option<String> {
     if args.first().is_some_and(|a| {
@@ -305,8 +391,7 @@ fn profile_refusal(
             }
         }
     };
-    let home = home.filter(|h| !h.is_empty()).map(PathBuf::from)?;
-    let support = home.join("Library/Application Support");
+    let support = application_support.filter(|support| !support.as_os_str().is_empty())?;
     let mine = resolved(&given);
     // Both apps' native profiles (Powermove and Powermove Preview) and v1's.
     [
@@ -339,7 +424,8 @@ mod profile_guard_tests {
     #[test]
     fn a_development_build_runs_only_on_a_profile_it_was_given() {
         let home = tempfile::tempdir().unwrap();
-        let h = Some(home.path().as_os_str());
+        let support_path = pm_first_launch::application_support_for_home(home.path());
+        let h = Some(support_path.as_path());
         let refuse = |a: &[&str], plist: Option<&str>, debug: bool| {
             super::profile_refusal(&args(a), plist, None, None, h, debug).is_some()
         };
@@ -375,7 +461,7 @@ mod profile_guard_tests {
         );
         // The product's native (Powermove and Preview) and v1 profiles,
         // spelled any way, refuse.
-        let support = home.path().join("Library/Application Support");
+        let support = support_path.clone();
         std::fs::create_dir_all(support.join("com.zellzoi.powermove.native-beta")).unwrap();
         let native = support.join("com.zellzoi.powermove.native-beta");
         let roundabout = support.join("Powermove/../com.zellzoi.powermove.native-beta");
@@ -392,15 +478,47 @@ mod profile_guard_tests {
                 "{p:?}"
             );
         }
-        let link = home.path().join("lane-link");
-        std::os::unix::fs::symlink(&native, &link).unwrap();
-        let a = vec![OsString::from("--profile"), link.into_os_string()];
-        assert!(super::profile_refusal(&a, None, None, None, h, true).is_some());
+        #[cfg(unix)]
+        {
+            let link = home.path().join("lane-link");
+            std::os::unix::fs::symlink(&native, &link).unwrap();
+            let a = vec![OsString::from("--profile"), link.into_os_string()];
+            assert!(super::profile_refusal(&a, None, None, None, h, true).is_some());
+        }
     }
+}
+
+/// AppKit registers even a windowless host as the editor when launched from
+/// Contents/MacOS. Finder can then send it the editor's reopen event (-600).
+/// Enter through the bundle's Helpers link before starting AppKit. exec keeps
+/// existing client commands, the PID, stdio and signal delivery intact.
+#[cfg(target_os = "macos")]
+fn enter_mcp_helper(args: &[std::ffi::OsString]) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let exe = std::env::current_exe()?;
+    let Some(dir) = exe.parent().filter(|dir| dir.ends_with("Contents/MacOS")) else {
+        return Ok(()); // Already in Helpers, or running a bare development binary.
+    };
+    let helper = dir.with_file_name("Helpers").join("pm-mcp");
+    let target = std::fs::read_link(&helper).context("Missing Powermove MCP helper link")?;
+    let name = exe.file_name().context("Missing executable name")?;
+    anyhow::ensure!(
+        target == std::path::Path::new("../MacOS").join(name)
+            && std::env::args_os().next().as_deref() != Some(helper.as_os_str()),
+        "Invalid Powermove MCP helper link"
+    );
+    Err(std::process::Command::new(helper).args(args).exec()).context("Start Powermove MCP helper")
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mcp_mode = args.iter().any(|a| a == "--powermove-mcp");
+    let eval_host = args.iter().any(|a| a == "--listen");
+    #[cfg(target_os = "macos")]
+    if mcp_mode || eval_host {
+        enter_mcp_helper(&args)?;
+    }
     // First, before anything is opened: a development build never starts
     // without a profile of its own (`profile_refusal`).
     let info_plist = std::env::current_exe()
@@ -409,20 +527,30 @@ fn main() -> Result<()> {
         .and_then(|plist| std::fs::read_to_string(plist).ok());
     // Which app this is (Powermove or Powermove Preview), before any path.
     preview::identify(info_plist.as_deref());
+    // Extension panels edit with pm.edit's typed commands, planned as the
+    // agent's scripts are.
+    let _ = pm_builtins::WAVEFORM_READER.set(Box::new(|root, asset, from, to, count| {
+        crate::waveforms::peaks(root, asset, from, to, count)
+    }));
+    let _ = pm_builtins::EDIT_PLANNER.set(Box::new(|snapshot, selection, raw, time, state| {
+        pm_mcp::commands::plan_for_extension(snapshot, selection, raw, time, state)
+    }));
+    let user_home = pm_first_launch::user_home();
+    let application_support = pm_first_launch::application_support();
     {
         if let Some(refusal) = profile_refusal(
             &args,
             info_plist.as_deref(),
             std::env::var_os("PM_NATIVE_REQUIRE_PROFILE").as_deref(),
             std::env::var_os("PM_NATIVE_PROFILE").as_deref(),
-            std::env::var_os("HOME").as_deref(),
+            application_support.as_deref(),
             cfg!(debug_assertions),
         ) {
             eprintln!("{refusal}");
             std::process::exit(64);
         }
     }
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, target_os = "macos"))]
     if args.first().is_some_and(|a| a == "--capture-settings-form") {
         let inputs = args
             .get(1)
@@ -436,10 +564,11 @@ fn main() -> Result<()> {
         );
     }
     diag::mark_start();
+    #[cfg(target_os = "macos")]
     gpui_macos::launch::mark("main");
     // Development builds: the first-run stage drawn offscreen (stills, a
     // recording and frame costs) into a folder; no window opens.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, target_os = "macos"))]
     if args.first().is_some_and(|a| a == "--stage-capture") {
         let out = args.get(1).context(
             "Usage: powermove-native --stage-capture <folder> [stills|reduced|pacing|window|offer]",
@@ -461,11 +590,12 @@ fn main() -> Result<()> {
     let headless = args
         .first()
         .is_some_and(|a| a == "--engine-job" || a == "--smoke" || a == "--gate-p1-smoke")
-        || args.iter().any(|a| a == "--powermove-mcp" || a == "--listen")
+        || mcp_mode
+        || eval_host
         || args.first().is_some_and(|a| a == "--studio3d-estimate-probe");
     if !headless {
         platform::route_sigterm();
-    } else if args.iter().any(|a| a == "--powermove-mcp" || a == "--listen") {
+    } else if mcp_mode || eval_host {
         headless_input::route_signals();
     }
     if args.first().is_some_and(|a| a == "--studio3d-estimate-probe") {
@@ -483,10 +613,9 @@ fn main() -> Result<()> {
             .context("Usage: powermove-native --gate-p1-smoke <manifest.json>")?;
         return smoke::run(PathBuf::from(manifest));
     }
-    let mcp_mode = args.iter().any(|a| a == "--powermove-mcp");
-    let eval_host = args.iter().any(|a| a == "--listen");
     let mut eval_exports = None;
     let mut launch = None;
+    let mut launch_link = None;
     let mut agent_run = None;
     let mut profile = std::env::var_os("PM_NATIVE_PROFILE").map(PathBuf::from);
     let mut lane_flags: Vec<&'static str> = Vec::new();
@@ -520,8 +649,17 @@ fn main() -> Result<()> {
         } else if args[i].to_string_lossy().starts_with('-') {
             anyhow::bail!("Unknown argument: {}", args[i].to_string_lossy());
         } else {
-            anyhow::ensure!(launch.is_none(), "Open one launch path at a time");
-            launch = Some(PathBuf::from(&args[i]));
+            anyhow::ensure!(
+                launch.is_none() && launch_link.is_none(),
+                "Open one launch path at a time"
+            );
+            // A protocol handler's argument is a link (`powermove://…`), a
+            // shell association's is a file path.
+            if args[i].to_string_lossy().contains("://") {
+                launch_link = Some(args[i].to_string_lossy().into_owned());
+            } else {
+                launch = Some(PathBuf::from(&args[i]));
+            }
         }
         i += 1;
     }
@@ -538,7 +676,7 @@ fn main() -> Result<()> {
         let profile = profile.context("Supply --profile with an isolated eval profile")?;
         let exports = eval_exports.context("Supply --exports with an isolated eval output folder")?;
         anyhow::ensure!(profile.is_absolute() && exports.is_absolute(), "Use absolute eval paths");
-        let checked = first_run::Plan::resolve(Some(profile.clone()), None, std::env::var_os("HOME"))
+        let checked = first_run::Plan::resolve(Some(profile.clone()), None, application_support.clone())
             .context("Use an isolated native eval profile")?;
         anyhow::ensure!(checked.launch != pm_first_launch::Launch::Migrate, "Eval never migrates a profile");
         // Headless hosts transcribe with the profile's speech models, as the app does.
@@ -553,19 +691,22 @@ fn main() -> Result<()> {
         || !lane_flags.is_empty();
     // The lane launcher's development flag (never the environment): sheets
     // wait while the app is inactive, and with `--open` stand for captures.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, target_os = "macos"))]
     if let Some(stage) = sheet_hold(&lane_flags) {
         gpui_macos::child_window::hold_sheets_while_inactive(stage);
     }
-    #[cfg(not(debug_assertions))]
+    #[cfg(not(all(debug_assertions, target_os = "macos")))]
     let _ = lane_flags;
+    #[cfg(target_os = "macos")]
     diag::trace_unhide();
     let plan = first_run::Plan::resolve(
         profile,
         std::env::var_os("PM_NATIVE_ELECTRON_PROFILE").map(PathBuf::from),
-        std::env::var_os("HOME"),
+        application_support.clone(),
     )
-    .context("HOME is required when no native profile override is provided")?;
+    .context(
+        "a user application-data folder is required when no native profile override is provided",
+    )?;
     let profile = plan.profile.clone();
     // The editing skills every agent reads: the shipped ones, then the
     // person's own in this profile.
@@ -579,7 +720,33 @@ fn main() -> Result<()> {
         profile.is_absolute(),
         "Use an absolute isolated native profile"
     );
-    let exports = export_folder(&profile, std::env::var_os("HOME"));
+    let exports = export_folder(
+        &profile,
+        user_home.as_deref(),
+        application_support.as_deref(),
+    );
+    // Windows: one running app per profile opens the documents a later
+    // launch was started with (Explorer's .pmv association, a
+    // powermove:// link); that launch forwards and exits. An MCP launch
+    // carries no documents and has its own running-host protocol below
+    // (proxy to the app's host, or headless with library handoff); the
+    // forwarding gate would only eat its stdio and leave the client mute.
+    #[cfg(windows)]
+    if !mcp_mode {
+        let key = pm_shell::instance_key(&profile);
+        let mut urls: Vec<String> = launch_link.iter().cloned().collect();
+        if let Some(file) = &launch
+            && let Ok(url) = url::Url::from_file_path(file)
+        {
+            urls.push(url.to_string());
+        }
+        if pm_shell::forward_to_running(&key, &urls) {
+            return Ok(());
+        }
+        // No running app: this one listens from here on, before the engine
+        // start costs the seconds a racing launch would wait through.
+        pm_shell::listen_for_instances(key);
+    }
     if mcp_mode {
         if pm_mcp::transport::has_running_host(&profile)? {
             anyhow::ensure!(
@@ -601,6 +768,9 @@ fn main() -> Result<()> {
     }
     std::fs::create_dir_all(&profile)?;
     transcription::install(&profile);
+    // The app (never a headless host) moves an existing profile's speech
+    // model; an unset Cloud | Local choice waits for the plan (`cloud`).
+    pm_builtins::speech::migrate(false);
     // Set before any worker exists. This also disables shell NSUserDefaults restoration.
     unsafe {
         std::env::set_var("PM_NATIVE_SHELL_STATE", profile.join("shell-layouts.json"));
@@ -620,6 +790,8 @@ fn main() -> Result<()> {
     let jobs_broker = broker.clone();
     let (actor, engine, mcp_host, tools) = std::thread::spawn(move || -> Result<_> {
         let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
+            #[cfg(windows)]
+            lock_root: preview::lock_root(&worker_profile),
             journal_root: Some(worker_profile.join("journals")),
             text: Some(text_host::text_host(&text_fonts)),
             backup_root: Some(worker_profile.join("backups")),
@@ -683,11 +855,17 @@ fn main() -> Result<()> {
             viewer.load(std::sync::atomic::Ordering::Acquire) || export_coordinator::exporting()
         }),
     );
+    #[cfg(target_os = "macos")]
     gpui_macos::launch::mark("engine");
+    #[cfg(windows)]
+    crate::gpui_macos_win::launch::mark("engine");
     // Filled once the library is attached; the MCP server waits for that too.
     let server = Arc::new(std::sync::Mutex::new(None));
     let handle = actor.handle();
+    #[cfg(target_os = "macos")]
     let device = engine.metal_device();
+    #[cfg(windows)]
+    let device = ();
     let telemetry_mode = telemetry::init(&profile, info_plist.as_deref(), development, &device);
     diag::line(serde_json::json!({"telemetry": format!("{telemetry_mode:?}")}));
     let service = Rc::new(RefCell::new(
@@ -701,10 +879,11 @@ fn main() -> Result<()> {
     pm_shell::set_tabs_mode(tabs::setting(&handle));
     // The command-line project opens in the first window only.
     let launch = Cell::new(launch);
+    // A protocol-handler link queues through the same OpenUrls entry as a
+    // second launch's forwarded documents.
+    let launch_link = Cell::new(launch_link);
     let drop_directory = profile.join("media/received");
-    let result = pm_shell::run_gated(
-        device,
-        Rc::new({
+    let factory: pm_shell::integration::Factory = Rc::new({
             let engine = engine.clone();
             let broker = broker.clone();
             move |host, window, cx| {
@@ -771,6 +950,7 @@ fn main() -> Result<()> {
                 entity.update(cx, |v, _| {
                     v.font_broker = Some(font_broker);
                     v.job_overrides = job_overrides.clone();
+                    v.bridge_windows = Some(bridge_windows.clone());
                 });
                 render_frames::serve_background(&engine, job_overrides.clone());
                 panel_bridge::register(&bridge_windows, &entity, window.window_handle());
@@ -803,6 +983,9 @@ fn main() -> Result<()> {
                 #[cfg(debug_assertions)]
                 memory_review::install(&entity, service.clone(), cx);
                 cloud::init(profile.clone(), cx);
+                if let Some(link) = launch_link.take() {
+                    entry::receive(vec![link], cx);
+                }
                 let opening = entry::take_for_new_window(cx)
                     .or_else(|| launch.take().map(entry::Pending::File));
                 entity.update(cx, |v, cx| v.initialize(opening, cx));
@@ -836,7 +1019,18 @@ fn main() -> Result<()> {
                 }
                 Rc::new(session::Bridge(entity))
             }
-        }),
+        });
+    #[cfg(target_os = "macos")]
+    let result = pm_shell::run_gated(
+        device,
+        factory,
+        gate,
+        Rc::new(entry::receive),
+        drop_directory,
+    );
+    #[cfg(windows)]
+    let result = pm_shell::run_gated(
+        factory,
         gate,
         Rc::new(entry::receive),
         drop_directory,
@@ -974,3 +1168,15 @@ mod transition_capture_tests;
 
 #[cfg(all(test, target_os = "macos", debug_assertions))]
 mod stage_tests;
+
+/// Runs `f` inside an autoreleasepool on macOS; a plain call on Windows (the
+/// signature matches `objc2::rc::autoreleasepool`'s `FnOnce(())` shape).
+#[cfg(target_os = "macos")]
+pub(crate) fn autoreleasepool<R>(f: impl FnOnce(()) -> R) -> R {
+    objc2::rc::autoreleasepool(|_| f(()))
+}
+/// See the macOS variant.
+#[cfg(windows)]
+pub(crate) fn autoreleasepool<R>(f: impl FnOnce(()) -> R) -> R {
+    f(())
+}

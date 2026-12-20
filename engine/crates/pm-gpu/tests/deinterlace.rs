@@ -10,13 +10,11 @@ use pm_media::probe::FieldOrder;
 use pm_media::vt::DecodePurpose;
 use std::path::PathBuf;
 
+#[path = "../../../tests/media_paths.rs"]
+mod media_paths;
+
 fn corpus() -> PathBuf {
-    let d = std::env::var_os("PM_MEDIA_CORPUS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/media-corpus")
-        });
+    let d = media_paths::media_corpus();
     assert!(
         d.is_dir(),
         "run engine/crates/pm-media/tests/corpus/gen.sh first"
@@ -25,18 +23,12 @@ fn corpus() -> PathBuf {
 }
 
 fn ffmpeg() -> PathBuf {
-    std::env::var_os("PM_FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg")
+    media_paths::ffmpeg_tool("ffmpeg")
 }
 
 fn device() -> (wgpu::Device, wgpu::Queue) {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::METAL;
+    desc.backends = pm_gpu::device::BACKENDS;
     let instance = wgpu::Instance::new(desc);
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -107,7 +99,7 @@ fn read(device: &wgpu::Device, queue: &wgpu::Queue, t: &wgpu::Texture) -> Vec<[f
 fn compare(name: &str, pix_fmt: &str, frames: &[usize]) -> (i32, f64) {
     let path = corpus().join(name);
     let (device, queue) = device();
-    let importer = DecodeImporter::new(&device).unwrap();
+    let importer = DecodeImporter::new(&device, &queue).unwrap();
     let deint = Deinterlacer::new(&device);
     let src = MediaSource::open(&path).unwrap();
     let fields = &src.probe.video.as_ref().unwrap().fields;

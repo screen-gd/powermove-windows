@@ -162,6 +162,7 @@ impl Replayer {
 pub struct ReplayServer {
     addr: SocketAddr,
     hold: super::hold::PortHold,
+    #[cfg(not(windows))]
     deadline: Duration,
     stop: Arc<AtomicBool>,
     replayer: Arc<Mutex<Replayer>>,
@@ -176,12 +177,26 @@ impl ReplayServer {
     /// `deadline` bounds each connection's reads and writes, so a request
     /// that never finishes cannot hold the server (or its shutdown).
     pub fn start_with_deadline(replayer: Replayer, deadline: Duration) -> Result<Self, String> {
-        let mut hold = super::hold::PortHold::take()?;
+        Self::with_listener(replayer, deadline, super::hold::PortHold::take()?)
+    }
+
+    /// A replay listener with the same network identity as the harness.
+    #[cfg(windows)]
+    pub(crate) fn confined(replayer: Replayer, confinement: &crate::runner::sandbox::Confinement) -> Result<Self, String> {
+        Self::with_listener(replayer, SOCKET_DEADLINE, confinement.replay_listener()?)
+    }
+
+    fn with_listener(replayer: Replayer, deadline: Duration, mut hold: super::hold::PortHold) -> Result<Self, String> {
         hold.prove().map_err(|e| {
             format!("refusing the replay: its port is not held on every interface: {e}")
         })?;
         let listener: TcpListener = hold.listener().ok_or("the hold has no listener")?;
+        #[cfg(unix)]
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, hold.port));
+        #[cfg(windows)]
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let replayer = Arc::new(Mutex::new(replayer));
         let (s, r) = (stop.clone(), replayer.clone());
@@ -190,8 +205,26 @@ impl ReplayServer {
                 if s.load(Ordering::SeqCst) {
                     break;
                 }
+                #[cfg(windows)]
+                if conn.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
                 let Ok(mut stream) = conn else { continue };
+                #[cfg(windows)]
+                if stream.set_nonblocking(false).is_err() { continue; }
+                #[cfg(unix)]
                 if !stream.peer_addr().is_ok_and(|p| p.ip().is_loopback()) {
+                    continue;
+                }
+                #[cfg(windows)]
+                if !stream
+                    .peer_addr()
+                    .is_ok_and(|p| p.ip().to_canonical().is_loopback())
+                    || !stream.local_addr().is_ok_and(|a| {
+                        a.ip().to_canonical() == std::net::Ipv4Addr::LOCALHOST
+                    })
+                {
                     continue;
                 }
                 if stream.set_read_timeout(Some(deadline)).is_err()
@@ -209,6 +242,7 @@ impl ReplayServer {
         Ok(Self {
             addr,
             hold,
+            #[cfg(not(windows))]
             deadline,
             stop,
             replayer,
@@ -239,6 +273,7 @@ impl ReplayServer {
 
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        #[cfg(not(windows))]
         let _ = std::net::TcpStream::connect_timeout(&self.addr, self.deadline);
         if let Some(t) = self.thread.take() {
             let _ = t.join();

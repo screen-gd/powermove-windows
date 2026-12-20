@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 use pm_engine_service::*;
 use pm_protocol::{
     clock::{SeekMode, TransportCommand as C},

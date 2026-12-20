@@ -194,12 +194,15 @@ fn codex_extracts_native_executable_without_node_launcher() {
 }
 #[test]
 fn runtime_root_cannot_be_a_symlink() {
-    use std::os::unix::fs::symlink;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as symlink_dir;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir;
     let t = Temp::new();
     let outside = t.0.join("outside");
     fs::create_dir(&outside).unwrap();
     let link = t.0.join("linked");
-    symlink(&outside, &link).unwrap();
+    symlink_dir(&outside, &link).unwrap();
     let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
     assert!(runtime::install(&link, "app", &p, &mut f, &mut Version("1.2.3")).is_err());
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);

@@ -353,6 +353,7 @@ enum Input {
     Enabled(String, bool),
     Booted(u32),
     Rescan,
+    MemoryPressure,
     Failed(u32),
     /// The watchdog's question about one running task, and the user's answer.
     Unresponsive(u32, u64),
@@ -1048,6 +1049,9 @@ impl ExtensionHost {
     pub fn start(config: HostConfig) -> Self {
         Self::start_scoped(config, ProjectScope::default())
     }
+    pub fn memory_pressure(&self) {
+        let _ = self.inbox.send(Input::MemoryPressure);
+    }
     pub fn start_scoped(mut config: HostConfig, scope: ProjectScope) -> Self {
         if let Some(vars) = config.vars.take() {
             let installed = scope.installed.clone();
@@ -1362,6 +1366,11 @@ impl ExtensionHost {
     }
     pub fn run_command(&self, id: &str, args: Value) {
         let _ = self.inbox.send(Input::Run(id.to_owned(), args));
+    }
+    /// Native v4 activation happens in the application rather than the
+    /// compatibility realm. Publish its result through the same health path.
+    pub fn report_native_health(&self, id: &str, health: Value) {
+        let _ = self.inbox.send(Input::Health(id.to_owned(), health));
     }
     pub fn set_panel(&self, id: &str, open: bool) {
         let _ = self.inbox.send(Input::Panel(id.to_owned(), open));
@@ -1894,6 +1903,11 @@ impl Owner {
                 self.reopen_panels(None);
             }
             Input::Rescan => self.rescan(),
+            Input::MemoryPressure => {
+                if let Some(live) = &self.realm {
+                    let _ = live.realm.memory_pressure();
+                }
+            }
             Input::FontsLoaded(keys) => {
                 self.eval(&format!("__compat.fontsLoaded({keys})"));
             }
@@ -3704,13 +3718,17 @@ mod tests {
             folder_presence(&root.path().join("no-volume/extensions/x")),
             Presence::Unreachable
         );
-        use std::os::unix::fs::PermissionsExt;
-        let locked = root.path().join("locked");
-        fs::create_dir_all(&locked).unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let presence = folder_presence(&locked.join("x"));
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(presence, Presence::Unreachable);
+        // A folder that cannot be listed: Unix permission bits.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = root.path().join("locked");
+            fs::create_dir_all(&locked).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let presence = folder_presence(&locked.join("x"));
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(presence, Presence::Unreachable);
+        }
     }
     #[test]
     fn discovered_typescript_and_svelte_extensions_contribute_and_edit_the_live_project() {

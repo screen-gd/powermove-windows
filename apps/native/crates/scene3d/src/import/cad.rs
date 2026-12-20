@@ -128,7 +128,7 @@ pub(super) fn convert(
             let helper = std::env::current_exe()
                 .ok()?
                 .parent()?
-                .join("pm-scene3d-cad");
+                .join(format!("pm-scene3d-cad{}", std::env::consts::EXE_SUFFIX));
             helper.is_file().then_some(helper)
         });
     let installed = helper.map(|helper| OpenCascade {

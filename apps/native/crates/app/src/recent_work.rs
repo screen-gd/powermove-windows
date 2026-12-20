@@ -88,18 +88,51 @@ pub fn relaunch_if_requested() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    use std::os::unix::process::CommandExt;
-    let spawned = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg(r#"while /bin/kill -0 "$0" 2>/dev/null; do /bin/sleep 0.2; done; exec "$@""#)
-        .arg(std::process::id().to_string())
-        .arg(exe)
-        .args(std::env::args_os().skip(1))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .process_group(0)
-        .spawn();
+    #[cfg(target_os = "macos")]
+    let spawned = {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"while /bin/kill -0 "$0" 2>/dev/null; do /bin/sleep 0.2; done; exec "$@""#)
+            .arg(std::process::id().to_string())
+            .arg(exe)
+            .args(std::env::args_os().skip(1))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+    };
+    #[cfg(windows)]
+    let spawned = {
+        // Windows has no `exec` after wait: a detached PowerShell watches
+        // this process exit, then starts the new copy. Args go single-quoted
+        // (`'` doubled); the PID is this process's.
+        let ps_quote = |s: &std::ffi::OsStr| {
+            format!("'{}'", s.to_string_lossy().replace('\'', "''"))
+        };
+        let args = std::env::args_os()
+            .skip(1)
+            .map(|a| ps_quote(&a))
+            .collect::<Vec<_>>()
+            .join(",");
+        let script = format!(
+            "Wait-Process -Id {} -ErrorAction SilentlyContinue; & {} @({})",
+            std::process::id(),
+            ps_quote(exe.as_os_str()),
+            args,
+        );
+        use std::os::windows::process::CommandExt as _;
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command"])
+            .arg(script)
+            // CREATE_NO_WINDOW: a GUI app's child must not flash a console.
+            .creation_flags(0x08000000)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    };
     if let Err(error) = spawned {
         eprintln!("Powermove couldn’t open again after quitting: {error}");
     }
@@ -116,7 +149,7 @@ impl crate::session::Controller {
     /// Bring In Recent Work…, from Home's line or Settings › Storage.
     pub(crate) fn bring_in_recent_work(
         &mut self,
-        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        window: crate::platform::Native,
         cx: &mut gpui::Context<Self>,
     ) {
         let Some(original) = self.electron.clone() else {

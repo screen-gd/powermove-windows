@@ -74,6 +74,11 @@ pub struct ExportRequest {
     /// Explicit 3D-only render fraction. Omitted is full size; never automatic.
     #[serde(default)]
     pub studio_render_scale:Option<f32>,
+    /// Optional explicit list of tick timestamps to render as a PNG sequence
+    /// in a single warm child process (used by multi-frame agent `render_frames`
+    /// on 3D compositions to avoid cold shader/BLAS rebuilds per frame).
+    #[serde(default)]
+    pub still_times: Option<Vec<i64>>,
     /// The fonts the asking process resolves from. The job draws with
     /// exactly these (a font activated for the app alone included) or
     /// fails: an export is the viewer's picture, and a frame rendered into
@@ -571,13 +576,14 @@ fn disk_reserve() -> u64 {
 /// Space an export may use on the volume that will hold `destination` (its
 /// nearest existing ancestor: a PNG folder does not exist yet). This is the
 /// figure Finder shows: free space plus what macOS purges on demand.
+#[cfg(target_os = "macos")]
 pub(crate) fn free_bytes(destination: &Path) -> Result<u64> {
     use objc2_foundation::{NSNumber, NSString, NSURL};
     let volume = destination
         .ancestors()
         .find(|p| p.exists())
         .ok_or_else(|| anyhow::anyhow!("export destination has no existing folder"))?;
-    objc2::rc::autoreleasepool(|_| {
+    crate::autoreleasepool(|_| {
         let url = NSURL::fileURLWithPath(&NSString::from_str(&volume.to_string_lossy()));
         let mut value = None;
         // SAFETY: the key is a resource key; the value it returns is an NSNumber.
@@ -593,6 +599,29 @@ pub(crate) fn free_bytes(destination: &Path) -> Result<u64> {
             .map(|n| n.unsignedLongLongValue())
             .ok_or_else(|| anyhow::anyhow!("the destination volume does not report free space"))
     })
+}
+/// The Windows answer: the volume's free space for this caller. There is no
+/// purgeable-space figure; free bytes is the figure Explorer shows.
+#[cfg(windows)]
+pub(crate) fn free_bytes(destination: &Path) -> Result<u64> {
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::HSTRING;
+    let volume = destination
+        .ancestors()
+        .find(|p| p.exists())
+        .ok_or_else(|| anyhow::anyhow!("export destination has no existing folder"))?;
+    let mut free = 0u64;
+    // SAFETY: `volume` is a valid existing path; `free` is a valid out-pointer.
+    unsafe {
+        GetDiskFreeSpaceExW(
+            &HSTRING::from(volume.as_os_str()),
+            Some(&mut free),
+            None,
+            None,
+        )
+    }
+    .map_err(|e| anyhow::anyhow!("the destination volume does not report free space: {e}"))?;
+    Ok(free)
 }
 /// Stops an export (through `cancel`) once `free` drops below `reserve`,
 /// checking every `every` until `finished`.
@@ -653,6 +682,7 @@ impl ExportRequest {
             faces_of: font_broker().map(|broker| broker.generation()),
             studio_quality: None,
             studio_render_scale: None,
+            still_times: None,
         })
     }
 }
@@ -1060,6 +1090,7 @@ impl Drop for ExportHandle {
 /// A job ends when the app that started it is gone (a quit, a crash, a
 /// signal): it is reparented, and nothing would read what it renders. The
 /// quit's own teardown runs no drops, so it cannot stop a job itself.
+#[cfg(target_os = "macos")]
 fn end_with_parent() {
     // SAFETY: getppid has no preconditions.
     let parent = unsafe { libc::getppid() };
@@ -1071,6 +1102,79 @@ fn end_with_parent() {
                 // SAFETY: as above.
                 if unsafe { libc::getppid() } != parent {
                     std::process::exit(0);
+                }
+            }
+        });
+}
+/// Windows: a job ends when its parent process is gone. The parent handle is
+/// waited on, so a quit, crash or task-kill releases it the same way
+/// reparenting does on Unix.
+#[cfg(windows)]
+fn end_with_parent() {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+    let own = std::process::id();
+    // SAFETY: the snapshot APIs are safe to call; entries are walked within
+    // the snapshot's lifetime.
+    let parent = unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = None;
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                if entry.th32ProcessID == own {
+                    found = Some(entry.th32ParentProcessID);
+                    break;
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    };
+    let Some(parent) = parent else { return };
+    // SAFETY: opening a limited handle to the live parent process.
+    let handle = unsafe {
+        OpenProcess(
+            windows::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+            false,
+            parent,
+        )
+    };
+    let Ok(handle) = handle else {
+        std::process::exit(0);
+    };
+    // HANDLE is a raw pointer and not `Send`; carried as a usize.
+    let raw = handle.0 as usize;
+    let _ = std::thread::Builder::new()
+        .name("pm-job-parent".into())
+        .spawn(move || loop {
+            let handle = windows::Win32::Foundation::HANDLE(raw as *mut std::ffi::c_void);
+            // SAFETY: `handle` is a live synchronization handle.
+            match unsafe { WaitForSingleObject(handle, 250) } {
+                WAIT_OBJECT_0 => {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    std::process::exit(0);
+                }
+                WAIT_TIMEOUT => {}
+                _ => {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    return;
                 }
             }
         });
@@ -1266,6 +1370,7 @@ pub fn run_child() -> Result<()> {
         let mut gate = ChildGate::new(permits);
         gate.queue_qos = queue_qos;
         let fill = request.cache;
+        let still_times = request.still_times;
         let JobSpec::Export {
             composition,
             settings,
@@ -1447,6 +1552,74 @@ pub fn run_child() -> Result<()> {
                 ),
             )
             .map(|path| (path, vec![]));
+        }
+        if let Some(still_times) = still_times {
+            let job = pm_export::render::ExportJob {
+                document: Arc::new(doc),
+                composition: composition.as_str().to_owned(),
+                settings,
+                media: Arc::new(media),
+                destination: request.destination,
+                overwrite: if request.replace {
+                    pm_export::settings::Overwrite::Replace
+                } else {
+                    pm_export::settings::Overwrite::Fail
+                },
+                mode: Some(0o600),
+                seed: 1,
+            };
+            let plan = pm_export::render::plan_export_for(&job, &renderer)?;
+            let mut spec = plan.spec.clone();
+            spec.frames = still_times.len() as u64;
+            let sink = FencedSink {
+                inner: pm_export::OutputSink::new(&spec).map_err(|e| anyhow::anyhow!("{e}"))?,
+                fonts: job_fonts.clone(),
+            };
+            let mut pipeline = pm_export::Pipeline::new(spec, sink)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let pass = pm_export::render::pass_key(2, job.settings.size);
+            let total = still_times.len().max(1);
+            for (idx, ticks) in still_times.into_iter().enumerate() {
+                if cancel.load(Ordering::Acquire) {
+                    anyhow::bail!("cancelled");
+                }
+                let time = pm_protocol::common::Ticks::new(ticks)?;
+                let read = pm_export::render::render_frame_reusing(
+                    &mut renderer,
+                    &plan.document,
+                    &job.composition,
+                    time,
+                    &plan.request,
+                    &job.media,
+                    &gate,
+                    pass,
+                    &cancel,
+                )
+                .map_err(missing_frame)?;
+                let working = pm_export::WorkingFrame {
+                    width: read.width,
+                    height: read.height,
+                    rgba: &read.rgba,
+                };
+                pipeline
+                    .push_frame(&working)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let _ = emit(status(
+                    &request.job,
+                    JobState::Running,
+                    (idx + 1) as f64 / total as f64,
+                    None,
+                    None,
+                ));
+            }
+            let delivered = pipeline
+                .finish_with_cancel(&cancel)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let notes = left_out
+                .into_iter()
+                .chain(delivered.report.notes)
+                .collect();
+            return Ok((delivered.path, notes));
         }
         let job = pm_export::render::ExportJob {
             document: Arc::new(doc),
@@ -2786,7 +2959,7 @@ impl pm_export::render::GpuGate for ChildGate {
         true
     }
 }
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

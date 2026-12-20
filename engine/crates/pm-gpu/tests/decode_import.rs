@@ -1,9 +1,10 @@
-//! Zero-copy import and section 13 normalization on the GPU: every backend's
+//! Decode import and section 13 normalization on the GPU: every backend's
 //! frames (VideoToolbox `420v`, `x420`, `x422`, `v216`, `y416`, `v0a8`;
 //! FFmpeg planar LSB formats including 4:1:1 DV and planar RGB; dav1d; the
 //! paired alpha decoders; image readers) reach wgpu as textures over the
-//! decoder's memory, and the GPU normalization equals the f64 CPU reference
-//! rounded to f32 within 1 ULP (Metal division is not correctly rounded; S6).
+//! decoder's memory where the platform can alias it (Direct3D uploads them),
+//! and the GPU normalization equals the f64 CPU reference rounded to f32
+//! within 1 ULP (Metal division is not correctly rounded; S6).
 
 use pm_gpu::decode_in::{DecodeImporter, Normalized, required_features};
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
@@ -11,6 +12,9 @@ use pm_media::decode::{Backend, backends};
 use pm_media::frame::DecodedFrame;
 use pm_media::vt::DecodePurpose;
 use std::path::{Path, PathBuf};
+
+#[path = "../../../tests/media_paths.rs"]
+mod media_paths;
 
 struct Gpu {
     device: wgpu::Device,
@@ -20,20 +24,20 @@ struct Gpu {
 
 fn gpu() -> Gpu {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::METAL;
+    desc.backends = pm_gpu::device::BACKENDS;
     let instance = wgpu::Instance::new(desc);
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()
     }))
-    .expect("a Metal adapter");
+    .expect("a GPU adapter");
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("pm-gpu decode import test"),
         required_features: required_features(),
         ..Default::default()
     }))
     .expect("a device");
-    let importer = DecodeImporter::new(&device).expect("importer");
+    let importer = DecodeImporter::new(&device, &queue).expect("importer");
     Gpu {
         device,
         queue,
@@ -111,9 +115,15 @@ fn check_frame(g: &Gpu, f: &DecodedFrame, what: &str, require_zero_copy: bool) -
         .import(f)
         .unwrap_or_else(|e| panic!("{what}: import: {e}"));
     if require_zero_copy {
+        #[cfg(target_os = "macos")]
         assert!(
             imp.aliased,
             "{what}: textures do not alias the decoder's memory"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            !imp.aliased,
+            "{what}: Direct3D decode import must use its uploaded textures"
         );
     }
     assert_eq!(imp.textures.len(), f.format.planes.len());
@@ -157,12 +167,7 @@ fn fixtures() -> PathBuf {
 }
 
 fn corpus() -> PathBuf {
-    let d = std::env::var_os("PM_MEDIA_CORPUS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/media-corpus")
-        });
+    let d = media_paths::media_corpus();
     assert!(
         d.is_dir(),
         "run engine/crates/pm-media/tests/corpus/gen.sh first"
@@ -205,8 +210,13 @@ fn run(g: &Gpu, path: &Path, purpose: DecodePurpose) -> Vec<String> {
             "{} [{b:?} {label}]: GPU normalization differs from the CPU reference by {worst} ULP",
             path.display()
         );
+        let import_kind = if cfg!(target_os = "macos") {
+            "aliased"
+        } else {
+            "uploaded"
+        };
         lines.push(format!(
-            "{} [{b:?} {label}]: aliased, max {worst} ULP",
+            "{} [{b:?} {label}]: {import_kind}, max {worst} ULP",
             path.file_name().unwrap().to_string_lossy()
         ));
     }
@@ -255,6 +265,20 @@ fn still_images() {
     }
 }
 
+/// Two live wgpu instances import the same frame through their own queues.
+#[cfg(windows)]
+#[test]
+fn imports_on_two_live_devices() {
+    let a = gpu();
+    let b = gpu();
+    let pool = pm_media::pool::FramePool::new(0);
+    let img = pm_media::image::read(&fixtures().join("still-red.png"), &pool).unwrap();
+    for (g, what) in [(&a, "first device"), (&b, "second device")] {
+        let worst = check_frame(g, &img.frame, what, false);
+        assert!(worst <= 1, "{what}: {worst} ULP");
+    }
+}
+
 /// Planar RGB (FFmpeg `gbrp10le` from DPX) normalizes to R, G, B, A.
 #[test]
 fn planar_rgb_dpx() {
@@ -262,13 +286,7 @@ fn planar_rgb_dpx() {
     let dir = std::env::temp_dir().join(format!("pm-gpu-dpx-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let dpx = dir.join("frame.dpx");
-    let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg");
+    let ffmpeg = media_paths::ffmpeg_tool("ffmpeg");
     let ok = std::process::Command::new(ffmpeg)
         .args([
             "-v",

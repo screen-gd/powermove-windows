@@ -65,13 +65,12 @@ const READERS: usize = 3;
 const WARM: i64 = 3;
 /// The most the reader holds: read frames, and for every read asked for or
 /// in flight its decoded frame and its coded bytes (twice the frame at
-/// most). Look-ahead is what fits: six frames ahead at 1080p (as measured
-/// for playback without a dropped frame), three at 4K, one frame at a time
-/// at 8K. Half under memory pressure; at Critical only the frame the
-/// playhead is on.
-pub(crate) const READ_AHEAD_BYTES: u64 = 256 << 20;
+/// most). Look-ahead is what fits: four frames ahead at 1080p, one frame
+/// at a time at 4K and 8K. Half under memory pressure; at Critical only
+/// the frame the playhead is on.
+pub(crate) const READ_AHEAD_BYTES: u64 = 128 << 20;
 /// The most kept read while stopped ([`WARM`] frames of 1080p).
-const WARM_BYTES: u64 = 64 << 20;
+const WARM_BYTES: u64 = 32 << 20;
 /// How long a playing frame waits for its frame on disk to be read. A
 /// frame is on disk because drawing it takes longer than its interval, so
 /// a short wait for the reader always beats drawing it again.
@@ -514,7 +513,7 @@ struct Inner {
     media_ids: Arc<MediaIds>,
     /// Test hook: the next fills name no media file to their child, as a
     /// fill whose frames read a file their keys do not name.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     unnamed_media: std::sync::atomic::AtomicBool,
     /// The background delay in milliseconds, read live by fill children.
     delay_ms: Arc<AtomicU64>,
@@ -566,7 +565,7 @@ impl Default for DiskFrames {
                 reader: Reader::start(),
                 indexer,
                 media_ids: Arc::default(),
-                #[cfg(test)]
+                #[cfg(all(test, target_os = "macos"))]
                 unnamed_media: Default::default(),
                 delay_ms: Arc::new(AtomicU64::new(
                     Background::default().delay.as_millis() as u64
@@ -697,7 +696,7 @@ impl DiskFrames {
     }
 
     /// The reader's budget at no pressure (tests: a small lease).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn set_read_budget(&self, bytes: u64) {
         let mut ready = self.inner.reader.ready.lock().unwrap();
         ready.cap = bytes;
@@ -1149,7 +1148,7 @@ impl DiskFrames {
         }
     }
     /// A frame known to cost `cost_us` (tests).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     fn measured(&self, (n, id): (i64, FrameId), cost_us: f64) {
         let mut state = self.inner.state.lock().unwrap();
         let state = &mut *state;
@@ -1321,7 +1320,7 @@ impl DiskFrames {
             media,
             content_named,
         };
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         let fill = CacheFill {
             media: if self.inner.unnamed_media.load(Ordering::Acquire) {
                 Vec::new()
@@ -1407,7 +1406,12 @@ impl DiskFrames {
         if idle {
             watch.active_since = None;
         }
-        let allowed = config.enabled && host.as_ref().is_some_and(|h| !(h.busy)());
+        // Avoid spinning up fans or burning battery on background full-GPU
+        // pre-renders when macOS reports Serious/Critical thermal pressure or
+        // Low Power Mode.
+        let thermal_ok = !is_thermally_constrained();
+        let allowed =
+            config.enabled && thermal_ok && host.as_ref().is_some_and(|h| !(h.busy)());
         let running = self
             .inner
             .running
@@ -1612,7 +1616,7 @@ impl DiskFrames {
 
     /// A frame on disk for `scene` at `time` that the reader has loaded, and
     /// the next frames asked of it. Never waits on disk.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn read(&self, scene: &Scene, time: Ticks) -> Option<(Size, Arc<Vec<u8>>)> {
         match self.read_within(scene, time, Duration::ZERO) {
             Read::Frame(size, bytes, _) => Some((size, bytes)),
@@ -1797,7 +1801,7 @@ impl DiskFrames {
 }
 
 /// What tests elsewhere in the crate need of the cache's state.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 impl DiskFrames {
     /// Waits until the observed state's fingerprint is taken.
     pub(crate) fn test_ready(&self) {
@@ -1969,7 +1973,35 @@ struct Watch {
     identity: Option<([u8; 32], Instant)>,
 }
 
-/// The background scheduler: looks ten times a second while the cache lives.
+/// Whether macOS reports `NSProcessInfoThermalStateSerious` (>= 2) or Low Power
+/// Mode. Cached for 2 s so the background scheduler adds zero overhead.
+fn is_thermally_constrained() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::Mutex;
+        static CACHED: OnceLock<Mutex<(Instant, bool)>> = OnceLock::new();
+        let cell = CACHED.get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(10), false)));
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0.elapsed() < Duration::from_secs(2) {
+            return guard.1;
+        }
+        let constrained = unsafe {
+            let info = objc2_foundation::NSProcessInfo::processInfo();
+            let state: isize = objc2::msg_send![&info, thermalState];
+            let lpm: bool = objc2::msg_send![&info, isLowPowerModeEnabled];
+            state >= 2 || lpm
+        };
+        *guard = (Instant::now(), constrained);
+        constrained
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// The background scheduler: wakes at 10 Hz only while actively tracking a
+/// running fill or settling activity, and drops to 1 Hz while idle.
 fn schedule(inner: Weak<Inner>) {
     let mut watch = Watch {
         seen: 0,
@@ -1979,7 +2011,24 @@ fn schedule(inner: Weak<Inner>) {
         identity: None,
     };
     loop {
-        std::thread::sleep(Duration::from_millis(100));
+        let fast = inner.upgrade().is_some_and(|inner| {
+            let running = inner
+                .running
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|r| !r.thread.is_finished());
+            if running {
+                return true;
+            }
+            let delay = inner.state.lock().unwrap().background.delay;
+            watch.active_at.elapsed() < delay.saturating_mul(SETTLED_DELAYS + 1)
+        });
+        std::thread::sleep(if fast {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(1000)
+        });
         let Some(inner) = inner.upgrade() else { return };
         DiskFrames { inner }.tick(&mut watch);
     }
@@ -2068,7 +2117,8 @@ fn fill_request(
         preview: false,
         cache: Some(fill),
         studio_quality: None,
-        studio_render_scale:None,
+        studio_render_scale: None,
+        still_times: None,
         fonts: source.fonts.as_deref().cloned(),
     })
 }
@@ -2646,7 +2696,7 @@ struct IndexerShared {
     /// Jobs begun (tests).
     begun: AtomicU64,
     /// Held by a test to keep the worker at the start of a job.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     gate: Mutex<()>,
 }
 impl Indexer {
@@ -2694,7 +2744,7 @@ impl Drop for Indexer {
 impl IndexerShared {
     fn run(&self, job: Indexing) {
         self.begun.fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         drop(self.gate.lock().unwrap());
         let Indexing {
             inner,
@@ -3159,7 +3209,7 @@ impl MediaIds {
     }
 
     /// Whether the bytes of the file `stamp` names are known (tests).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     fn knows(&self, stamp: &Stamp) -> bool {
         self.known.lock().unwrap().by_stamp.contains_key(stamp)
     }
@@ -3412,7 +3462,7 @@ fn fingerprint_parts(
     ]
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
@@ -3687,7 +3737,6 @@ mod tests {
     /// read at a version is not read again, in this launch or the next.
     #[test]
     fn rendered_frames_follow_a_media_files_bytes_not_its_file() {
-        use std::os::unix::fs::PermissionsExt;
         let media = tempfile::tempdir().unwrap();
         let still = media.path().join("still.bmp");
         grey_still(&still, 40);
@@ -3707,8 +3756,20 @@ mod tests {
         // Its permissions change and change back.
         let was = version();
         tick();
-        std::fs::set_permissions(&still, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::set_permissions(&still, std::fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&still, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&still, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let mut permissions = std::fs::metadata(&still).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&still, permissions.clone()).unwrap();
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&still, permissions).unwrap();
+        }
         assert_ne!(version(), was, "another version of the file");
         assert_eq!(fingerprint_of(&disk, &scene), first, "permissions");
         // Its modification time moves.
@@ -3778,10 +3839,18 @@ mod tests {
         file.set_len(LEN).unwrap();
         drop(file);
         let poke = |path: &Path, at: u64, byte: u8| {
-            use std::os::unix::fs::FileExt;
             let modified = std::fs::metadata(path).unwrap().modified().unwrap();
             let file = std::fs::File::options().write(true).open(path).unwrap();
-            file.write_all_at(&[byte; 16], at).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileExt;
+                file.write_all_at(&[byte; 16], at).unwrap();
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::FileExt;
+                file.seek_write(&[byte; 16], at).unwrap();
+            }
             file.set_modified(modified).unwrap();
         };
         poke(&clip, 0, 1);
@@ -5588,7 +5657,7 @@ void main() {
         let size = |w, h| Size::new(w, h);
         let reader = Reader::start();
         assert_eq!(reader.fit(size(1920, 1080)).min(AHEAD), AHEAD);
-        assert_eq!(reader.fit(size(3840, 2160)), 4);
+        assert_eq!(reader.fit(size(3840, 2160)), 2);
         assert_eq!(reader.fit(size(7680, 4320)), 1);
 
         let dir = tempfile::tempdir().unwrap();

@@ -243,10 +243,14 @@ impl pm_mcp::SurfaceHook for Health {
         &self,
         tool: &str,
         _: Option<&str>,
-        _: &serde_json::Value,
+        args: &serde_json::Value,
     ) -> pm_mcp::Result<serde_json::Value> {
         if tool == "open_panel" {
             return Ok(json!({"opened":"contributed-panel"}));
+        }
+        if tool == "capture_panel" {
+            assert_eq!(args["panelId"], "window");
+            return Ok(json!([{"type":"image","mimeType":"image/png","data":"AA=="}]));
         }
         assert_eq!(tool, "get_workspace_state");
         Ok(
@@ -262,6 +266,13 @@ fn publish_fixture(
     host.lock().unwrap().extensions = Some(Arc::new(Extensions(root.into())));
     host.lock().unwrap().engine = Some(Arc::new(Frames(Default::default())));
     let mut session = owned_session(host, id);
+    if id == "builtin-application" {
+        assert!(session
+            .dispatch("capture_panel", &json!({"panelId":"window"}))
+            .unwrap_err()
+            .message
+            .contains("no project attached"));
+    }
     let stages = std::fs::read_dir(root.join("mcp-runs"))
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -271,6 +282,19 @@ fn publish_fixture(
     std::fs::write(stage.join("manifest.json"),json!({"id":"fixture-panel","name":"Fixture panel","version":"1.0.0","apiVersion":4,"entry":"index.tsx"}).to_string()).unwrap();
     std::fs::write(stage.join("index.tsx"), "export const fixture = true;").unwrap();
     let receipt=session.dispatch("publish_extensions",&json!({"extensions":[{"id":"fixture-panel","action":"created","summary":"Synthetic panel"}]})).unwrap();
+    if id == "builtin-application" {
+        host.lock().unwrap().surfaces = Some(Arc::new(AppHealth));
+        assert!(session
+            .dispatch("capture_panel", &json!({"panelId":"toolbar"}))
+            .unwrap_err()
+            .message
+            .contains("no project attached"));
+    } else {
+        host.lock().unwrap().surfaces = Some(Arc::new(Health(true)));
+    }
+    session
+        .dispatch("capture_panel", &json!({"panelId":"window"}))
+        .unwrap();
     session.finish(true).unwrap();
     receipt
 }
@@ -440,7 +464,9 @@ fn app_level_extensions_verify_and_undo_without_a_composition() {
         .completion_action("verify", "builtin-application", "run", &json!({}))
         .unwrap();
     assert_eq!(result["changed"], true);
-    assert!(result["images"].as_array().unwrap().is_empty());
+    assert_eq!(result["images"].as_array().unwrap().len(), 1);
+    assert_eq!(result["images"][0]["surface"], "window");
+    assert_eq!(result["interface"]["verifiedByRun"], true);
     assert!(result["errors"].as_array().unwrap().is_empty(), "{result}");
     assert_eq!(result["extensions"][0]["extensionId"], "fixture-panel");
     assert_eq!(result["extensions"][0]["panelId"], "contributed-panel");

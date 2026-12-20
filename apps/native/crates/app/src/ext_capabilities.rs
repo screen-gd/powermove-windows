@@ -34,10 +34,16 @@ pub fn expand_path(raw: &str) -> Result<PathBuf, String> {
 }
 
 pub fn home_dir() -> Result<PathBuf, String> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
+    pm_first_launch::user_home()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| "HOME directory is not set".into())
+        .ok_or_else(|| {
+            let message = if cfg!(windows) {
+                "Home directory is not set"
+            } else {
+                "HOME directory is not set"
+            };
+            message.into()
+        })
 }
 
 fn modified_ms(meta: &fs::Metadata) -> Option<u64> {
@@ -303,7 +309,16 @@ fn trash_item(path: &Path) -> Result<(), String> {
             .map_err(|e| format!("Could not move to Trash: {e}"))?;
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        // The same Recycle Bin path the write coordinator's trash hook uses
+        // (`SHFileOperationW` + `FOF_ALLOWUNDO`), not a permanent delete.
+        crate::file_coordination::trash()
+            .0(path)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         if path.is_dir() {
             fs::remove_dir_all(path).map_err(|e| e.to_string())
@@ -606,15 +621,19 @@ mod tests {
     #[test]
     fn shell_exec_runs_commands_with_stdout() {
         let tmp = tempfile::tempdir().unwrap();
+        #[cfg(not(windows))]
+        let (program, args, newline) = ("/bin/echo", vec!["hello"], "\n");
+        #[cfg(windows)]
+        let (program, args, newline) = ("cmd", vec!["/c", "echo", "hello"], "\r\n");
         let out = run_worker_op(
             tmp.path(),
             "my-ext",
             "ext.shell.exec",
-            &json!({"program": "/bin/echo", "args": ["hello"]}),
+            &json!({"program": program, "args": args}),
         )
         .unwrap();
         assert_eq!(out["code"], 0);
-        assert_eq!(out["stdout"], "hello\n");
+        assert_eq!(out["stdout"], format!("hello{newline}"));
         assert_eq!(out["timedOut"], false);
     }
 }

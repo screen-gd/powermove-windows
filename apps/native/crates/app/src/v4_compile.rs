@@ -10,7 +10,10 @@ use pm_surface::{
     kit::{Component, Decoration, Panel},
 };
 use serde_json::Value;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// One flattened lookup per token set. Rebuilt only when the theme changes.
 pub struct TokenTable {
@@ -73,6 +76,10 @@ impl TokenTable {
 pub fn well(t: &pm_design::Tokens) -> gpui::Rgba {
     pm_shell::kit::ink(t.colors.text, t.translucency.hover)
 }
+thread_local! {
+    /// The panel being compiled shows its words as written (the Agent's).
+    static KEEP_WORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 pub fn parse_hex(text: &str) -> Option<u32> {
     let hex = text.strip_prefix('#')?;
     let value = u32::from_str_radix(hex.get(..6)?, 16).ok()?;
@@ -91,6 +98,11 @@ pub struct Events {
     /// Takes files dropped from Finder (`data-pm-drop="files"`), and the
     /// panel's own items dragged onto it.
     pub file_drop: bool,
+    /// Takes items dragged from any panel (`data-pm-drop="items"`): an
+    /// extension's timeline taking its browser's clips.
+    pub item_drop: bool,
+    /// `onResize`: told its size when it is laid out at a new one.
+    pub resize: bool,
     /// Starts a drag of a panel item (`onDragStart`): onto the panel's own
     /// targets, the timeline or the viewer.
     pub drag_start: bool,
@@ -110,6 +122,9 @@ impl Events {
             wheel: has("wheel"),
             file_drop: (has("drop") || has("dragover"))
                 && node.props.get("data-pm-drop").and_then(Value::as_str) == Some("files"),
+            resize: has("resize"),
+            item_drop: (has("drop") || has("dragover"))
+                && node.props.get("data-pm-drop").and_then(Value::as_str) == Some("items"),
             key_down: has("keydown"),
             drag_start: has("dragstart"),
         }
@@ -201,6 +216,15 @@ pub enum Kit {
         range: [f64; 2],
     },
 }
+/// Settings › Account's usage drawings, compiled from the row's metadata so
+/// the renderer never reads JSON.
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingsVisual {
+    Meter { used: u64, included: u64 },
+    Chart { days: Arc<Vec<(SharedString, u64)>>, slots: usize },
+}
+
 #[derive(Clone, Debug)]
 pub struct NodeView {
     /// A hosted control in a row's value column: field high, on the row's
@@ -217,6 +241,12 @@ pub struct NodeView {
     pub component: Option<Component>,
     pub style: StyleRefinement,
     pub hidden: bool,
+    pub word_ellipsis: bool,
+    pub selection_ring_only: bool,
+    pub control_role: bool,
+    pub slot_root: bool,
+    pub tooltip_when_truncated: bool,
+    pub agent_folder: Option<(bool, u8)>,
     pub scroll_y: bool,
     /// `metadata.scrollEdge` (a colour token, the ground under the
     /// scroller): content past an edge fades into that ground there, so a
@@ -230,6 +260,7 @@ pub struct NodeView {
     pub vector_thumbnail: Option<std::sync::Arc<crate::vector_panels::Thumbnail>>,
     /// An audio effect's response or gain-reduction meter (`audioGraph`).
     pub audio_graph: Option<std::sync::Arc<crate::audio_graph::AudioGraph>>,
+    pub spring_graph: Option<Arc<crate::spring_graph::SpringGraph>>,
     /// An `img`'s resource: an opaque key the host resolves (a Project
     /// panel thumbnail, `media_thumbs`), never a path.
     pub resource: Option<SharedString>,
@@ -243,7 +274,12 @@ pub struct NodeView {
     pub title: Option<SharedString>,
     pub row_count: Option<usize>,
     pub native: Option<SharedString>,
+    /// `<canvas ops>`: what an extension draws in it (`v4_draw`).
+    pub draw: Option<std::sync::Arc<[crate::v4_draw::Op]>>,
     pub kit: Kit,
+    /// Settings › Account's credit meter or daily-use chart.
+    #[cfg(windows)]
+    pub settings_visual: Option<SettingsVisual>,
     pub virtual_window: Option<pm_builtins::virtualization::Window>,
     /// What a dragged item is, for its drop targets (`metadata.item` as
     /// text: an Effects row's effect id).
@@ -338,10 +374,17 @@ pub fn classify_prose_link(href: &str) -> Option<ProseLink> {
     if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains(['\r', '\n']) {
         return None;
     }
+    #[cfg(windows)]
+    if crate::platform::resolve_local_link_path(trimmed, Some(std::path::Path::new(r"C:\")))
+        .is_some()
+    {
+        return Some(ProseLink::LocalFile(trimmed.to_owned()));
+    }
     if let Ok(parsed) = url::Url::parse(trimmed) {
         return match parsed.scheme() {
             "https" | "http" => parsed.host_str().map(|_| ProseLink::Web(parsed.to_string())),
             "mailto" => (!parsed.path().is_empty()).then(|| ProseLink::Web(parsed.to_string())),
+            #[cfg(not(windows))]
             "file" => parsed
                 .to_file_path()
                 .ok()
@@ -349,6 +392,7 @@ pub fn classify_prose_link(href: &str) -> Option<ProseLink> {
             _ => None,
         };
     }
+    #[cfg(not(windows))]
     if (trimmed.starts_with('/') && !trimmed.starts_with("//")) || trimmed.starts_with("~/") {
         return Some(ProseLink::LocalFile(trimmed.to_owned()));
     }
@@ -373,16 +417,47 @@ fn prose_links_classify_web_mail_and_local_paths_safely() {
         classify_prose_link("mailto:help@example.com"),
         Some(ProseLink::Web("mailto:help@example.com".into()))
     );
-    assert_eq!(
-        classify_prose_link("file:///Users/test/export.mp4"),
-        Some(ProseLink::LocalFile("file:///Users/test/export.mp4".into()))
-    );
-    assert_eq!(
-        classify_prose_link("/Users/test/Application Support/clip.mp4"),
-        Some(ProseLink::LocalFile(
-            "/Users/test/Application Support/clip.mp4".into()
-        ))
-    );
+    #[cfg(not(windows))]
+    {
+        assert_eq!(
+            classify_prose_link("file:///Users/test/export.mp4"),
+            Some(ProseLink::LocalFile("file:///Users/test/export.mp4".into()))
+        );
+        assert_eq!(
+            classify_prose_link("/Users/test/Application Support/clip.mp4"),
+            Some(ProseLink::LocalFile(
+                "/Users/test/Application Support/clip.mp4".into()
+            ))
+        );
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            classify_prose_link("file:///C:/Users/test/export.mp4"),
+            Some(ProseLink::LocalFile(
+                "file:///C:/Users/test/export.mp4".into()
+            ))
+        );
+        assert_eq!(
+            classify_prose_link(r"C:\Users\test\Application Support\clip.mp4"),
+            Some(ProseLink::LocalFile(
+                r"C:\Users\test\Application Support\clip.mp4".into()
+            ))
+        );
+        assert_eq!(
+            classify_prose_link(r"C:\Users\test\notes.md:42"),
+            Some(ProseLink::LocalFile(r"C:\Users\test\notes.md:42".into()))
+        );
+        for bad in [
+            r"C:relative.txt",
+            r"\\server\share\file.txt",
+            r"\\?\C:\file.txt",
+            r"C:\file.txt:stream",
+            r"C:\CON.txt",
+        ] {
+            assert!(!safe_prose_link(bad), "expected {bad} to be rejected");
+        }
+    }
     assert_eq!(
         classify_prose_link("~/Powermove/notes.md:42"),
         Some(ProseLink::LocalFile("~/Powermove/notes.md:42".into()))
@@ -454,9 +529,15 @@ pub struct Prepared {
     pub semantics: HashMap<String, Id>,
     pub header: Option<Id>,
     pub has_keydown: bool,
-    pub anchors: Vec<Id>,
+    pub anchors: HashSet<Id>,
+    /// Nodes containing a native view can't replay their own scroll layer.
+    pub native_subtrees: HashSet<Id>,
+    /// Only these nodes need an animation target on each frame.
+    pub presences: Vec<(Id, bool)>,
     /// The clock button and its containing transport group.
     pub timeline_time: Option<(Id, Id)>,
+    /// The Agent transcript's quotable text (no other panel has any).
+    pub quotes: crate::v4_quote::Sources,
 }
 impl NumberFacts {
     /// The shipped field's reading: the declared precision, else two places
@@ -498,6 +579,8 @@ impl Prepared {
         Self::new_for_panel(surface, "", table)
     }
     pub fn new_for_panel(surface: Arc<Surface>, panel_name: &str, table: &TokenTable) -> Self {
+        // A conversation keeps its own words; every other panel shows the mod's.
+        KEEP_WORDS.set(panel_name == "agent");
         let panel = Panel::prepare(
             surface.clone(),
             &table.tokens,
@@ -526,10 +609,37 @@ impl Prepared {
             .collect();
         let mut nodes = HashMap::with_capacity(surface.nodes().len());
         let mut semantics = HashMap::new();
-        let mut anchors = vec![];
+        let mut anchors = HashSet::new();
+        let mut native_subtrees = HashSet::new();
+        let mut presences = Vec::new();
         let mut has_keydown = false;
+        let meta = if panel_name == "timeline" { crate::builtins::timeline_style_metadata(&surface) } else { &Value::Null };
+        let clip_styles = pm_panel_timeline::render::read_clip_styles(&meta["clipStyles"]);
+        let timecode_style = pm_panel_timeline::render::TimecodeStyle::read(&meta["timecodeStyle"]);
         for node in surface.nodes().values() {
-            let view = compile(&surface, panel_name, node, &panel, table, axes.remove(&node.id));
+            let mut view = compile(&surface, panel_name, node, &panel, table, axes.remove(&node.id));
+            if panel_name == "timeline" {
+                if let Some(meta) = node.props.get("metadata") {
+                    if let Some(id) = meta["timelineLayer"].as_str() {
+                        let style = clip_styles.get(id);
+                        let fill = style.and_then(|s| s.fill).or_else(||
+                            meta["storedLabelColor"].as_str().and_then(|color| pm_panel_timeline::render::label_color(color, &table.tokens)));
+                        if let Some(fill) = fill { view.style = view.style.bg(rgb(fill)); }
+                        if meta["recipe"] == "kind-badge" {
+                            if let Some(ink) = style.and_then(|s| s.text_color) { view.style = view.style.text_color(rgb(ink)); }
+                            if let Some(badge) = style.and_then(|s| s.badge.as_ref()) {
+                                view.symbol = Some(badge.clone().into());
+                            }
+                        }
+                    }
+                }
+                if view.semantic.as_deref() == Some("timeline:time") {
+                    if let Some(size) = timecode_style.size { view.style = view.style.text_size(px(size)); }
+                    if let Some(weight) = timecode_style.weight { view.style = view.style.font_weight(FontWeight(weight)); }
+                    if let Some(color) = timecode_style.color { view.style = view.style.text_color(rgb(color)); }
+                    if let Some(background) = timecode_style.background { view.style = view.style.bg(rgb(background)); }
+                }
+            }
             if let Some(semantic) = &view.semantic {
                 semantics.entry(semantic.to_string()).or_insert(node.id);
             }
@@ -537,11 +647,28 @@ impl Prepared {
                 anchor: Some(id), ..
             } = view.kit
             {
-                anchors.push(id);
+                anchors.insert(id);
             }
             // A control that opens a menu: the menu hangs from where it is.
-            if node.props.contains_key("aria-haspopup") {
-                anchors.push(node.id);
+            let metadata = node.props.get("metadata");
+            if node.props.contains_key("aria-haspopup")
+                || metadata.is_some_and(|m| m["menuAnchor"] == true)
+            {
+                anchors.insert(node.id);
+            }
+            if let Some(kit) = metadata.and_then(|m| m.get("pmKit"))
+                && kit["presence"] == true
+            {
+                presences.push((node.id, kit["closing"] != true));
+            }
+            if view.native.is_some() {
+                let mut at = Some(node.id);
+                while let Some(id) = at {
+                    if !native_subtrees.insert(id) {
+                        break;
+                    }
+                    at = surface.node(id).and_then(|n| n.parent);
+                }
             }
             has_keydown |= view.events.key_down;
             nodes.insert(node.id, view);
@@ -555,7 +682,15 @@ impl Prepared {
             anchors.extend([time, transport]);
         }
         let header = header(&surface);
+        let quotes = if panel_name == "agent" {
+            crate::v4_quote::Sources::of(&surface, &nodes)
+        } else {
+            Default::default()
+        };
         Self {
+            quotes,
+            presences,
+            native_subtrees,
             nodes,
             semantics,
             header,
@@ -745,6 +880,49 @@ fn resolve_v4_control_style(
     }
 }
 
+/// Settings › Account's metadata-only usage nodes as typed drawing facts.
+#[cfg(windows)]
+fn settings_visual(meta: Option<&Value>, panel_name: &str) -> Option<SettingsVisual> {
+    if panel_name != "settings" {
+        return None;
+    }
+    let meta = meta?;
+    let number = |key: &str| meta.get(key).and_then(Value::as_u64).unwrap_or(0);
+    match meta.get("settingsLayout").and_then(Value::as_str)? {
+        "meter" => Some(SettingsVisual::Meter {
+            used: number("used"),
+            included: number("included"),
+        }),
+        "chart" => {
+            let days: Vec<(SharedString, u64)> = meta
+                .get("days")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|day| {
+                    let pair = day.as_array()?;
+                    Some((
+                        SharedString::from(pair.first()?.as_str()?.to_owned()),
+                        pair.get(1)?.as_u64()?,
+                    ))
+                })
+                .collect();
+            if days.is_empty() {
+                return None;
+            }
+            let slots = usize::try_from(number("slots")).ok()?.max(days.len());
+            if slots > 366 {
+                return None;
+            }
+            Some(SettingsVisual::Chart {
+                slots,
+                days: Arc::new(days),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn compile(
     surface: &Surface,
     panel_name: &str,
@@ -840,10 +1018,30 @@ fn compile(
                 .items_center()
                 .justify_center()
                 .px(px(t.metrics.gap)),
-            Some(Component::FormGroup) => sheet
-                .bg(rgb(recipe.background))
-                .rounded(px(t.metrics.group_radius))
-                .overflow_hidden(),
+            Some(Component::FormGroup) => {
+                // In the Settings form the card is one step over the page
+                // ground with a hairline edge (the AppKit NSBox).
+                let settings_card = node
+                    .parent
+                    .and_then(|p| surface.node(p))
+                    .and_then(|p| p.props.get("metadata"))
+                    .and_then(|m| m.get("settingsLayout"))
+                    .and_then(Value::as_str)
+                    == Some("group");
+                if settings_card {
+                    sheet
+                        .bg(rgb(t.colors.panel))
+                        .border(px(t.metrics.border))
+                        .border_color(rgb(t.colors.separator))
+                        .rounded(px(t.metrics.group_radius))
+                        .overflow_hidden()
+                } else {
+                    sheet
+                        .bg(rgb(recipe.background))
+                        .rounded(px(t.metrics.group_radius))
+                        .overflow_hidden()
+                }
+            }
             Some(Component::FormRow) => sheet
                 .flex_row()
                 .items_center()
@@ -894,6 +1092,178 @@ fn compile(
             }
             _ => sheet,
         };
+    }
+    // The settings form's layout markers (`metadata.settingsLayout`): the
+    // anatomy the AppKit form lays out (settings_window/form.rs), measured
+    // in `t.settings` — group stacks, card rows and their copy line.
+    let settings_layout = node
+        .props
+        .get("metadata")
+        .and_then(|m| m.get("settingsLayout"))
+        .and_then(Value::as_str);
+    if settings_layout.is_some() {
+        match settings_layout {
+            // Groups stand `section_gap` apart in the section's column.
+            Some("section") => sheet = sheet.gap(px(t.settings.section_gap)),
+            // A heading line over its group card.
+            Some("group") => sheet = sheet.gap(px(t.space.md)),
+            Some("header") => {
+                sheet = sheet
+                    .flex_row()
+                    .items_center()
+                    .p(px(t.settings.row_inset))
+                    .gap(px(t.settings.row_inset))
+            }
+            Some("headingLine") => {
+                sheet = sheet
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(t.settings.row_inset))
+                    .gap(px(t.settings.row_inset))
+            }
+            Some("line") => sheet = sheet.flex_row().items_center().gap(px(t.space.sm)),
+            // A card row: the copy leads, controls trail on the same line;
+            // extras (meter, chart, plans, errors) wrap to a full line.
+            Some("row") | Some("disclosureRow") => {
+                sheet = sheet
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(t.space.md))
+                    .px(px(t.settings.row_inset))
+                    .py(px(t.settings.row_padding))
+                    .min_h(px(t.settings.row))
+            }
+            Some("copy") => {
+                sheet = sheet
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex_col()
+                    .gap(px(t.space.hair))
+            }
+            Some("column") => sheet = sheet.flex_col().gap(px(t.space.md)),
+            Some("meter") | Some("chart") | Some("error") => sheet = sheet.w_full(),
+            Some("cell") => sheet = sheet.flex_none(),
+            Some("glyph") => {
+                sheet = sheet
+                    .w(px(t.settings.sidebar_tile))
+                    .h(px(t.settings.sidebar_tile))
+                    .flex_none()
+            }
+            _ => {}
+        }
+        // The markers also name the ink of the text they mark.
+        match settings_layout {
+            Some("heading") => {
+                sheet = sheet
+                    .text_size(px(t.typography.body))
+                    .font_weight(FontWeight(t.settings.heading_weight))
+                    .text_color(rgb(t.colors.secondary))
+            }
+            Some("mutedHeading") => {
+                sheet = sheet
+                    .text_size(px(t.typography.body))
+                    .font_weight(FontWeight(t.settings.heading_weight))
+                    .text_color(rgb(t.colors.muted))
+            }
+            Some("secondary") | Some("footer") | Some("path") | Some("help") => {
+                sheet = sheet
+                    .text_size(px(t.typography.label))
+                    .text_color(rgb(t.colors.muted))
+            }
+            Some("label") => sheet = sheet.text_color(rgb(t.colors.secondary)),
+            Some("error") => {
+                sheet = sheet
+                    .text_size(px(t.typography.label))
+                    .text_color(rgb(t.colors.danger))
+            }
+            _ => {}
+        }
+        // Card rows inside a Settings group share the card's hairline
+        // separators (AppKit's row separator, inset the row's margin).
+        let parent = node.parent.and_then(|p| surface.node(p));
+        let in_group_card = parent.is_some_and(|p| {
+            Component::of(p) == Some(Component::FormGroup)
+        });
+        let is_first = parent.is_some_and(|p| p.children.first() == Some(&node.id));
+        if in_group_card
+            && !is_first
+            && matches!(settings_layout, Some("row") | Some("disclosureRow"))
+        {
+            sheet = sheet
+                .border_t(px(1.))
+                .border_color(rgb(t.colors.separator));
+        }
+    }
+    // Windows Settings lays its native controls into these compiled slots.
+    // Rows and groups keep their measured height, text-like buttons and
+    // filter fields take the row's spare width, and compact value controls
+    // keep the AppKit form's minimums instead of being squeezed away.
+    #[cfg(windows)]
+    if panel_name.eq_ignore_ascii_case("settings") {
+        match settings_layout {
+            Some("group") => sheet = sheet.flex_none(),
+            Some("row") | Some("disclosureRow") => sheet = sheet.flex_none(),
+            Some("nameButton") => sheet = sheet.flex_1().min_w(px(0.)).overflow_hidden(),
+            Some("filterField") => {
+                sheet = sheet
+                    .flex_1()
+                    .min_w(px(t.settings.filter_width))
+                    .overflow_hidden()
+            }
+            Some("shortcutButton") | Some("shortcutRecorder") => {
+                sheet = sheet.flex_none().min_w(px(t.settings.value_least))
+            }
+            Some("detailChevron") => {
+                sheet = sheet
+                    .flex_none()
+                    .w(px(t.metrics.control))
+                    .h(px(t.metrics.control))
+            }
+            Some("mutedHeading")
+                if node.props.get("role").and_then(Value::as_str) != Some("heading") =>
+            {
+                sheet = sheet.font_weight(FontWeight(400.))
+            }
+            _ => {}
+        }
+        // Settings' ordinary controls keep the width their content asks for:
+        // a narrow row must wrap or truncate its copy, never clip the control.
+        if settings_layout != Some("nameButton")
+            && settings_layout != Some("filterField")
+            && matches!(
+                component,
+                Some(
+                    Component::PushButton
+                        | Component::PopUpButton
+                        | Component::Switch
+                        | Component::SegmentedControl
+                        | Component::Slider
+                )
+            )
+        {
+            sheet = sheet.flex_none();
+        }
+        // AppKit's Settings form gives its plain text and number fields fixed
+        // widths (`settings_window/form.rs`); the GPUI control has no intrinsic
+        // width of its own, so name them here.
+        if node
+            .props
+            .get("metadata")
+            .and_then(|m| m.get("form"))
+            == Some(&Value::Bool(true))
+        {
+            sheet = match component {
+                Some(Component::NumberField) => sheet.flex_none().w(px(98.)),
+                Some(Component::TextField) => sheet.flex_none().w(px(190.)),
+                Some(Component::SecureField) => sheet.flex_none().w(px(t.settings.secure_width)),
+                _ => sheet,
+            };
+        }
+        if component == Some(Component::ProgressRow) {
+            sheet = sheet.flex_none().w(px(t.settings.progress_width));
+        }
     }
     let mut compiled = apply(sheet, &style, table);
     // Wells in an inspector value column share it equally (Position X | Y)
@@ -1246,6 +1616,21 @@ fn compile(
     let fixed_items = virtual_window.is_some()
         && meta.and_then(|m| m.get("fixedItems")) == Some(&Value::Bool(true));
     NodeView {
+        slot_root: node.props.contains_key("data-pm-slot"),
+        control_role: node.props.contains_key("aria-selected")
+            || matches!(
+                node.props.get("role").and_then(Value::as_str),
+                Some("button" | "link" | "tab" | "option" | "menuitem" | "cell"
+                    | "gridcell" | "row" | "listitem" | "treeitem")
+            ),
+        word_ellipsis: meta.is_some_and(|m| m["wordEllipsis"] == true),
+        selection_ring_only: meta.is_some_and(|m| m["selectionRingOnly"] == true),
+        tooltip_when_truncated: meta.is_some_and(|m| m["tooltipWhenTruncated"] == true),
+        agent_folder: meta.and_then(|m| {
+            let kit = m.get("pmKit")?;
+            let open = kit["agentFolder"].as_bool()?;
+            Some((open, kit["rows"].as_u64().unwrap_or_default().min(4) as u8))
+        }),
         vector_thumbnail: meta.and_then(|m| m.get("vectorThumbnail"))
             .and_then(crate::vector_panels::Thumbnail::read)
             .map(std::sync::Arc::new),
@@ -1253,6 +1638,10 @@ fn compile(
             .and_then(|m| m.get("audioGraph"))
             .and_then(crate::audio_graph::AudioGraph::read)
             .map(std::sync::Arc::new),
+        spring_graph: meta
+            .and_then(|m| m.get("springGraph"))
+            .and_then(crate::spring_graph::SpringGraph::read)
+            .map(Arc::new),
         drag_item,
         fixed_items,
         well: slot_control
@@ -1409,7 +1798,12 @@ fn compile(
         scroll_x: compiled.scroll_x,
         semantic: header_id.map(|s| SharedString::from(s.to_owned())),
         text: if !node.text.is_empty() {
-            Some(node.text.clone().into())
+            // The mod's words (`pm.chrome.strings`); a conversation keeps its own.
+            Some(if KEEP_WORDS.get() {
+                node.text.clone().into()
+            } else {
+                pm_shell::strings::apply(&node.text).into_owned().into()
+            })
         } else if component == Some(Component::PopUpButton) {
             popup_title(node)
         } else {
@@ -1452,7 +1846,12 @@ fn compile(
             .then(|| node.props.get("surface").and_then(Value::as_str))
             .flatten()
             .map(|s| s.to_owned().into()),
+        draw: (node.r#type == "canvas")
+            .then(|| crate::v4_draw::parse(node.props.get("ops"), &|v| table.color(v)))
+            .flatten(),
         kit: kit(node, component, panel, table),
+        #[cfg(windows)]
+        settings_visual: settings_visual(meta, panel_name),
         virtual_window,
         is_plain_text: node.r#type == "text" && node.props.is_empty() && node.children.is_empty(),
         symbol_leads,
@@ -2141,5 +2540,156 @@ mod tests {
         assert_eq!(compiled.sheet.opacity, Some(0.5));
         assert!(compiled.sheet.text.font_features.is_some());
         assert!(compiled.scroll_y);
+    }
+
+    /// The Windows Settings compiler reads the panel's real metadata into
+    /// widths, flexing and Account drawing facts before render.
+    #[cfg(windows)]
+    mod windows_settings {
+        use super::*;
+        use pm_surface::{Commit, Op, Surface};
+        use serde_json::json;
+
+        fn compile_settings(props: Value) -> NodeView {
+            let mut surface = Surface::default();
+            surface
+                .apply(Commit {
+                    base_revision: 0,
+                    ops: vec![
+                        Op::Create { id: 1, r#type: "div".into() },
+                        Op::InsertBefore { parent: 0, id: 1, before: None },
+                        Op::SetProps {
+                            id: 1,
+                            patch: props.as_object().unwrap().clone(),
+                        },
+                    ],
+                })
+                .unwrap();
+            let surface = Arc::new(surface);
+            let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
+            let layout = pm_surface::kit::Layout::default();
+            let panel = Panel::prepare(surface.clone(), &tokens, &layout, None, false);
+            compile(
+                surface.as_ref(),
+                "settings",
+                surface.node(1).unwrap(),
+                &panel,
+                &TokenTable::new(tokens),
+                None,
+            )
+        }
+
+        fn pixels(length: Option<Length>) -> Option<f32> {
+            match length? {
+                Length::Definite(DefiniteLength::Absolute(AbsoluteLength::Pixels(p))) => {
+                    Some(p.into())
+                }
+                _ => None,
+            }
+        }
+
+        #[::core::prelude::v1::test]
+        fn form_controls_keep_their_appkit_widths_and_do_not_clip() {
+            let text = compile_settings(json!({
+                "data-pm-component": "text-field",
+                "metadata": {"form": true}
+            }));
+            assert_eq!(pixels(text.style.size.width), Some(190.));
+            assert_eq!(text.style.flex_grow, Some(0.));
+            assert_eq!(text.style.flex_shrink, Some(0.));
+
+            let number = compile_settings(json!({
+                "data-pm-component": "number-field",
+                "metadata": {"form": true}
+            }));
+            assert_eq!(pixels(number.style.size.width), Some(98.));
+
+            let shortcut = compile_settings(json!({
+                "data-pm-component": "push-button",
+                "metadata": {"settingsLayout": "shortcutRecorder"}
+            }));
+            assert_eq!(shortcut.style.flex_grow, Some(0.));
+            assert_eq!(shortcut.style.flex_shrink, Some(0.));
+
+            let popup = compile_settings(json!({
+                "data-pm-component": "pop-up-button"
+            }));
+            assert_eq!(popup.style.flex_grow, Some(0.));
+            assert_eq!(popup.style.flex_shrink, Some(0.));
+        }
+
+        #[::core::prelude::v1::test]
+        fn filter_name_and_detail_controls_share_the_row_as_the_form_does() {
+            let filter = compile_settings(json!({
+                "data-pm-component": "text-field",
+                "metadata": {"settingsLayout": "filterField"}
+            }));
+            assert_eq!(filter.style.flex_grow, Some(1.));
+            assert_eq!(
+                pixels(filter.style.min_size.width),
+                Some(Tokens::new(pm_design::Scheme::Dark, Default::default()).settings.filter_width)
+            );
+
+            let name = compile_settings(json!({
+                "data-pm-component": "push-button",
+                "metadata": {"settingsLayout": "nameButton"}
+            }));
+            assert_eq!(name.style.flex_grow, Some(1.));
+            assert_eq!(pixels(name.style.min_size.width), Some(0.));
+
+            let detail = compile_settings(json!({
+                "data-pm-component": "push-button",
+                "metadata": {"settingsLayout": "detailChevron"}
+            }));
+            let control = Tokens::new(pm_design::Scheme::Dark, Default::default()).metrics.control;
+            assert_eq!(pixels(detail.style.size.width), Some(control));
+            assert_eq!(pixels(detail.style.size.height), Some(control));
+            assert_eq!(detail.style.flex_grow, Some(0.));
+        }
+
+        #[::core::prelude::v1::test]
+        fn usage_metadata_compiles_to_meter_and_chart_facts() {
+            let meter = compile_settings(json!({
+                "metadata": {"settingsLayout": "meter", "used": 42, "included": 100}
+            }));
+            assert_eq!(
+                meter.settings_visual,
+                Some(SettingsVisual::Meter { used: 42, included: 100 })
+            );
+
+            let chart = compile_settings(json!({
+                "metadata": {
+                    "settingsLayout": "chart",
+                    "days": [["Mon", 2], ["Tue", 5]],
+                    "slots": 7
+                }
+            }));
+            let Some(SettingsVisual::Chart { days, slots }) = chart.settings_visual else {
+                panic!("chart metadata compiles to chart facts");
+            };
+            assert_eq!(slots, 7);
+            assert_eq!(days.len(), 2);
+            assert_eq!(days[0].0, SharedString::from("Mon"));
+            assert_eq!(days[0].1, 2);
+        }
+
+        #[::core::prelude::v1::test]
+        fn muted_speech_rows_are_regular_and_card_headings_stay_weighted() {
+            let muted = compile_settings(json!({
+                "metadata": {"settingsLayout": "mutedHeading"}
+            }));
+            assert_eq!(muted.style.text.font_weight, Some(FontWeight(400.)));
+
+            let heading = compile_settings(json!({
+                "role": "heading",
+                "metadata": {"settingsLayout": "mutedHeading"}
+            }));
+            assert_eq!(
+                heading.style.text.font_weight,
+                Some(FontWeight(
+                    Tokens::new(pm_design::Scheme::Dark, Default::default()).settings.heading_weight
+                ))
+            );
+        }
     }
 }

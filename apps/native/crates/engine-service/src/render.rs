@@ -3,6 +3,7 @@
 use crate::policy::{Moment, Output};
 use crate::trace::{Trace, now};
 use anyhow::{Result, anyhow, bail};
+#[cfg(target_os = "macos")]
 use foreign_types::ForeignTypeRef;
 use pm_gpu::{Gpu, Target, bridge_out::surface::ExportedSurface};
 use pm_protocol::snapshot::CompatNeed;
@@ -14,7 +15,7 @@ use pm_protocol::{
 use pm_render::{LayerFailure, RenderError, Renderer};
 use std::{
     collections::VecDeque,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -43,9 +44,9 @@ fn focus_group_key(group: Option<&str>) -> u64 {
 /// frame finding all of them held by frames on screen or in flight takes one
 /// past it (the pool comes back as they land); twice it held is a leak.
 const POOL_BOUND: usize = 11;
-/// The most a paused composition-size surface may take: half the frame
-/// cache, so it always holds two.
-pub const PAUSED_FULL_BYTES: u64 = FRAME_CACHE_BYTES / 2;
+/// The most a paused composition-size surface may take: keeps a full 4K
+/// RGBA16F paused surface (63.3 MiB) eligible at 100% scale.
+pub const PAUSED_FULL_BYTES: u64 = 64 * 1024 * 1024;
 /// Projects large enough that a speculative plan or one GPU submission
 /// can keep the viewer waiting well past its next refresh.
 const LARGE_SCENE_LAYERS: usize = 256;
@@ -319,12 +320,12 @@ impl FrameSpec {
         // 3D stays at the viewer's own tier (Fast or Quality Preview; a
         // capture asks for Final itself): a paused frame is not a delivery.
         request.viewer = true;
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         SAMPLED
             .lock()
             .unwrap()
             .push((scene.doc.edition(), self.exact, self.moment, self.scale, request.sampling));
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         MEDIA_SAMPLED
             .lock()
             .unwrap()
@@ -581,6 +582,7 @@ fn tone_id(tone: Option<pm_render::OutputTone>) -> u64 {
     format!("{tone:?}").hash(&mut hash);
     hash.finish()
 }
+#[cfg(target_os = "macos")]
 pub fn metal_device(gpu: &Gpu) -> metal::Device {
     // HAL owns +1; to_owned retains a separate +1 for metal 0.33 and GPUI.
     unsafe {
@@ -595,9 +597,20 @@ pub struct Engine {
     pub mastering: crate::color::Mastering,
     gpu: Gpu,
     renderer: Renderer,
+    #[cfg(target_os = "macos")]
     metal: metal::Device,
+    #[cfg(target_os = "macos")]
     queue: metal::CommandQueue,
+    #[cfg(target_os = "macos")]
     pipeline: metal::RenderPipelineState,
+    /// The presentation pass (`viewer.wgsl`): fullscreen triangle from the
+    /// engine's RGBA16F surface to the CPU-readback target.
+    #[cfg(windows)]
+    present_pipeline: wgpu::RenderPipeline,
+    #[cfg(windows)]
+    present_layout: wgpu::BindGroupLayout,
+    #[cfg(windows)]
+    present_uniform: [wgpu::Buffer; 2],
     pool: Vec<Arc<ExportedSurface>>,
     pub(crate) fonts: Option<pm_render::text::host::RenderFonts>,
     font_generation: Option<u64>,
@@ -618,11 +631,27 @@ pub struct Engine {
     /// The media of the scenes drawn lately ([`Engine::observed_inputs`]).
     media_seen: Vec<MediaSeen>,
     /// How long a look at the media stands (a test holds it open).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) media_look: Duration,
+    #[cfg(target_os = "macos")]
     offscreen: Option<metal::Texture>,
     /// A capture of an SDR view: the frame presented without the delivery clip.
+    #[cfg(target_os = "macos")]
     capture_target: Option<metal::Texture>,
+    /// The presentation target (Windows has no drawable): RGBA16F, read back.
+    #[cfg(windows)]
+    offscreen: Option<wgpu::Texture>,
+    /// A capture of an SDR view: the frame presented without the delivery clip.
+    #[cfg(windows)]
+    capture_target: Option<wgpu::Texture>,
+    /// The shared texture ring GPUI samples when GPU presentation is on
+    /// (same adapter, `prefer_gpu_present` reported, `PM_VIEWER_CPU` unset);
+    /// `shared_present_failed` latches a failed creation so the CPU path
+    /// stays on without retrying every frame.
+    #[cfg(windows)]
+    shared_present: Option<Arc<SharedPresent>>,
+    #[cfg(windows)]
+    shared_present_failed: bool,
     pub cache_enabled: bool,
     /// Document edition and the equivalent edition for setup-only reads.
     setup_edition: Option<(u64, u64)>,
@@ -660,7 +689,7 @@ pub struct Engine {
     /// register the document's effects again (100 ms a step on a project
     /// with many contributed effects); the exact frame after release does.
     drag_frame: bool,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     effects_registered: u64,
     pub(crate) studio_progress: Option<crate::studio::RefineObserver>,
     studio_preview: crate::studio::Preview,
@@ -781,18 +810,402 @@ pub struct Maintained {
     pub idle: bool,
 }
 
+/// The Windows "drawable": this frame presents to a viewer; its CPU image
+/// lands in `Submission::frame` at completion.
+#[cfg(windows)]
+pub struct CpuDrawable;
+/// One staging-buffer read registered at submit: where its pixels go.
+#[cfg(windows)]
+enum StagingTarget {
+    /// The presented CPU frame (`crate::PresentedFrame`): sRGB8 RGBA, top-down.
+    Frame { width: u32, height: u32 },
+    /// `Readback` pixels as little-endian half-float bytes, tightly packed.
+    Pixels { width: u32, height: u32 },
+}
+#[cfg(windows)]
+struct Staging {
+    buffer: wgpu::Buffer,
+    padded_row: usize,
+    target: StagingTarget,
+}
+/// Where a completed readback lands, shared with the completion thread.
+#[cfg(windows)]
+type Slot = Arc<std::sync::Mutex<Option<Vec<u8>>>>;
+
+/// The ring of shared R8G8B8A8 presentation targets GPUI samples on the
+/// D3D11 side, plus the shared fence whose value guards each write.
+/// `SharedPresent::new` opens them on the engine's D3D12 device once
+/// `prefer_gpu_present` confirms GPUI draws on the same adapter; a failed
+/// creation (or `PM_VIEWER_CPU=1`) keeps the CPU readback. The half-float
+/// presentation target is blitted into a slot per frame — the unorm
+/// conversion gives the same bytes `frame_u8` produced.
+#[cfg(windows)]
+struct SharedPresent {
+    slots: Vec<SharedSlot>,
+    fence: windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    fence_handle: windows::Win32::Foundation::HANDLE,
+    /// Presentation sequence: `fetch_add` picks the slot (`seq % len`) and
+    /// the fence value (`seq + 1`) in one step.
+    next: std::sync::atomic::AtomicU64,
+    /// The engine adapter's packed DXGI LUID, reported with each frame so
+    /// the consumer can re-check it matches its own adapter.
+    luid: u64,
+    /// Unique per ring instance (`SHARED_RING`): reported with each frame
+    /// so the consumer keys its opened views by `(generation, handle)` —
+    /// handle numbers alone are reused once a resized ring's are closed.
+    generation: u64,
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    width: u32,
+    height: u32,
+}
+/// Per-process ring instances: `fetch_add` on each `SharedPresent::new`.
+#[cfg(windows)]
+static SHARED_RING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// One ring slot: the wgpu handle over a shared D3D12 texture and the NT
+/// handle the consumer opens. The handle is engine-owned (closed on drop).
+#[cfg(windows)]
+struct SharedSlot {
+    /// Held only for lifetime: dropping it releases the D3D12 resource.
+    #[expect(dead_code)]
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    handle: windows::Win32::Foundation::HANDLE,
+}
+/// Fullscreen blit: Rgba16Float source → Rgba8Unorm shared slot (the unorm
+/// conversion clamps and rounds exactly as `frame_u8` did).
+#[cfg(windows)]
+const SHARED_BLIT_WGSL: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+struct VertexOut {
+    @builtin(position) position: vec4f,
+    @location(0) uv: vec2f,
+};
+@vertex fn vs(@builtin(vertex_index) index: u32) -> VertexOut {
+    var out: VertexOut;
+    let p = vec2f(
+        f32((index << 1u) & 2u) * 2.0 - 1.0,
+        f32(index & 2u) * 2.0 - 1.0,
+    );
+    out.position = vec4f(p, 0.0, 1.0);
+    out.uv = vec2f((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
+    return out;
+}
+@fragment fn fs(in: VertexOut) -> @location(0) vec4f {
+    let size = vec2i(textureDimensions(src));
+    return textureLoad(src, vec2i(in.uv * vec2f(size)), 0);
+}
+"#;
+#[cfg(windows)]
+impl SharedPresent {
+    fn new(gpu: &Gpu, width: u32, height: u32) -> Result<Self> {
+        use anyhow::Context;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::PCWSTR;
+        /// `GENERIC_ALL`: the consuming D3D11 device opens with full access.
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        unsafe {
+            let hal = gpu
+                .device
+                .as_hal::<wgpu_hal::api::Dx12>()
+                .context("engine device is not D3D12")?;
+            let raw = hal.raw_device().clone();
+            drop(hal);
+            let size = wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
+                CreationNodeMask: 1,
+                VisibleNodeMask: 1,
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Alignment: 0,
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: width as u64,
+                Height: height,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                    | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+            };
+            let mut slots = Vec::with_capacity(3);
+            for _ in 0..3 {
+                let mut resource: Option<ID3D12Resource> = None;
+                raw.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_SHARED,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut resource,
+                )?;
+                let resource =
+                    resource.context("shared texture creation returned nothing")?;
+                let handle =
+                    raw.CreateSharedHandle(&resource, None, GENERIC_ALL, PCWSTR::null())?;
+                let hal_texture = wgpu_hal::dx12::Device::texture_from_raw(
+                    resource,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    wgpu::TextureDimension::D2,
+                    size,
+                    1,
+                    1,
+                );
+                let texture = gpu
+                    .device
+                    .create_texture_from_hal::<wgpu_hal::api::Dx12>(
+                        hal_texture,
+                        &wgpu::TextureDescriptor {
+                            label: Some("viewer shared present"),
+                            size,
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                            view_formats: &[],
+                        },
+                        wgpu::TextureUses::UNINITIALIZED,
+                    );
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                slots.push(SharedSlot {
+                    texture,
+                    view,
+                    handle,
+                });
+            }
+            let fence = raw.CreateFence(0, D3D12_FENCE_FLAG_SHARED)?;
+            let fence_handle =
+                raw.CreateSharedHandle(&fence, None, GENERIC_ALL, PCWSTR::null())?;
+            let layout = gpu
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("viewer shared blit"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    }],
+                });
+            let module = gpu
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("viewer shared blit"),
+                    source: wgpu::ShaderSource::Wgsl(SHARED_BLIT_WGSL.into()),
+                });
+            let pipeline_layout =
+                gpu.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("viewer shared blit"),
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    });
+            let pipeline = gpu
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("viewer shared blit"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            Ok(Self {
+                slots,
+                fence,
+                fence_handle,
+                next: std::sync::atomic::AtomicU64::new(0),
+                luid: gpu.registry_id.unwrap_or(0),
+                generation: SHARED_RING.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                layout,
+                pipeline,
+                width,
+                height,
+            })
+        }
+    }
+    /// Encode the blit of `src` (the mastered Rgba16Float frame) into the
+    /// next ring slot; returns `(slot, fence value)` for the report.
+    fn blit(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        device: &wgpu::Device,
+        src: &wgpu::Texture,
+    ) -> (usize, u64) {
+        let seq = self
+            .next
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let slot = (seq as usize) % self.slots.len();
+        let view = src.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("viewer shared blit"),
+            layout: &self.layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("viewer shared blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.slots[slot].view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        (slot, seq + 1)
+    }
+    /// Stage a `Signal` on `queue` for the value `blit` returned, so the
+    /// consumer's fence wait unblocks when this submission completes.
+    fn signal(&self, queue: &wgpu::Queue, value: u64) {
+        unsafe {
+            if let Some(hal) = queue.as_hal::<wgpu_hal::api::Dx12>() {
+                hal.add_signal_fence(self.fence.clone(), value);
+            }
+        }
+    }
+}
+#[cfg(windows)]
+impl Drop for SharedPresent {
+    fn drop(&mut self) {
+        unsafe {
+            for slot in &self.slots {
+                let _ = windows::Win32::Foundation::CloseHandle(slot.handle);
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(self.fence_handle);
+        }
+    }
+}
+#[cfg(windows)]
+unsafe impl Send for SharedPresent {}
+#[cfg(windows)]
+unsafe impl Sync for SharedPresent {}
+
+#[cfg(windows)]
+impl Engine {
+    /// The shared presentation ring for `output`, created on first use once
+    /// `crate::gpu_present_wanted` approves (GPUI's adapter reported by
+    /// `prefer_gpu_present` matches the engine's, `PM_VIEWER_CPU` unset).
+    /// `None` keeps the CPU readback; a creation failure latches so it is
+    /// not retried every frame.
+    fn shared_present(&mut self, width: u32, height: u32) -> Option<Arc<SharedPresent>> {
+        if self.shared_present_failed || !crate::gpu_present_wanted(self.gpu.registry_id) {
+            return None;
+        }
+        match &self.shared_present {
+            Some(shared) if shared.width == width && shared.height == height => {
+                return Some(shared.clone())
+            }
+            _ => {}
+        }
+        match SharedPresent::new(&self.gpu, width, height) {
+            Ok(shared) => {
+                self.shared_present = Some(Arc::new(shared));
+                eprintln!("viewer: shared GPU presentation on ({width}x{height})");
+                self.shared_present.clone()
+            }
+            Err(error) => {
+                self.shared_present_failed = true;
+                eprintln!("viewer: shared GPU presentation off, CPU readback stays: {error:#}");
+                None
+            }
+        }
+    }
+}
+
 pub struct Submission {
+    #[cfg(target_os = "macos")]
     pub drawable: Option<metal::MetalDrawable>,
+    #[cfg(windows)]
+    pub drawable: Option<CpuDrawable>,
     pub trace: Arc<std::sync::Mutex<Trace>>,
+    #[cfg(target_os = "macos")]
     pub command: metal::CommandBuffer,
     pub surface: Arc<ExportedSurface>,
+    #[cfg(target_os = "macos")]
     pub readback: Option<metal::Buffer>,
+    /// `read != Readback::None`: the readback lands in `pixels_slot` and the
+    /// field stays `Some` so `readback.is_some()` means what it does on macOS.
+    #[cfg(windows)]
+    pub readback: Option<()>,
     /// Tests: the presented picture of a capture whose readback skipped the
     /// presentation's SDR clip.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub presented: Option<metal::Buffer>,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub before_completed: Option<crate::CompletionHook>,
+    /// The presentation encoder: consumed by the one `submit`/`commit` call.
+    #[cfg(windows)]
+    encoder: Mutex<Option<wgpu::CommandEncoder>>,
+    #[cfg(windows)]
+    device: wgpu::Device,
+    #[cfg(windows)]
+    queue: wgpu::Queue,
+    #[cfg(windows)]
+    staging: Vec<Staging>,
+    /// The presented frame's CPU image at completion (`drawable.is_some()`).
+    #[cfg(windows)]
+    frame_slot: Arc<std::sync::Mutex<Option<Arc<crate::PresentedFrame>>>>,
+    /// GPU presentation: the ring this frame blitted into, its slot and the
+    /// fence value to signal at submit (`drawable.is_some()` when GPU
+    /// presentation is active — then `staging` carries no `Frame`).
+    #[cfg(windows)]
+    shared: Option<(Arc<SharedPresent>, usize, u64)>,
+    /// The `SharedPresented` for `FrameReport::presented_gpu`, set at submit.
+    #[cfg(windows)]
+    gpu_frame_slot: Arc<std::sync::Mutex<Option<Arc<crate::SharedPresented>>>>,
+    /// The readback's half-float bytes at completion (`readback.is_some()`).
+    #[cfg(windows)]
+    pixels_slot: Slot,
+    /// Set by the completion thread: `complete()`'s answer.
+    #[cfg(windows)]
+    done: Arc<(Mutex<Option<std::result::Result<(), String>>>, std::sync::Condvar)>,
     pub width: u32,
     pub height: u32,
     /// Layers left out of this frame, with why.
@@ -838,7 +1251,7 @@ impl Engine {
                 + self.renderer.scene3d_resident().map_bytes
                 + settling.geometry,
             binding_bytes: self.renderer.binding_cache_bytes(),
-            gpu_allocated_bytes: self.metal.current_allocated_size(),
+            gpu_allocated_bytes: self.allocated_bytes(),
             scrub_extra_bytes: self.budgeted_extra,
             // Counted by the service across engine rebuilds.
             project_releases: 0,
@@ -860,7 +1273,7 @@ impl Engine {
     }
 
     pub fn release_idle_memory(&mut self) {
-        objc2::rc::autoreleasepool(|_| self.release_idle_memory_inner());
+        crate::autoreleasepool(|_| self.release_idle_memory_inner());
         crate::memory::pressure_relief();
     }
 
@@ -879,15 +1292,28 @@ impl Engine {
             self.renderer.release_idle_media();
         }
         self.renderer.trim(0);
+        if let Some(settler) = &self.settler
+            && !settler.busy()
+        {
+            settler.release();
+        }
         self.budgeted_playback = false;
         // The displayed surfaces are presentation state, not an idle cache.
         // Keep their pixels pinned until a replacement (or project close).
         self.invalidate_cache();
+        self.cache.shrink_to_fit();
         self.disk_next = None;
         self.pool.retain(|surface| Arc::strong_count(surface) > 1);
+        self.pool.shrink_to_fit();
         self.offscreen = None;
+        if let Some(compat) = &self.compat_document {
+            compat.release_idle();
+        }
         self.idle_released = true;
-        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        // Flush deferred wgpu/Metal command-buffer and resource destruction
+        // once the viewer is idle instead of holding them until the next frame.
+        self.gpu.queue.submit([]);
+        self.gpu.wait_idle();
     }
 
     /// Idle upkeep. The worker governed memory at the top of this loop pass
@@ -896,9 +1322,13 @@ impl Engine {
     pub fn maintain_memory(&mut self) -> Maintained {
         let mut maintained = Maintained::default();
         // Kept paused decoders go when the app is hidden or in the
-        // background, or under memory pressure; drawing again (playhead
-        // moved, Play) and a project's release end them as well.
-        if self.idle_released && self.renderer.kept_decoders() > 0 && !keep_paused_decoders() {
+        // background, under memory pressure, or after 5 s of total idle
+        // (keeping immediate Play-after-Pause instant while stopping the 1 Hz
+        // wake timer and freeing VideoToolbox pixel-buffer pools once truly idle).
+        if self.idle_released
+            && self.renderer.kept_decoders() > 0
+            && (!keep_paused_decoders() || self.last_frame.elapsed() >= Duration::from_secs(5))
+        {
             self.renderer.release_kept_decoders();
             crate::memory::pressure_relief();
             maintained.released = true;
@@ -923,14 +1353,14 @@ impl Engine {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn is_idle_released(&self) -> bool {
         self.idle_released
     }
 
     pub fn release_project_memory(&mut self) {
         self.renderer.release_kept_decoders();
-        objc2::rc::autoreleasepool(|_| self.release_project_memory_inner());
+        crate::autoreleasepool(|_| self.release_project_memory_inner());
         crate::memory::pressure_relief();
     }
 
@@ -974,14 +1404,19 @@ impl Engine {
     /// (60 %) and converted (40 %) frames receive it; it is returned at once
     /// on playback or export and two seconds after the drag otherwise.
     fn scrub_extra(&self) -> u64 {
-        let mib = pm_media::decode::diag::knob("PM_SCRUB_EXTRA_MIB").unwrap_or(0);
+        // Default to 64 MiB of temporary decoded/decoder/converted headroom
+        // while actively scrubbing (returned automatically 2 s after the drag
+        // stops and immediately under memory pressure) so 4K video scrubs hit
+        // cached GOP frames instead of re-seeking cold every tick.
+        let mib = pm_media::decode::diag::knob("PM_SCRUB_EXTRA_MIB").unwrap_or(64);
         if mib == 0
+            || self.visible_playback
             || crate::memory::pressure() != crate::memory::Pressure::Normal
             || !self.renderer.scrubbed_within(Duration::from_secs(2))
         {
             return 0;
         }
-        (mib << 20) * crate::memory::budget() / (160 << 20)
+        (mib << 20) * crate::memory::budget() / (224 << 20)
     }
 
     /// Called after transport updates, including turns with no new frame.
@@ -995,7 +1430,7 @@ impl Engine {
     /// cache, reports the usage to the broker, and returns that usage: the
     /// one sample of [`Self::memory_usage`] a loop pass takes.
     pub fn govern_memory(&mut self) -> crate::memory::CacheUsage {
-        objc2::rc::autoreleasepool(|_| self.govern_memory_inner())
+        crate::autoreleasepool(|_| self.govern_memory_inner())
     }
 
     fn govern_memory_inner(&mut self) -> crate::memory::CacheUsage {
@@ -1020,7 +1455,9 @@ impl Engine {
         // playback has lived without it for two seconds so surface counts
         // oscillating 3<->4 never thrash cache trims mid-playback. Reserve
         // one surface of headroom after a burst or a render-grid change.
-        if playback && self.budgeted_playback && share == self.budgeted_grant && request == u64::MAX
+        if ((playback && self.budgeted_playback) || (extra > 0 && self.budgeted_extra > 0))
+            && share == self.budgeted_grant
+            && request == u64::MAX
         {
             if surfaces >= self.budgeted_surfaces {
                 self.surface_budget_peak_at = Instant::now();
@@ -1088,15 +1525,15 @@ impl Engine {
             if let Some(settler) = &self.settler {
                 settler.budget(settling);
             }
-            // PM_FIX_SHARES: the remainder after output frames favours
-            // decoded frames (35 %) over stills (10 %); the parts still sum
-            // to the grant.
-            let shares = knob("PM_FIX_SHARES") == Some(1);
+            // Favour decoded frames (35 %) over stills (10 %) while paused or
+            // scrubbing so 4K/HD video clips stay cached instead of re-seeking
+            // cold on every scrub move. Set `PM_FIX_SHARES=0` to revert.
+            let shares = knob("PM_FIX_SHARES") != Some(0);
             let (frame_part, image_part, decoder_part, vector_part, pool_part, text_part) =
                 if playback {
                     playback_cache_parts(reads_video)
                 } else if shares {
-                    (35, 10, 25, 5, 10, 10)
+                    (30, 8, 22, 8, 22, 10)
                 } else {
                     (15, 20, 25, 5, 10, 10)
                 };
@@ -1108,18 +1545,27 @@ impl Engine {
             } else {
                 0
             };
-            let targets = cache * pool_part / 100;
+            let targets = {
+                let raw = cache * pool_part / 100;
+                if share > 0 && request != 0 && pressure != crate::memory::Pressure::Critical {
+                    raw.max(16 << 20)
+                } else {
+                    raw
+                }
+            };
             self.renderer.set_image_cache_budget(images);
             self.renderer
                 .apply_media_lease(pm_media::decode::service::MediaLease {
-                    frame_cache: (frames + extra * 6 / 10) as usize,
-                    decoders: knob("PM_ABL_DECODERS_MIB")
-                        .map_or((cache * decoder_part / 100) as usize, |m| (m << 20) as usize),
+                    frame_cache: (frames + extra * 55 / 100) as usize,
+                    decoders: knob("PM_ABL_DECODERS_MIB").map_or(
+                        (cache * decoder_part / 100 + extra * 25 / 100) as usize,
+                        |m| (m << 20) as usize,
+                    ),
                 });
             self.renderer.set_converted_frame_budget(
                 knob("PM_ABL_CONVERTED_MIB")
                     .map_or(cache * if playback { 2 } else { 10 } / 100, |m| m << 20)
-                    + extra * 4 / 10,
+                    + extra * 20 / 100,
             );
             if playback {
                 self.renderer.set_playback_target_budget(
@@ -1137,18 +1583,45 @@ impl Engine {
                 pm_render::text::gpu::CACHE_BYTES
             };
             self.renderer.set_text_cache_budget(text_budget);
-            let vectors = cache * vector_part / 100;
+            // Keep at least 16 MiB (playback) / 12 MiB (interactive scrub) for
+            // vector rasters when not under critical pressure so 4K shapes
+            // never thrash CPU re-rasterization on every frame.
+            let vector_floor = if share == 0
+                || request == 0
+                || pressure == crate::memory::Pressure::Critical
+            {
+                0
+            } else if playback {
+                16 << 20
+            } else {
+                12 << 20
+            };
+            let vectors = (cache * vector_part / 100).max(vector_floor);
             self.renderer.set_vector_cache_budget(vectors, 512);
             if playback {
                 self.renderer.trim_playback_aux(cache / 25);
+            } else if request == u64::MAX && pressure != crate::memory::Pressure::Critical {
+                self.renderer.trim_interactive(targets, vectors, cache / 25);
             } else {
-                self.renderer.trim(vectors);
+                // Explicit rebalance / pressure trim: bound pool + vector to
+                // `targets + vectors`.
+                self.renderer.trim(targets + vectors);
             }
             if request != u64::MAX {
-                // The kept frames go; a settled picture handed over and
-                // about to be shown is not drawn a second time for a trim.
-                self.cache.clear();
-                self.pool.retain(|s| Arc::strong_count(s) > 1);
+                if request == 0 || pressure == crate::memory::Pressure::Critical {
+                    // Explicit zero-trim or critical pressure: release every
+                    // kept output frame (visible `showing` surfaces stay pinned).
+                    self.cache.clear();
+                    self.pool.retain(|s| Arc::strong_count(s) > 1);
+                } else {
+                    // Routine lease rebalance: trim oldest cached frames only
+                    // down to half the new grant so warm scrub frames survive.
+                    let target_surfaces = request / 2;
+                    while self.surface_bytes() > target_surfaces && self.cache.pop_front().is_some()
+                    {
+                        self.pool.retain(|s| Arc::strong_count(s) > 1);
+                    }
+                }
             }
             if request != u64::MAX || crate::memory::pressure() == crate::memory::Pressure::Critical
             {
@@ -1211,23 +1684,45 @@ impl Engine {
     }
     /// Non-blocking: runs wgpu's completed callbacks, a device loss among them.
     pub fn poll(&self) {
-        objc2::rc::autoreleasepool(|_| {
+        crate::autoreleasepool(|_| {
             let _ = self.gpu.device.poll(wgpu::PollType::Poll);
         });
     }
     pub fn lost(&self) -> bool {
         self.lost.load(std::sync::atomic::Ordering::Acquire)
     }
+    #[cfg(target_os = "macos")]
     pub fn metal(&self) -> &metal::DeviceRef {
         &self.metal
     }
+    /// The native device handle `Shared` tracks across renewals.
+    #[cfg(target_os = "macos")]
+    pub fn device_handle(&self) -> crate::Device {
+        self.metal.to_owned()
+    }
+    /// See the macOS variant.
+    #[cfg(windows)]
+    pub fn device_handle(&self) -> crate::Device {
+        self.gpu.device.clone()
+    }
+    /// Live GPU bytes, for memory telemetry and renewal thresholds.
+    #[cfg(target_os = "macos")]
+    pub fn allocated_bytes(&self) -> u64 {
+        self.metal.current_allocated_size() as u64
+    }
+    /// See the macOS variant. wgpu exposes no live allocation total, so
+    /// Windows tracks only the CPU-side caches until the port meters DX12.
+    #[cfg(windows)]
+    pub fn allocated_bytes(&self) -> u64 {
+        0
+    }
     /// Test hook: lose the device as a removed or reset GPU does.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub fn destroy_device(&self) {
         self.gpu.device.destroy();
     }
     /// Test hook: a real validation error, as a bad pipeline or texture raises.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub fn raise_validation_error(&self) {
         let _invalid = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("invalid"),
@@ -1279,34 +1774,129 @@ impl Engine {
                     wgpu::Error::Internal { .. } => lose(&flag, &wake),
                 }
             }));
-        let metal = metal_device(&gpu);
-        let library = metal
-            .new_library_with_source(
-                &format!(
-                    "#define SDR_MIN {:?}\n#define SDR_MAX {:?}\n{}",
-                    pm_color::delivery::SDR_MIN,
-                    pm_color::delivery::SDR_MAX,
-                    include_str!("viewer.metal")
+        #[cfg(target_os = "macos")]
+        let (metal, pipeline) = {
+            let metal = metal_device(&gpu);
+            let library = metal
+                .new_library_with_source(
+                    &format!(
+                        "#define SDR_MIN {:?}\n#define SDR_MAX {:?}\n{}",
+                        pm_color::delivery::SDR_MIN,
+                        pm_color::delivery::SDR_MAX,
+                        include_str!("viewer.metal")
+                    ),
+                    &metal::CompileOptions::new(),
+                )
+                .map_err(|s| anyhow!(s))?;
+            let desc = metal::RenderPipelineDescriptor::new();
+            let vertex = library
+                .get_function("vs", None)
+                .map_err(anyhow::Error::msg)?;
+            let fragment = library
+                .get_function("fs", None)
+                .map_err(anyhow::Error::msg)?;
+            desc.set_vertex_function(Some(&vertex));
+            desc.set_fragment_function(Some(&fragment));
+            desc.color_attachments()
+                .object_at(0)
+                .unwrap()
+                .set_pixel_format(metal::MTLPixelFormat::RGBA16Float);
+            let pipeline = metal
+                .new_render_pipeline_state(&desc)
+                .map_err(|s| anyhow!(s))?;
+            (metal, pipeline)
+        };
+        // The same pass `viewer.metal` runs into a drawable, in WGSL for
+        // DX12 (`viewer.wgsl`): presented frames are read back to the CPU.
+        #[cfg(windows)]
+        let (present_layout, present_pipeline, present_uniform) = {
+            let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("viewer present"),
+                source: wgpu::ShaderSource::Wgsl(
+                    format!(
+                        "const SDR_MIN: f32 = {:?};\nconst SDR_MAX: f32 = {:?};\n{}",
+                        pm_color::delivery::SDR_MIN,
+                        pm_color::delivery::SDR_MAX,
+                        include_str!("viewer.wgsl")
+                    )
+                    .into(),
                 ),
-                &metal::CompileOptions::new(),
-            )
-            .map_err(|s| anyhow!(s))?;
-        let desc = metal::RenderPipelineDescriptor::new();
-        let vertex = library
-            .get_function("vs", None)
-            .map_err(anyhow::Error::msg)?;
-        let fragment = library
-            .get_function("fs", None)
-            .map_err(anyhow::Error::msg)?;
-        desc.set_vertex_function(Some(&vertex));
-        desc.set_fragment_function(Some(&fragment));
-        desc.color_attachments()
-            .object_at(0)
-            .unwrap()
-            .set_pixel_format(metal::MTLPixelFormat::RGBA16Float);
-        let pipeline = metal
-            .new_render_pipeline_state(&desc)
-            .map_err(|s| anyhow!(s))?;
+            });
+            let present_layout =
+                gpu.device
+                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("viewer present"),
+                        entries: &[
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 0,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Texture {
+                                    sample_type: wgpu::TextureSampleType::Float {
+                                        filterable: false,
+                                    },
+                                    view_dimension: wgpu::TextureViewDimension::D2,
+                                    multisampled: false,
+                                },
+                                count: None,
+                            },
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 1,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Buffer {
+                                    ty: wgpu::BufferBindingType::Uniform,
+                                    has_dynamic_offset: false,
+                                    min_binding_size: None,
+                                },
+                                count: None,
+                            },
+                        ],
+                    });
+            let pipeline_layout =
+                gpu.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("viewer present"),
+                        bind_group_layouts: &[Some(&present_layout)],
+                        immediate_size: 0,
+                    });
+            let present_pipeline =
+                gpu.device
+                    .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("viewer present"),
+                        layout: Some(&pipeline_layout),
+                        vertex: wgpu::VertexState {
+                            module: &module,
+                            entry_point: Some("vs"),
+                            compilation_options: Default::default(),
+                            buffers: &[],
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &module,
+                            entry_point: Some("fs"),
+                            compilation_options: Default::default(),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format: wgpu::TextureFormat::Rgba16Float,
+                                blend: None,
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                        }),
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    });
+            // Both passes can be submitted together. Queue writes run before
+            // either pass, so a capture must not overwrite the SDR display mode.
+            let present_uniform = ["viewer present params", "viewer capture params"].map(|label| {
+                gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: size_of::<crate::OverlayParams>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            });
+            (present_layout, present_pipeline, present_uniform)
+        };
         let memory_request = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         let pending = memory_request.clone();
         // A lease request or a pressure change wakes an idle worker: it
@@ -1327,7 +1917,7 @@ impl Engine {
         // keeps one per profile: without one, every engine a test makes
         // translates every built-in shader again (tens of seconds each in
         // a debug build on a loaded machine).
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         let shader_cache = shader_cache.or_else(|| {
             static SHARED: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
             Some(
@@ -1343,6 +1933,7 @@ impl Engine {
             decoders: 32 << 20,
         });
         renderer.set_draw_reuse(true);
+        renderer.set_collect_quads(false);
         // A/B diagnostics: `PM_VECTOR_BATCHING=0` resolves every vector scene
         // on its own (`Renderer::set_vector_batching`).
         if std::env::var_os("PM_VECTOR_BATCHING").is_some_and(|v| v == "0") {
@@ -1354,6 +1945,7 @@ impl Engine {
             // Use the producer's actual queue. Metal tracks the shared source
             // texture between producer and consumer command buffers. No CPU
             // completion wait or cross-queue race is needed (§3.3 / N8).
+            #[cfg(target_os = "macos")]
             queue: unsafe {
                 let hal = gpu.queue.as_hal::<wgpu_hal::api::Metal>().unwrap();
                 metal::CommandQueueRef::from_ptr(
@@ -1361,11 +1953,19 @@ impl Engine {
                 )
                 .to_owned()
             },
+            #[cfg(windows)]
+            present_layout,
+            #[cfg(windows)]
+            present_pipeline,
+            #[cfg(windows)]
+            present_uniform,
             fonts: None,
             font_generation: None,
             gpu,
             renderer,
+            #[cfg(target_os = "macos")]
             metal,
+            #[cfg(target_os = "macos")]
             pipeline,
             pool: Vec::with_capacity(4),
             cache: VecDeque::with_capacity(4),
@@ -1374,10 +1974,14 @@ impl Engine {
             settled: None,
             showing: Vec::new(),
             media_seen: Vec::new(),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             media_look: crate::render_cache::MEDIA_RECHECK,
             offscreen: None,
             capture_target: None,
+            #[cfg(windows)]
+            shared_present: None,
+            #[cfg(windows)]
+            shared_present_failed: false,
             cache_enabled: true,
             setup_edition: None,
             camera_motion: false,
@@ -1394,7 +1998,7 @@ impl Engine {
             effects_edition: None,
             prewarm_key: None,
             drag_frame: false,
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             effects_registered: 0,
             studio_progress: None,
             studio_preview: crate::studio::Preview::debug_default().map_err(anyhow::Error::msg)?,
@@ -1595,9 +2199,9 @@ impl Engine {
     /// it keeps each model and environment file it has read.
     fn observed_media(&mut self, scene: &Scene) -> u64 {
         let at = self.media_seen_at(scene);
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         let stands = self.media_look;
-        #[cfg(not(test))]
+        #[cfg(not(all(test, target_os = "macos")))]
         let stands = crate::render_cache::MEDIA_RECHECK;
         // A sequence's files rendered again (the sequence watch published
         // other members): looked at again now, not in two seconds.
@@ -1934,7 +2538,7 @@ impl Engine {
         if !keep_effects {
             self.effects_for = None;
             self.effects_edition = None;
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             {
                 self.effects_registered += 1;
             }
@@ -2142,7 +2746,7 @@ impl Engine {
         &mut self,
         scene: &Scene,
         spec: FrameSpec,
-        layer: Option<&metal::MetalLayer>,
+        layer: Option<&crate::Layer>,
         overlays: &crate::OverlayGeometry,
         read: impl Into<Readback>,
         trace: Arc<std::sync::Mutex<Trace>>,
@@ -2152,13 +2756,13 @@ impl Engine {
         self.govern_memory();
         self.last_frame = Instant::now();
         self.idle_released = false;
-        objc2::rc::autoreleasepool(|_| self.encode_inner(scene, spec, layer, overlays, read, trace))
+        crate::autoreleasepool(|_| self.encode_inner(scene, spec, layer, overlays, read, trace))
     }
     fn encode_inner(
         &mut self,
         scene: &Scene,
         spec: FrameSpec,
-        layer: Option<&metal::MetalLayer>,
+        layer: Option<&crate::Layer>,
         overlays: &crate::OverlayGeometry,
         read: Readback,
         trace: Arc<std::sync::Mutex<Trace>>,
@@ -2238,7 +2842,7 @@ impl Engine {
         // A settled picture handed over is shown by the frame of its key,
         // and stays its viewer's from then on.
         let viewer = layer.map_or(Presenter::Headless(scene.content), |layer| {
-            Presenter::Layer(layer.as_ptr() as usize)
+            Presenter::Layer(presenter_key(layer))
         });
         if !spec.exact
             && let Some(handed) = self.settled.take_if(|c| of(c) || whole_match(c))
@@ -2603,6 +3207,8 @@ impl Engine {
                 .get_or_insert_with(|| crate::scopes::Tap::new(self.gpu.device.clone()))
                 .frame(&self.gpu.device, &self.gpu.queue, &surface, config, frames);
         }
+        #[cfg(target_os = "macos")]
+        {
         let source = unsafe {
             let hal = surface.texture.as_hal::<wgpu_hal::api::Metal>().unwrap();
             metal::TextureRef::from_ptr(
@@ -2739,7 +3345,7 @@ impl Engine {
             blit.end_encoding();
             b
         };
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         let mut presented = None;
         let readback = if unclipped_capture {
             let target = self.capture_target.as_ref().unwrap();
@@ -2755,7 +3361,7 @@ impl Engine {
                     ..params
                 },
             );
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             {
                 presented = Some(read_texture(destination));
             }
@@ -2767,15 +3373,15 @@ impl Engine {
             None
         };
         trace.lock().unwrap().encode_end = now();
-        Ok(Some(Submission {
+        return Ok(Some(Submission {
             drawable,
             trace,
             command,
             surface,
             readback,
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             presented,
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             before_completed: None,
             width: output.width,
             height: output.height,
@@ -2783,14 +3389,305 @@ impl Engine {
             stand_ins,
             compat_late,
         }))
+        }
+        #[cfg(windows)]
+        {
+            trace.lock().unwrap().drawable_asked = now();
+            let drawable = layer.map(|_| CpuDrawable);
+            trace.lock().unwrap().drawable_acquired = now();
+            // GPU presentation: when GPUI can sample shared textures (same
+            // adapter reported through `prefer_gpu_present`) each drawable
+            // frame blits into the ring below and the CPU readback is
+            // skipped. Looked up before the `offscreen` borrow begins.
+            let gpu_shared = drawable
+                .is_some()
+                .then(|| self.shared_present(output.width, output.height))
+                .flatten();
+            // The presentation target: what the macOS drawable holds,
+            // RGBA16F. CPU-readback output keeps the configured size.
+            if self
+                .offscreen
+                .as_ref()
+                .is_none_or(|t| t.width() != output.width || t.height() != output.height)
+            {
+                self.offscreen = Some(self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("viewer present"),
+                    size: wgpu::Extent3d {
+                        width: output.width,
+                        height: output.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    // TEXTURE_BINDING: the shared-presentation blit samples
+                    // this texture (Windows; a no-op cost elsewhere).
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                }));
+            }
+            let destination = self.offscreen.as_ref().unwrap();
+            let mut encoder = self
+                .gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("viewer present"),
+                });
+            let mut params = overlays.params();
+            params.output = hdr
+                .map_or(self.mastering, |v| v.mastering(self.mastering))
+                .params()?;
+            // What the delivery holds, for the range overlay (see the macOS
+            // pass): an HDR project's master in Rec. 2020, or SDR white.
+            params.range = match hdr {
+                Some(v) if params.output[0] != 3. => [v.mastering_peak / 203., 1.],
+                _ => [1., 0.],
+            };
+            params.reduced = u32::from(size != Size::new(output.width, output.height));
+            params.whole = u32::from(whole);
+            params.drawable = [output.width as f32, output.height as f32];
+            params.canvas = match output.crop {
+                Some(c) => [
+                    c.x as f32,
+                    c.y as f32,
+                    c.canvas_width as f32,
+                    c.canvas_height as f32,
+                ],
+                None => [0., 0., output.width as f32, output.height as f32],
+            };
+            // A capture reads the engine's frame, not the display's picture:
+            // the SDR delivery clip (mode 3) and the channel view are
+            // presentation only, so a capture of such a view is drawn again
+            // without them.
+            let unclipped_capture = capture && (params.output[0] == 3. || params.channels != 0);
+            if unclipped_capture
+                && self.capture_target.as_ref().is_none_or(|t| {
+                    t.width() != output.width || t.height() != output.height
+                })
+            {
+                self.capture_target = Some(self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("viewer capture"),
+                    size: wgpu::Extent3d {
+                        width: output.width,
+                        height: output.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                }));
+            }
+            let present = |encoder: &mut wgpu::CommandEncoder,
+                           device: &wgpu::Device,
+                           layout: &wgpu::BindGroupLayout,
+                           pipeline: &wgpu::RenderPipeline,
+                           uniform: &wgpu::Buffer,
+                           queue: &wgpu::Queue,
+                           target: &wgpu::Texture,
+                           params: &crate::OverlayParams| {
+                queue.write_buffer(uniform, 0, unsafe {
+                    std::slice::from_raw_parts(
+                        (params as *const crate::OverlayParams).cast::<u8>(),
+                        size_of::<crate::OverlayParams>(),
+                    )
+                });
+                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("viewer present"),
+                    layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(
+                                &surface
+                                    .texture
+                                    .create_view(&wgpu::TextureViewDescriptor::default()),
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: uniform.as_entire_binding(),
+                        },
+                    ],
+                });
+                let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("viewer present"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.draw(0..3, 0..1);
+            };
+            present(
+                &mut encoder,
+                &self.gpu.device,
+                &self.present_layout,
+                &self.present_pipeline,
+                &self.present_uniform[0],
+                &self.gpu.queue,
+                destination,
+                &params,
+            );
+            let shared = gpu_shared.map(|shared| {
+                let (slot, value) = shared.blit(&mut encoder, &self.gpu.device, destination);
+                (shared, slot, value)
+            });
+            // wgpu copies to a buffer in 256-byte rows.
+            let copy_out = |encoder: &mut wgpu::CommandEncoder,
+                            device: &wgpu::Device,
+                            texture: &wgpu::Texture,
+                            width: u32,
+                            height: u32,
+                            target: StagingTarget| {
+                let padded_row = (width as usize * 8).div_ceil(256) * 256;
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("viewer readback"),
+                    size: (padded_row * height as usize) as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(padded_row as u32),
+                            rows_per_image: Some(height),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                Staging {
+                    buffer,
+                    padded_row,
+                    target,
+                }
+            };
+            let mut staging = Vec::new();
+            // The frame the app paints is the presented picture: read back
+            // whatever this frame's destination is — unless GPU
+            // presentation already handed it to GPUI (`shared`).
+            if drawable.is_some() && shared.is_none() {
+                staging.push(copy_out(
+                    &mut encoder,
+                    &self.gpu.device,
+                    destination,
+                    output.width,
+                    output.height,
+                    StagingTarget::Frame {
+                        width: output.width,
+                        height: output.height,
+                    },
+                ));
+            }
+            let readback = if unclipped_capture {
+                let target = self.capture_target.as_ref().unwrap();
+                present(
+                    &mut encoder,
+                    &self.gpu.device,
+                    &self.present_layout,
+                    &self.present_pipeline,
+                    &self.present_uniform[1],
+                    &self.gpu.queue,
+                    target,
+                    &crate::OverlayParams {
+                        output: if params.output[0] == 3. {
+                            [0.; 4]
+                        } else {
+                            params.output
+                        },
+                        channels: 0,
+                        ..params
+                    },
+                );
+                staging.push(copy_out(
+                    &mut encoder,
+                    &self.gpu.device,
+                    target,
+                    output.width,
+                    output.height,
+                    StagingTarget::Pixels {
+                        width: output.width,
+                        height: output.height,
+                    },
+                ));
+                Some(())
+            } else if read != Readback::None {
+                // What was presented, exactly: the destination itself.
+                staging.push(copy_out(
+                    &mut encoder,
+                    &self.gpu.device,
+                    destination,
+                    output.width,
+                    output.height,
+                    StagingTarget::Pixels {
+                        width: output.width,
+                        height: output.height,
+                    },
+                ));
+                Some(())
+            } else {
+                None
+            };
+            trace.lock().unwrap().encode_end = now();
+            return Ok(Some(Submission {
+                drawable,
+                trace,
+                surface,
+                readback,
+                encoder: Mutex::new(Some(encoder)),
+                device: self.gpu.device.clone(),
+                queue: self.gpu.queue.clone(),
+                staging,
+                frame_slot: Arc::default(),
+                shared,
+                gpu_frame_slot: Arc::default(),
+                pixels_slot: Arc::default(),
+                done: Arc::default(),
+                width: output.width,
+                height: output.height,
+                failures,
+                stand_ins,
+                compat_late,
+            }))
+        }
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn invalidate_submission(&self, submission: &mut Submission) {
         assert!(submission.drawable.is_none());
         // The queue records just one blit with an unretained reference.
         // Releasing its buffer before commit gives a real Invalid Resource
         // completion, without executing a faulting shader.
-        submission.command = objc2::rc::autoreleasepool(|_| {
+        submission.command = crate::autoreleasepool(|_| {
             let command = self.queue.new_command_buffer_with_unretained_references();
             let buffer = self.metal.new_buffer(4096, metal::MTLResourceOptions::StorageModePrivate);
             let blit = command.new_blit_command_encoder();
@@ -2917,6 +3814,8 @@ impl Engine {
                 }
                 let s = Arc::new(ExportedSurface::create(
                     &self.gpu.device,
+                    #[cfg(windows)]
+                    &self.gpu.queue,
                     &SurfaceRequest {
                         size,
                         format: SurfaceFormat::Rgba16Float,
@@ -3109,7 +4008,7 @@ impl Engine {
         &mut self,
         scene: &Scene,
         spec: FrameSpec,
-        layer: Option<&metal::MetalLayer>,
+        layer: Option<&crate::Layer>,
         overlays: &crate::OverlayGeometry,
         capture: bool,
         trace: Arc<std::sync::Mutex<Trace>>,
@@ -3178,20 +4077,31 @@ impl Engine {
     }
 }
 /// Viewer requests tagged with their document edition for test isolation.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) static SAMPLED: std::sync::Mutex<
     Vec<(u64, bool, Moment, f64, pm_render::sampling::Sampling)>,
 > = std::sync::Mutex::new(Vec::new());
 /// Every viewer request's (exact, moment, media files), for tests.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) static MEDIA_SAMPLED: std::sync::Mutex<
     Vec<(bool, Moment, Arc<pm_export::render::MediaPaths>)>,
 > = std::sync::Mutex::new(Vec::new());
 /// Delays every completion handler (tests: Metal's completion queue running
 /// late under load).
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) static LATE_COMPLETION_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+/// The identity one presentation target reports (`Presenter::Layer`).
+#[cfg(target_os = "macos")]
+fn presenter_key(layer: &crate::Layer) -> usize {
+    layer.as_ptr() as usize
+}
+/// See the macOS variant: `Layer` carries its own id.
+#[cfg(windows)]
+fn presenter_key(layer: &crate::Layer) -> usize {
+    layer.0
+}
 
 /// FNV-1a over a picture's size and its stored bytes (RGBA half floats).
 pub fn picture_hash(width: u32, height: u32, bytes: &[u8]) -> u64 {
@@ -3208,6 +4118,7 @@ pub fn picture_hash(width: u32, height: u32, bytes: &[u8]) -> u64 {
 }
 
 impl Submission {
+    #[cfg(target_os = "macos")]
     pub fn pixels(&self) -> Vec<[f64; 3]> {
         let b = self.readback.as_ref().unwrap();
         let values = unsafe {
@@ -3223,6 +4134,7 @@ impl Submission {
     }
     /// A hash of the picture read back, as stored (half floats, alpha
     /// included) with its size: equal hashes are equal pictures.
+    #[cfg(target_os = "macos")]
     pub fn picture_hash(&self) -> u64 {
         let b = self.readback.as_ref().unwrap();
         let bytes = unsafe {
@@ -3242,26 +4154,59 @@ impl Submission {
         self.submit_notifying(due, None);
     }
     pub fn submit_notifying(&self, due: Option<f64>, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
-        self.submit_synced(due, wake, None::<fn()>);
+        self.submit_synced(due, wake, false);
     }
-    /// `sync` runs inside the Core Animation transaction that presents the
-    /// drawable (`presentsWithTransaction`), once the GPU work is scheduled:
-    /// layer changes it makes show in the same display frame as the picture.
+    /// Commits the frame. On macOS with `synced`, its drawable is not
+    /// presented by the commit: the caller then calls `Self::present_synced`.
+    /// The two are separate so that the viewer can commit under its state lock
+    /// and wait for the GPU outside it. Windows presentation is accepted in
+    /// the app's frame-install path instead.
     pub fn submit_synced(
         &self,
         due: Option<f64>,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
-        sync: Option<impl FnOnce()>,
+        synced: bool,
     ) {
-        objc2::rc::autoreleasepool(|_| self.submit_inner(due, wake, sync));
+        #[cfg(target_os = "macos")]
+        objc2::rc::autoreleasepool(|_| self.submit_inner(due, wake, synced));
+        #[cfg(windows)]
+        {
+            let _ = synced;
+            self.submit_inner(due, wake);
+        }
     }
+    /// Presents a frame committed with `synced`: `sync` runs inside the Core
+    /// Animation transaction that presents the drawable
+    /// (`presentsWithTransaction`), once the GPU work is scheduled: layer
+    /// changes it makes show in the same display frame as the picture.
+    /// Waits for the GPU: never call it holding a lock the main thread takes.
+    #[cfg(target_os = "macos")]
+    pub fn present_synced(&self, sync: impl FnOnce()) {
+        let Some(drawable) = &self.drawable else {
+            return;
+        };
+        objc2::rc::autoreleasepool(|_| {
+            // Core Animation holds the whole transaction until the picture's
+            // GPU work is done, then shows it all in one display frame.
+            self.command.wait_until_scheduled();
+            objc2_quartz_core::CATransaction::begin();
+            objc2_quartz_core::CATransaction::setDisableActions(true);
+            sync();
+            drawable.present();
+            objc2_quartz_core::CATransaction::commit();
+            // This thread has no run loop: the implicit transaction a layer
+            // change opened here would hold the one above until it ends.
+            objc2_quartz_core::CATransaction::flush();
+        });
+    }
+    #[cfg(target_os = "macos")]
     fn submit_inner(
         &self,
         due: Option<f64>,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
-        sync: Option<impl FnOnce()>,
+        synced: bool,
     ) {
-        let synced = sync.is_some() && self.drawable.is_some();
+        let synced = synced && self.drawable.is_some();
         if let Some(drawable) = &self.drawable {
             presents_with_transaction(drawable, synced);
             self.trace.lock().unwrap().present_requested = now();
@@ -3280,7 +4225,7 @@ impl Submission {
                 .copy(),
             );
             if synced {
-                // Presented below, in the transaction.
+                // Presented by `present_synced`, in the transaction.
             } else if let Some(due) = due {
                 unsafe {
                     use objc2::{msg_send, runtime::AnyObject};
@@ -3300,16 +4245,16 @@ impl Submission {
         );
         let t = self.trace.clone();
         let lease = self.surface.clone();
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         let before_completed = self.before_completed.clone();
         self.command.add_completed_handler(
             &block::ConcreteBlock::new(move |b: &metal::CommandBufferRef| {
                 let _keep_until_complete = &lease;
-                #[cfg(test)]
+                #[cfg(all(test, target_os = "macos"))]
                 if let Some(hook) = &before_completed {
                     hook(b.status());
                 }
-                #[cfg(test)]
+                #[cfg(all(test, target_os = "macos"))]
                 std::thread::sleep(std::time::Duration::from_millis(
                     LATE_COMPLETION_MS.load(std::sync::atomic::Ordering::Relaxed),
                 ));
@@ -3327,20 +4272,8 @@ impl Submission {
         );
         self.trace.lock().unwrap().commit = now();
         self.command.commit();
-        if let (Some(sync), Some(drawable)) = (sync.filter(|_| synced), &self.drawable) {
-            // Core Animation holds the whole transaction until the picture's
-            // GPU work is done, then shows it all in one display frame.
-            self.command.wait_until_scheduled();
-            objc2_quartz_core::CATransaction::begin();
-            objc2_quartz_core::CATransaction::setDisableActions(true);
-            sync();
-            drawable.present();
-            objc2_quartz_core::CATransaction::commit();
-            // This thread has no run loop: the implicit transaction a layer
-            // change opened here would hold the one above until it ends.
-            objc2_quartz_core::CATransaction::flush();
-        }
     }
+    #[cfg(target_os = "macos")]
     pub fn complete(&self) -> Result<()> {
         self.command.wait_until_completed();
         if self.command.status() != metal::MTLCommandBufferStatus::Completed {
@@ -3349,12 +4282,188 @@ impl Submission {
         Ok(())
     }
 }
+#[cfg(windows)]
+impl Submission {
+    /// The presented frame's CPU image, once `complete`/`trace.completed`.
+    pub fn cpu_frame(&self) -> Option<Arc<crate::PresentedFrame>> {
+        self.frame_slot.lock().unwrap().clone()
+    }
+    /// The presented frame as shared GPU handles, once `submit` ran.
+    pub fn gpu_frame(&self) -> Option<Arc<crate::SharedPresented>> {
+        self.gpu_frame_slot.lock().unwrap().clone()
+    }
+    /// The readback's tightly packed little-endian half floats.
+    fn halves(&self) -> Vec<u16> {
+        let slot = self.pixels_slot.lock().unwrap();
+        let bytes = slot.as_ref().unwrap();
+        bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    }
+    pub fn pixels(&self) -> Vec<[f64; 3]> {
+        self.halves()
+            .chunks_exact(4)
+            .map(|p| [p[0], p[1], p[2]].map(|v| half::f16::from_bits(v).to_f64()))
+            .collect()
+    }
+    /// See the macOS variant.
+    pub fn picture_hash(&self) -> u64 {
+        let slot = self.pixels_slot.lock().unwrap();
+        picture_hash(self.width, self.height, slot.as_ref().unwrap())
+    }
+    /// Submit the encoder, then read the staging buffers back on a poll
+    /// thread: `trace.completed`, `gpu_ok`, the CPU frame and the readback
+    /// all land before `wake` fires, matching the Metal handlers' order.
+    fn submit_inner(&self, _due: Option<f64>, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let Some(encoder) = self.encoder.lock().unwrap().take() else {
+            return;
+        };
+        if self.drawable.is_some() {
+            self.trace.lock().unwrap().present_requested = now();
+        }
+        // GPU presentation: the signal is enqueued after this submit's
+        // command lists, so GPUI's fence wait unblocks exactly when the
+        // blit (and the rest of the frame) is done on the GPU.
+        if let Some((shared, _, value)) = &self.shared {
+            shared.signal(&self.queue, *value);
+        }
+        self.queue.submit([encoder.finish()]);
+        if let Some((shared, slot, value)) = &self.shared {
+            *self.gpu_frame_slot.lock().unwrap() =
+                Some(Arc::new(crate::SharedPresented {
+                    texture: shared.slots[*slot].handle.0 as usize,
+                    fence: shared.fence_handle.0 as usize,
+                    value: *value,
+                    generation: shared.generation,
+                    width: shared.width,
+                    height: shared.height,
+                    adapter_luid: shared.luid,
+                }));
+        }
+        let pending = Arc::new(std::sync::atomic::AtomicUsize::new(self.staging.len()));
+        for staging in &self.staging {
+            let pending = pending.clone();
+            let buffer = staging.buffer.clone();
+            let padded = staging.padded_row;
+            match &staging.target {
+                StagingTarget::Frame { width, height } => {
+                    let (slot, w, h) = (self.frame_slot.clone(), *width as usize, *height as usize);
+                    staging
+                        .buffer
+                        .map_async(wgpu::MapMode::Read, .., move |result| {
+                            if result.is_ok() {
+                                if let Ok(data) = buffer.get_mapped_range(..) {
+                                    *slot.lock().unwrap() = Some(Arc::new(crate::PresentedFrame {
+                                        width: w as u32,
+                                        height: h as u32,
+                                        rgba: frame_u8(&data, w, h, padded),
+                                    }));
+                                    drop(data);
+                                    buffer.unmap();
+                                }
+                            }
+                            pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        });
+                }
+                StagingTarget::Pixels { width, height } => {
+                    let (slot, w, h) = (self.pixels_slot.clone(), *width as usize, *height as usize);
+                    staging
+                        .buffer
+                        .map_async(wgpu::MapMode::Read, .., move |result| {
+                            if result.is_ok() {
+                                if let Ok(data) = buffer.get_mapped_range(..) {
+                                    *slot.lock().unwrap() = Some(halves_u8(&data, w, h, padded));
+                                    drop(data);
+                                    buffer.unmap();
+                                }
+                            }
+                            pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    });
+                }
+            }
+        }
+        let (trace, done) = (self.trace.clone(), self.done.clone());
+        let device = self.device.clone();
+        let surface = self.surface.clone();
+        let pending = pending.clone();
+        std::thread::Builder::new()
+            .name("pm-viewer-present".into())
+            .spawn(move || {
+                let _lease = &surface;
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                // A map callback registered after the submission can land on
+                // the next poll on DX12: keep polling until every one ran.
+                while pending.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                    let _ = device.poll(wgpu::PollType::Poll);
+                    std::thread::yield_now();
+                }
+                {
+                    let mut t = trace.lock().unwrap();
+                    t.completed = now();
+                    t.gpu_ok = true;
+                    // Completion means the CPU frame is ready for the app's
+                    // frame-install path; the app accepts it and invokes the
+                    // matching presentation sync in the same GPUI update.
+                    t.display = Some(t.completed);
+                    t.display_callback = now();
+                }
+                {
+                    let mut d = done.0.lock().unwrap();
+                    *d = Some(Ok(()));
+                    done.1.notify_all();
+                }
+                if let Some(wake) = &wake {
+                    wake();
+                }
+            })
+            .ok();
+    }
+    /// Wait for the poll thread's answer (`submit` must have run).
+    pub fn complete(&self) -> Result<()> {
+        let mut d = self.done.0.lock().unwrap();
+        loop {
+            if let Some(result) = &*d {
+                return result.clone().map_err(|e| anyhow!(e));
+            }
+            d = self.done.1.wait(d).unwrap();
+        }
+    }
+}
+/// Padded half-float rows → tight little-endian half bytes.
+#[cfg(windows)]
+fn halves_u8(data: &[u8], width: usize, height: usize, padded: usize) -> Vec<u8> {
+    let row = width * 8;
+    let mut out = Vec::with_capacity(row * height);
+    for y in 0..height {
+        out.extend_from_slice(&data[y * padded..y * padded + row]);
+    }
+    out
+}
+/// Padded half-float rows → the presented frame: premultiplied sRGB8 RGBA,
+/// top-down (values are already sRGB-encoded; extended light is clipped).
+#[cfg(windows)]
+fn frame_u8(data: &[u8], width: usize, height: usize, padded: usize) -> Vec<u8> {
+    let row = width * 8;
+    let mut out = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        let line = &data[y * padded..y * padded + row];
+        for px in line.chunks_exact(8) {
+            for c in px.chunks_exact(2) {
+                let v = half::f16::from_le_bytes([c[0], c[1]]).to_f32();
+                out.push((v.clamp(0., 1.) * 255. + 0.5) as u8);
+            }
+        }
+    }
+    out
+}
 impl Drop for Engine {
     fn drop(&mut self) {
         self.gpu.wait_idle();
     }
 }
 
+#[cfg(target_os = "macos")]
 /// The drawable's layer presents in a Core Animation transaction (`on`) or
 /// by itself. Changed only when it differs: playing frames go by themselves.
 fn presents_with_transaction(drawable: &metal::MetalDrawableRef, on: bool) {
@@ -3371,6 +4480,7 @@ fn presents_with_transaction(drawable: &metal::MetalDrawableRef, on: bool) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn gpu_time(b: &metal::CommandBufferRef, start: bool) -> f64 {
     unsafe {
         use objc2::{msg_send, runtime::AnyObject};
@@ -3383,7 +4493,7 @@ fn gpu_time(b: &metal::CommandBufferRef, start: bool) -> f64 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod sampling_tests {
     use super::*;
     use pm_render::sampling::Sampling;
@@ -3423,7 +4533,7 @@ mod sampling_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod lifetime_tests {
     use super::*;
     /// A font installed or removed is the generation the disk render
@@ -4416,7 +5526,7 @@ mod lifetime_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod playback_pool_tests {
     use super::*;
 
@@ -4610,7 +5720,7 @@ mod playback_pool_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod paused_media_tests {
     use super::*;
     /// A 64 × 64 composition showing 480 px of 3-px stripes at 6.25 %.
@@ -4704,7 +5814,7 @@ mod paused_media_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod viewer_output_tests {
     use super::*;
     use crate::color::Mastering;
@@ -5444,7 +6554,7 @@ mod viewer_output_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod frame_cache_tests {
     use super::*;
     /// A 256 × 256 still of 1-px black and white stripes (a 24-bit BMP).
@@ -6308,7 +7418,7 @@ mod frame_cache_tests {
         assert!(t_edit.lock().unwrap().render_start > 0.);
     }
 }
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod definitions_pending_tests {
     use super::DefinitionsPending;
     #[test]
@@ -6355,7 +7465,7 @@ mod definitions_pending_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod text_grid_tests {
     use super::*;
 
@@ -6417,11 +7527,22 @@ fn keep_paused_decoders() -> bool {
     if std::env::var_os("PM_KEEP_PAUSED_DECODERS").is_some_and(|v| v == "0") {
         return false;
     }
+    is_frontmost()
+}
+/// Whether this app is the frontmost, unhidden app (a macOS signal; Windows
+/// phase 1 treats the running app as frontmost).
+#[cfg(target_os = "macos")]
+fn is_frontmost() -> bool {
     let app = objc2_app_kit::NSRunningApplication::currentApplication();
     app.isActive() && !app.isHidden()
 }
+/// See the macOS variant.
+#[cfg(windows)]
+fn is_frontmost() -> bool {
+    true
+}
 
-#[cfg(all(test, feature = "kernel"))]
+#[cfg(all(test, target_os = "macos", feature = "kernel"))]
 mod layer_drag_profile {
     use super::*;
     use std::sync::Mutex;
@@ -6879,7 +8000,7 @@ mod layer_drag_profile {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod playback_prepare_tests {
     use super::*;
 

@@ -62,9 +62,8 @@ fn a_development_build_started_bare_opens_nothing() {
 
     // Named, but the product's own profile (it does not exist yet: still
     // nothing is made).
-    let product = home
-        .path()
-        .join("Library/Application Support/com.zellzoi.powermove.native-beta");
+    let product = pm_first_launch::application_support_for_home(home.path())
+        .join("com.zellzoi.powermove.native-beta");
     let (code, stderr) = run(home.path(), &["--profile".as_ref(), product.as_os_str()]);
     assert_eq!(code, 64, "{stderr}");
     assert_eq!(stderr.lines().count(), 1, "{stderr}");

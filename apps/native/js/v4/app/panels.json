@@ -1,4 +1,7 @@
 [
+  { "id": "panel-header", "folder": "panel-header", "title": "Panel Header", "application": true },
+  { "id": "status-bar", "folder": "status-bar", "title": "Status Bar", "application": true },
+  { "id": "toolbar", "folder": "toolbar", "title": "Window Toolbar", "application": true },
   { "id": "timeline", "folder": "timeline", "title": "Timeline" },
   {
     "id": "inspector",
@@ -17,13 +20,14 @@
   { "id": "fxbrowser", "folder": "effects", "title": "Effects", "parks": true },
   { "id": "color", "folder": "color", "title": "Color", "parks": true },
   { "id": "easing", "folder": "easing", "title": "Easing", "parks": true },
-  { "id": "agent", "folder": "agent", "title": "Agent", "application": true },
+  { "id": "agent", "folder": "agent", "title": "Agent", "application": true, "parks": true },
   {
     "id": "settings",
     "folder": "settings",
     "title": "Settings",
     "application": true,
-    "window": true
+    "window": true,
+    "parks": true
   },
-  { "id": "export", "folder": "export", "title": "Export", "window": true }
+  { "id": "export", "folder": "export", "title": "Export", "window": true, "parks": true }
 ]

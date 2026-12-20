@@ -13,12 +13,25 @@ use pm_model::json::{Value, parse, to_canonical_string};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    os::unix::process::ExitStatusExt,
     path::Path,
     process::{Child, Command, Stdio},
     sync::mpsc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+/// Whether `status` is that of a child ended by `Child::kill`: SIGKILL on
+/// Unix; on Windows `TerminateProcess` with exit code 1.
+fn killed(status: std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal() == Some(libc::SIGKILL)
+    }
+    #[cfg(windows)]
+    {
+        status.code() == Some(1)
+    }
+}
 
 const BASE: &str = r##"{"id":"p","name":"Synthetic","compId":"c","w":320,"h":180,"fps":30,"dur":2,"bg":"#000000","assets":{},"layers":[],"comps":{},"future":{"exact":0.1234567890123456}}"##;
 
@@ -329,11 +342,7 @@ fn run(rounds: usize, mut seed: u64) {
         }
         child.0.kill().unwrap();
         let status = child.0.wait().unwrap();
-        assert_eq!(
-            status.signal(),
-            Some(libc::SIGKILL),
-            "child must be killed, not fail on its own"
-        );
+        assert!(killed(status), "child must be killed, not fail on its own");
         reader.join().unwrap();
         // Include every complete acknowledgment emitted before death.
         for line in rx.try_iter() {
